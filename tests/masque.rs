@@ -17,7 +17,7 @@ use http::{
     HeaderMap, Method, Request, Response, StatusCode, Version, header::PROXY_AUTHORIZATION,
 };
 use support::h3;
-use tokio::{io::AsyncReadExt, net::UdpSocket, sync::mpsc};
+use tokio::{net::UdpSocket, sync::mpsc};
 use wreq::{Client, ClientBuilder, Proxy, dns, tls::trust::CertStore};
 
 const TIMEOUT: Duration = Duration::from_secs(5);
@@ -506,10 +506,6 @@ async fn connect_sends_only_the_marker_of_the_connection_protocol() {
     // HTTP/1 has no extended CONNECT, so it fails before any byte is sent.
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
-    let accepted = tokio::spawn(async move {
-        let (mut stream, _) = listener.accept().await.unwrap();
-        stream.read(&mut [0; 1]).await.unwrap_or_default()
-    });
     let client = Client::builder_tokio()
         .no_proxy()
         .timeout(TIMEOUT)
@@ -528,11 +524,25 @@ async fn connect_sends_only_the_marker_of_the_connection_protocol() {
         "{error:?}"
     );
     drop(client);
-    assert_eq!(
-        tokio::time::timeout(TIMEOUT, accepted)
+    cfg_select! {
+        feature = "http2" => {
+            use tokio::io::AsyncReadExt;
+
+            let received = tokio::time::timeout(TIMEOUT, async {
+                let (mut stream, _) = listener.accept().await.unwrap();
+                stream.read(&mut [0; 1]).await.unwrap()
+            })
             .await
-            .unwrap()
-            .unwrap(),
-        0
-    );
+            .unwrap();
+            assert_eq!(received, 0);
+        }
+        _ => {
+            // Auto rejects extended CONNECT before connecting when HTTP/2 is disabled.
+            let listener = listener.into_std().unwrap();
+            assert_eq!(
+                listener.accept().unwrap_err().kind(),
+                io::ErrorKind::WouldBlock
+            );
+        }
+    }
 }

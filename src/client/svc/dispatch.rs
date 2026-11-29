@@ -103,6 +103,7 @@ where
         // Cookies keep the original request URI; only the wire target of a CONNECT changes.
         #[cfg(feature = "cookies")]
         if let Some(cookie_store) = self.cookie_store.as_deref()
+            && !upgrade.strips_cookie()
             && !request.headers().contains_key(COOKIE)
         {
             let headers = request.headers_mut();
@@ -193,8 +194,10 @@ where
 
         #[cfg(feature = "cookies")]
         if let Some(cookie_store) = self.cookie_store.as_deref() {
-            let mut cookies = response.headers().get_all(SET_COOKIE).iter();
-            cookie_store.set_cookies(&mut cookies, uri);
+            let mut cookies = response.headers().get_all(SET_COOKIE).iter().peekable();
+            if cookies.peek().is_some() {
+                cookie_store.set_cookies(&mut cookies, uri);
+            }
         }
 
         pooled.connected().set_extras(response.extensions_mut());

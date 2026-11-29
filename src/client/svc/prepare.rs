@@ -1,6 +1,7 @@
 //! Request validation, upgrade planning, and pool key freezing before dispatch.
 
 use http::{Method, Version};
+use http_body::Body as _;
 
 use super::super::{
     error::{self, ErrorKind},
@@ -113,6 +114,7 @@ impl Prepared {
                 .with_context("HTTP/3 requires an https URI"));
         }
 
+        let empty_body = request.body().is_end_stream();
         let config = config
             .remove(request.extensions_mut())
             .unwrap_or_default()
@@ -125,6 +127,7 @@ impl Prepared {
             protocol,
             client_protocol,
             request.uri().is_https(),
+            empty_body,
             |protocol| request.reuse_key(protocol),
         )?;
 

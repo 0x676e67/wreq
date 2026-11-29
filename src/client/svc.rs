@@ -581,13 +581,11 @@ mod tests {
             let service =
                 hyper::service::service_fn(|request: http::Request<hyper::body::Incoming>| {
                     let target = format!("{} {:?}", request.uri(), request.headers()[COOKIE]);
-                    future::ready(Ok::<_, Infallible>(
-                        Response::builder()
-                            .status(http::StatusCode::FORBIDDEN)
-                            .header(http::header::SET_COOKIE, "b=2")
-                            .body(target)
-                            .unwrap(),
-                    ))
+                    let mut response = Response::builder().status(http::StatusCode::FORBIDDEN);
+                    if request.method() == Method::CONNECT {
+                        response = response.header(http::header::SET_COOKIE, "b=2");
+                    }
+                    future::ready(Ok::<_, Infallible>(response.body(target).unwrap()))
                 });
             tokio::spawn(
                 hyper::server::conn::http1::Builder::new()
@@ -596,7 +594,7 @@ mod tests {
             future::ready(Ok::<_, BoxError>(crate::conn::Conn::test(client)))
         };
         let store = Arc::new(Recorder::default());
-        let client = client(
+        let mut client = client(
             Config {
                 cookie_store: Some(store.clone()),
                 ..Config::default()
@@ -604,7 +602,10 @@ mod tests {
             connect,
         );
         let response = client
-            .oneshot(
+            .ready()
+            .await
+            .unwrap()
+            .call(
                 http::Request::connect("http://localhost/")
                     .body(Body::default())
                     .unwrap(),
@@ -614,9 +615,27 @@ mod tests {
 
         let target = response.into_body().collect().await.unwrap().to_bytes();
         assert_eq!(target, "localhost:80 \"a=1\"");
+
+        // Responses without `Set-Cookie` must not invoke `CookieStore::set_cookies`.
+        let response = client
+            .ready()
+            .await
+            .unwrap()
+            .call(
+                http::Request::get("http://localhost/")
+                    .body(Body::default())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let _ = response.into_body().collect().await.unwrap();
         assert_eq!(
             *store.0.lock(),
-            ["get http://localhost/", "set http://localhost/"]
+            [
+                "get http://localhost/",
+                "set http://localhost/",
+                "get http://localhost/",
+            ]
         );
     }
 
@@ -661,7 +680,8 @@ mod tests {
                 .version(orig_version)
                 .header(http::header::ORIGIN, "https://localhost")
                 .header(UPGRADE, protocol.as_str())
-                .header(CONNECTION, "upgrade")
+                .header(CONNECTION, "upgrade, x-hop")
+                .header("x-hop", "hop-value")
                 .header(SEC_WEBSOCKET_KEY, "nonce")
                 .header("x-keep", "1")
                 .extension(RequestConfig::<upgrade::Upgrade>::new(Some(
@@ -713,6 +733,94 @@ mod tests {
                     .is_none()
             );
             assert!(request.headers().iter().eq(original.iter()));
+        }
+
+        // Non-empty and unknown-length bodies skip H2/H3 adaptive probing to preserve the body.
+        for body in [
+            Body::from("payload"),
+            Body::wrap(http_body_util::StreamBody::new(futures_util::stream::once(
+                future::ready(Ok::<_, std::convert::Infallible>(http_body::Frame::data(
+                    bytes::Bytes::from_static(b"chunk"),
+                ))),
+            ))),
+        ] {
+            let mut request = http::Request::post("https://localhost/chat")
+                .extension(RequestConfig::<upgrade::Upgrade>::new(Some(
+                    upgrade::Upgrade::adaptive(upgrade::Protocol::WEBSOCKET),
+                )))
+                .body(body)
+                .unwrap();
+            let prepared =
+                Prepared::prepare(&mut request, Protocol::Auto, &connect_config).unwrap();
+            assert!(prepared.key.is_none() && prepared.upgrade.is_none());
+        }
+
+        // Explicit extended CONNECT rejects non-empty or unknown-length bodies before sending.
+        for body in [
+            Body::from("payload"),
+            Body::wrap(http_body_util::StreamBody::new(futures_util::stream::once(
+                future::ready(Ok::<_, std::convert::Infallible>(http_body::Frame::data(
+                    bytes::Bytes::from_static(b"chunk"),
+                ))),
+            ))),
+        ] {
+            let mut request = http::Request::connect("https://localhost/chat")
+                .extension(RequestConfig::<upgrade::Upgrade>::new(Some(
+                    upgrade::Upgrade::extended_connect(upgrade::Protocol::WEBSOCKET),
+                )))
+                .body(body)
+                .unwrap();
+            assert_eq!(
+                Prepared::prepare(&mut request, Protocol::Auto, &connect_config)
+                    .err()
+                    .unwrap()
+                    .to_string(),
+                "client error (SendRequest): extended CONNECT does not support a request body"
+            );
+        }
+
+        // Raw protocol extensions must still validate version, method, and body.
+        #[cfg(feature = "http2")]
+        {
+            let mut get = http::Request::get("https://localhost/")
+                .extension(http2::ext::Protocol::from_static("websocket"))
+                .body(Body::default())
+                .unwrap();
+            let prepared = Prepared::prepare(&mut get, Protocol::Auto, &connect_config).unwrap();
+            let mut state = upgrade::State::none();
+            assert_eq!(
+                prepared
+                    .upgrade
+                    .reconcile(&mut get, &mut state, Version::HTTP_11, Some(false))
+                    .unwrap_err()
+                    .to_string(),
+                "client error (UserUnsupportedVersion): extended CONNECT protocol does not match the connection's HTTP version"
+            );
+            assert_eq!(
+                prepared
+                    .upgrade
+                    .reconcile(&mut get, &mut state, Version::HTTP_2, Some(true))
+                    .unwrap_err()
+                    .to_string(),
+                "client error (UserUnsupportedRequestMethod)"
+            );
+            let mut connect_with_body = http::Request::connect("https://localhost/")
+                .extension(http2::ext::Protocol::from_static("websocket"))
+                .body(Body::from("payload"))
+                .unwrap();
+            assert_eq!(
+                prepared
+                    .upgrade
+                    .reconcile(
+                        &mut connect_with_body,
+                        &mut state,
+                        Version::HTTP_2,
+                        Some(true)
+                    )
+                    .unwrap_err()
+                    .to_string(),
+                "client error (SendRequest): extended CONNECT does not support a request body"
+            );
         }
     }
 }
