@@ -11,9 +11,11 @@ mod resolve;
 #[cfg(feature = "hickory-dns")]
 pub(crate) mod hickory;
 
-pub use self::resolve::{Addrs, IntoResolve, Name, Resolve, Resolving};
-pub(crate) use self::{
+pub use self::{
     gai::GaiResolver,
+    resolve::{Addrs, IntoResolve, Name, Resolve, Resolving},
+};
+pub(crate) use self::{
     resolve::{DnsResolverWithOverrides, DynResolver},
     sealed::{DnsResolver, resolve},
 };
