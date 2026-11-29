@@ -346,9 +346,7 @@ impl Plan {
         let plan = match upgrade.map(|upgrade| upgrade.0) {
             None | Some(Kind::Http1) => Self::None,
             Some(Kind::ExtendedConnect(proto)) => {
-                if !empty_body {
-                    return Err(extended_connect_body_unsupported());
-                }
+                empty_body.ok_or_else(extended_connect_body_unsupported)?;
                 let supported = match protocol {
                     #[cfg(feature = "http2")]
                     protocol::Protocol::Auto | protocol::Protocol::Http2 => true,
@@ -585,9 +583,10 @@ fn matched_extended_connect<B: HttpBody>(
             ErrorKind::UserUnsupportedRequestMethod,
         ));
     }
-    if !request.body().is_end_stream() {
-        return Err(extended_connect_body_unsupported());
-    }
+    request
+        .body()
+        .is_end_stream()
+        .ok_or_else(extended_connect_body_unsupported)?;
     Ok(true)
 }
 

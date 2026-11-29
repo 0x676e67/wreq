@@ -403,24 +403,24 @@ where
     /// Probes completed senders only. A miss leaves pool entries intact.
     #[must_use]
     pub(super) fn checkout_extended_connect(&self, key: &K) -> Option<Pooled> {
-        #[cfg(any(feature = "http2", feature = "http3"))]
-        {
-            if !self.inner.enabled {
-                return None;
+        cfg_select! {
+            any(feature = "http2", feature = "http3") => {
+                if !self.inner.enabled {
+                    return None;
+                }
+                let expiry = self.inner.expiry();
+                let pooled = {
+                    let mut entries = self.inner.entries.lock();
+                    entries.get_mut(key)?.checkout_extended_connect(expiry)?
+                };
+                // Retained-group maintenance may lock the map again.
+                pooled.cleanup.maintain(true);
+                Some(pooled)
             }
-            let expiry = self.inner.expiry();
-            let pooled = {
-                let mut entries = self.inner.entries.lock();
-                entries.get_mut(key)?.checkout_extended_connect(expiry)?
-            };
-            // Retained-group maintenance may lock the map again.
-            pooled.cleanup.maintain(true);
-            Some(pooled)
-        }
-        #[cfg(not(any(feature = "http2", feature = "http3")))]
-        {
-            let _ = key;
-            None
+            _ => {
+                let _ = key;
+                None
+            }
         }
     }
 }

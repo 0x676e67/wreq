@@ -71,7 +71,7 @@ async fn adaptive_and_extended_connect_custom_protocol() {
 
     for enabled in [true, false] {
         let mut server = server::http_with_config(
-            |mut req: http::Request<hyper::body::Incoming>| async move {
+            async |mut req: http::Request<hyper::body::Incoming>| {
                 let mut res = http::Response::new(wreq::Body::default());
                 if req.method() == Method::CONNECT {
                     assert_eq!(
