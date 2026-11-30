@@ -90,13 +90,7 @@ where
         uri: &Uri,
         cx: &mut Context<'_>,
     ) -> Step<SendState, Response<Incoming>> {
-        if let Err(error) = reconcile(
-            &mut request,
-            &pooled,
-            self.prepared.negotiable,
-            &self.prepared.upgrade,
-            &mut upgrade,
-        ) {
+        if let Err(error) = reconcile(&mut request, &pooled, &self.prepared.upgrade, &mut upgrade) {
             return Step::Ready(AttemptOutcome::Done(Err(error)));
         }
 
@@ -107,7 +101,7 @@ where
             && !request.headers().contains_key(COOKIE)
         {
             let headers = request.headers_mut();
-            match cookie_store.cookies(uri, pooled.version()) {
+            match cookie_store.cookies(uri, pooled.version().into()) {
                 Cookies::Compressed(value) => {
                     headers.insert(COOKIE, value);
                 }
@@ -309,12 +303,11 @@ fn with_h2_alpn_context(error: error::Error, unnegotiated_h2: bool) -> error::Er
 
 /// Adjusts `request` to match `pooled` and records Extended CONNECT attempt state.
 ///
-/// Sets the wire version for multiplexed or negotiable requests, rejects incompatible
-/// versions on HTTP/1, and fills in the default port for plain CONNECT targets.
+/// Sets the wire version for multiplexed connections, rejects incompatible versions on
+/// HTTP/1, and fills in the default port for plain CONNECT targets.
 fn reconcile(
     request: &mut http::Request<Body>,
     pooled: &pool::Pooled,
-    negotiable: bool,
     plan: &upgrade::Plan,
     upgrade: &mut upgrade::State,
 ) -> Result<(), error::Error> {
@@ -323,7 +316,7 @@ fn reconcile(
         .map_err(|error| error.with_connect_info(pooled.connected().clone()))?;
 
     let multiplexed = version != Version::HTTP_11;
-    if multiplexed || negotiable {
+    if multiplexed {
         *request.version_mut() = version;
     } else if !matches!(request.version(), Version::HTTP_10 | Version::HTTP_11) {
         warn!(

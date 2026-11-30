@@ -917,6 +917,9 @@ async fn http2_requires_feature() {
 #[cfg(feature = "http2")]
 #[tokio::test]
 async fn request_version_configuration_survives_clone_and_conversion() {
+    use wreq::Version;
+
+    assert_eq!(Version::default(), Version::HTTP_11);
     for version in [
         None,
         Some(Version::HTTP_10),
@@ -933,10 +936,17 @@ async fn request_version_configuration_survives_clone_and_conversion() {
         assert_eq!(request.version(), version);
         *cloned.version_mut() = version;
         let converted = http::Request::<wreq::Body>::from(cloned);
-        assert_eq!(converted.version(), version.unwrap_or(Version::HTTP_11));
+        assert_eq!(
+            converted.version(),
+            match version {
+                Some(Version::HTTP_10) => Version::HTTP_10,
+                Some(Version::HTTP_2) => Version::HTTP_2,
+                _ => Version::HTTP_11,
+            }
+        );
         let mut converted = wreq::Request::from(converted);
         assert_eq!(converted.version(), version);
-        // Clearing the preference leaves no stale wire version behind.
+        // Clearing the version leaves no stale wire version behind.
         *converted.version_mut() = None;
         let converted = http::Request::<wreq::Body>::from(converted);
         assert_eq!(converted.version(), Version::HTTP_11);
@@ -948,6 +958,13 @@ async fn request_version_configuration_survives_clone_and_conversion() {
         .no_proxy()
         .build()
         .unwrap();
+    let err = client
+        .get(format!("http://{}", server.addr()))
+        .version(Version::HTTP_09)
+        .send()
+        .await
+        .unwrap_err();
+    assert!(err.is_request() && !err.is_connect(), "{err:?}");
     let request = wreq::Request::new(
         http::Method::GET,
         format!("http://{}", server.addr()).parse().unwrap(),
@@ -959,7 +976,7 @@ async fn request_version_configuration_survives_clone_and_conversion() {
 
     let request = http::Request::builder()
         .uri(format!("http://{}", server.addr()))
-        .version(Version::HTTP_11)
+        .version(http::Version::HTTP_11)
         .body(wreq::Body::default())
         .unwrap();
     let request = wreq::Request::from(request);
@@ -987,7 +1004,7 @@ async fn request_version_configuration_survives_clone_and_conversion() {
         .http2_only()
         .layer(tower::util::MapRequestLayer::new(
             |mut request: http::Request<wreq::Body>| {
-                *request.version_mut() = Version::HTTP_11;
+                *request.version_mut() = http::Version::HTTP_11;
                 request
             },
         ))
@@ -1088,7 +1105,7 @@ async fn connection_pool_respects_https_version_policy() {
     impl wreq::cookie::CookieStore for VersionCookies {
         fn set_cookies(&self, _: &mut dyn Iterator<Item = &http::HeaderValue>, _: &http::Uri) {}
 
-        fn cookies(&self, _: &http::Uri, version: Version) -> wreq::cookie::Cookies {
+        fn cookies(&self, _: &http::Uri, version: wreq::Version) -> wreq::cookie::Cookies {
             wreq::cookie::Cookies::Compressed(http::HeaderValue::from_static(
                 if version == Version::HTTP_2 {
                     "h2=1"
@@ -1156,10 +1173,36 @@ async fn connection_pool_respects_https_version_policy() {
         });
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let url = format!("https://{}/upload?part=1", listener.local_addr().unwrap());
+        let accepts_h2 = alpn == both;
+        let (client_offer, h1_id, h2_id, expected_ids, expected_offers): (
+            &[u8],
+            &str,
+            &str,
+            &[&str],
+            &[&[u8]],
+        ) = match client_version {
+            Some(Version::HTTP_11) => (h1, "0", "1", &["0", "1"], &[h1, h2]),
+            Some(Version::HTTP_2) => (h2, "1", "0", &["0", "1"], &[h2, h1]),
+            None if accepts_h2 => (
+                configured_offer,
+                "1",
+                "2",
+                &["0", "1", "2"],
+                &[configured_offer, h1, h2],
+            ),
+            None => (
+                configured_offer,
+                "1",
+                "",
+                &["0", "1"],
+                &[configured_offer, h1],
+            ),
+            _ => unreachable!(),
+        };
         let server = tokio::spawn(async move {
             let mut connections = tokio::task::JoinSet::new();
             // One transport per resolved protocol; extra dialing cannot pass as reuse.
-            for id in ["0", "1"] {
+            for &id in expected_ids {
                 let (socket, _) = listener.accept().await.unwrap();
                 let stream = server::tls_accept(&acceptor, socket).await;
                 let version = match stream.ssl().selected_alpn_protocol() {
@@ -1226,24 +1269,18 @@ async fn connection_pool_respects_https_version_policy() {
             .build()
             .unwrap();
 
-        let preference_offer = if client_version == Some(Version::HTTP_2) {
-            h2
-        } else {
-            configured_offer
-        };
-        // A default request resolves to the client's protocol and reuses its connection.
-        let (client_id, client_offer) = match client_version {
-            Some(Version::HTTP_11) => ("1", h1),
-            _ => ("0", preference_offer),
-        };
-        for (version, id, offer) in [
-            (Some(Version::HTTP_2), "0", preference_offer),
-            (Some(Version::HTTP_11), "1", h1),
-            (Some(Version::HTTP_2), "0", preference_offer),
-            (Some(Version::HTTP_11), "1", h1),
-            (None, client_id, client_offer),
-            (None, client_id, client_offer),
-        ] {
+        // A default request resolves to the client's version and reuses its connection.
+        let mut cases = vec![
+            (None, "0", client_offer),
+            (Some(wreq::Version::HTTP_11), h1_id, h1),
+            (None, "0", client_offer),
+            (Some(wreq::Version::HTTP_11), h1_id, h1),
+        ];
+        if accepts_h2 {
+            cases.push((Some(wreq::Version::HTTP_2), h2_id, h2));
+            cases.push((Some(wreq::Version::HTTP_2), h2_id, h2));
+        }
+        for (version, id, offer) in cases {
             let mut request = client.post(&url).body("payload");
             if let Some(version) = version {
                 request = request.version(version);
@@ -1268,7 +1305,7 @@ async fn connection_pool_respects_https_version_policy() {
             .await
             .unwrap()
             .unwrap();
-        assert_eq!(*offers.lock().unwrap(), [preference_offer, h1]);
+        assert_eq!(*offers.lock().unwrap(), expected_offers);
     }
 }
 
@@ -1349,11 +1386,12 @@ async fn connection_pool_http2_errors_respect_negotiation() {
 
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
-    for (request_version, extended_connect, forced) in [
-        (None, false, true),
-        (Some(Version::HTTP_2), false, true),
-        (Some(Version::HTTP_2), true, true),
-        (Some(Version::HTTP_2), true, false),
+    for (client_h2, request_version, extended_connect, forced) in [
+        (true, None, false, true),
+        (true, Some(wreq::Version::HTTP_2), false, true),
+        (true, Some(wreq::Version::HTTP_2), true, true),
+        (false, Some(wreq::Version::HTTP_2), false, true),
+        (false, None, true, false),
     ] {
         let acceptor = server::tls_acceptor(b"");
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -1384,7 +1422,7 @@ async fn connection_pool_http2_errors_respect_negotiation() {
             );
         });
 
-        let builder = if forced {
+        let builder = if client_h2 {
             Client::builder_tokio().http2_only()
         } else {
             Client::builder_tokio()

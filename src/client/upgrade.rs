@@ -12,7 +12,7 @@ use std::{
 };
 
 use http::{
-    HeaderMap, HeaderName, Method, Version,
+    HeaderMap, HeaderName, Method,
     header::{CONNECTION, SEC_WEBSOCKET_KEY, UPGRADE},
 };
 use http_body::Body as HttpBody;
@@ -20,7 +20,7 @@ use netty::upgrade;
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 
 use super::error::{self, ErrorKind};
-use crate::{Error, config::impl_request_config_value, protocol, reuse};
+use crate::{Error, Version, config::impl_request_config_value, reuse};
 
 /// A bidirectional stream from an HTTP upgrade or CONNECT tunnel.
 /// An HTTP/2 or HTTP/3 tunnel owns one stream on a shared connection and shares its flow
@@ -73,7 +73,7 @@ pub(super) enum State {
 /// Original HTTP/1 upgrade fields saved for rollback if an adaptive Extended CONNECT is unsent.
 pub(super) struct Http1Request {
     method: Method,
-    version: Version,
+    version: http::Version,
     headers: HeaderMap,
 }
 
@@ -186,12 +186,12 @@ impl Protocol {
     fn insert_into<B>(
         &self,
         request: &mut http::Request<B>,
-        version: Version,
+        version: http::Version,
     ) -> Result<(), error::Error> {
         let _extensions = request.extensions_mut();
         match version {
             #[cfg(feature = "http2")]
-            Version::HTTP_2 => {
+            http::Version::HTTP_2 => {
                 let protocol = match &self.0 {
                     Cow::Borrowed(value) => http2::ext::Protocol::from_static(value),
                     Cow::Owned(value) => http2::ext::Protocol::from(value.as_str()),
@@ -200,7 +200,7 @@ impl Protocol {
                 Ok(())
             }
             #[cfg(feature = "http3")]
-            Version::HTTP_3 => {
+            http::Version::HTTP_3 => {
                 _extensions.insert(self.to_http3()?);
                 Ok(())
             }
@@ -303,15 +303,33 @@ impl Upgrade {
     pub(super) fn validate_request(
         &self,
         method: &Method,
-        wire_version: Version,
+        wire_version: http::Version,
         request_version: Option<Version>,
     ) -> Result<bool, error::Error> {
         match &self.0 {
-            Kind::Http1 | Kind::Adaptive(_) => {
-                if !matches!(
-                    request_version.unwrap_or(wire_version),
-                    Version::HTTP_10 | Version::HTTP_11
-                ) {
+            Kind::Http1 => {
+                let http1 = request_version.map_or(
+                    matches!(
+                        wire_version,
+                        http::Version::HTTP_10 | http::Version::HTTP_11
+                    ),
+                    Version::is_http1,
+                );
+                if !http1 {
+                    warn!("HTTP/1 upgrade cannot be combined with a non-HTTP/1 request version");
+                    return Err(error::Error::from_kind(ErrorKind::UserUnsupportedVersion));
+                }
+                Ok(true)
+            }
+            Kind::Adaptive(_) => {
+                let allowed = request_version.map_or(
+                    matches!(
+                        wire_version,
+                        http::Version::HTTP_10 | http::Version::HTTP_11
+                    ),
+                    |version| version.is_http1() || version == Version::AUTO,
+                );
+                if !allowed {
                     warn!("HTTP/1 upgrade cannot be combined with a non-HTTP/1 request version");
                     return Err(error::Error::from_kind(ErrorKind::UserUnsupportedVersion));
                 }
@@ -333,25 +351,25 @@ impl Upgrade {
 // ===== impl Plan =====
 
 impl Plan {
-    /// Validates protocol compatibility and constructs the dispatch plan for `upgrade`.
+    /// Validates version compatibility and constructs the dispatch plan for `upgrade`.
     #[inline]
     pub(super) fn new(
         upgrade: Option<Upgrade>,
-        protocol: protocol::Protocol,
-        client_protocol: protocol::Protocol,
+        version: Version,
+        probe: Version,
         is_https: bool,
         empty_body: bool,
-        reuse_key: impl FnOnce(protocol::Protocol) -> reuse::Key,
+        reuse_key: impl FnOnce(Version) -> reuse::Key,
     ) -> Result<Self, error::Error> {
         let plan = match upgrade.map(|upgrade| upgrade.0) {
             None | Some(Kind::Http1) => Self::None,
             Some(Kind::ExtendedConnect(proto)) => {
                 empty_body.ok_or_else(extended_connect_body_unsupported)?;
-                let supported = match protocol {
+                let supported = match version {
                     #[cfg(feature = "http2")]
-                    protocol::Protocol::Auto | protocol::Protocol::Http2 => true,
+                    Version::AUTO | Version::HTTP_2 => true,
                     #[cfg(feature = "http3")]
-                    protocol::Protocol::Http3 => {
+                    Version::HTTP_3 => {
                         let _ = proto.to_http3()?;
                         true
                     }
@@ -365,19 +383,19 @@ impl Plan {
                 Self::ExtendedConnect(proto)
             }
             Some(Kind::Adaptive(proto)) => {
-                let probe = empty_body
-                    && match client_protocol {
+                let can_probe = empty_body
+                    && match probe {
                         #[cfg(feature = "http2")]
-                        protocol::Protocol::Auto | protocol::Protocol::Http2 => true,
+                        Version::AUTO | Version::HTTP_2 => true,
                         #[cfg(feature = "http3")]
-                        protocol::Protocol::Http3 => is_https && proto.to_http3().is_ok(),
+                        Version::HTTP_3 => is_https && proto.to_http3().is_ok(),
                         _ => false,
                     };
                 #[cfg(not(feature = "http3"))]
                 let _ = is_https;
-                if probe {
+                if can_probe {
                     Self::Adaptive {
-                        key: reuse_key(client_protocol),
+                        key: reuse_key(probe),
                         protocol: proto,
                     }
                 } else {
@@ -396,7 +414,7 @@ impl Plan {
         &self,
         request: &mut http::Request<B>,
         checkout: impl FnOnce(&reuse::Key) -> Option<C>,
-        version: impl FnOnce(&C) -> Version,
+        version: impl FnOnce(&C) -> http::Version,
     ) -> Option<(C, State)> {
         let Self::Adaptive { key, protocol } = self else {
             return None;
@@ -413,7 +431,7 @@ impl Plan {
         &self,
         request: &mut http::Request<B>,
         state: &mut State,
-        version: Version,
+        version: http::Version,
         extended_connect: Option<bool>,
     ) -> Result<(), error::Error> {
         if matches!(state, State::Adaptive(_)) {
@@ -468,7 +486,7 @@ impl State {
     #[must_use]
     fn adapt<B>(
         request: &mut http::Request<B>,
-        version: Version,
+        version: http::Version,
         protocol: &Protocol,
     ) -> Option<Self> {
         protocol.insert_into(request, version).ok()?;
@@ -553,7 +571,7 @@ fn is_connection_option(headers: &HeaderMap, name: &HeaderName) -> bool {
 /// Validates protocol markers provided directly through request extensions.
 fn matched_extended_connect<B: HttpBody>(
     request: &http::Request<B>,
-    version: Version,
+    version: http::Version,
 ) -> Result<bool, error::Error> {
     let _extensions = request.extensions();
     let http2 = cfg_select! {
@@ -568,8 +586,8 @@ fn matched_extended_connect<B: HttpBody>(
         return Ok(false);
     }
     let matched = match version {
-        Version::HTTP_2 => http2,
-        Version::HTTP_3 => http3,
+        http::Version::HTTP_2 => http2,
+        http::Version::HTTP_3 => http3,
         _ => false,
     };
     if !matched {

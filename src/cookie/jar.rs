@@ -3,7 +3,7 @@ use cookie::{
     Cookie as RawCookie,
     time::{Duration, OffsetDateTime},
 };
-use http::{Uri, Version};
+use http::Uri;
 
 use super::{
     Cookie, CookieStore, Cookies, IntoCookie,
@@ -12,7 +12,7 @@ use super::{
         normalize_path,
     },
 };
-use crate::{IntoUri, ext::UriExt, header::HeaderValue, sync::RwLock};
+use crate::{IntoUri, Version, ext::UriExt, header::HeaderValue, sync::RwLock};
 
 /// A good default `CookieStore` implementation.
 ///
@@ -464,10 +464,11 @@ mod tests {
         time::Duration as StdDuration,
     };
 
-    use http::{Uri, Version};
+    use http::Uri;
     use url::Host;
 
     use super::{CookieStore, Cookies, Jar};
+    use crate::Version;
 
     #[test]
     fn jar_get_all_preserves_host_only_scope_and_effective_path() {

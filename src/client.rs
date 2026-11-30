@@ -65,13 +65,12 @@ use crate::cookie;
 #[cfg(feature = "http2")]
 use crate::http2::Http2Options;
 use crate::{
-    IntoUri, Method, Proxy,
+    IntoUri, Method, Proxy, Version,
     conn::{BoxedConnectService, Conn, Unnameable},
     dns::IntoResolve,
     error::Error,
     header::OrigHeaderMap,
     http1::Http1Options,
-    protocol::Protocol,
     proxy::Matcher as ProxyMatcher,
     redirect::{self, FollowRedirectPolicy},
     retry,
@@ -978,7 +977,7 @@ impl ClientBuilder {
     /// [`version`](RequestBuilder::version) overrides this client setting.
     #[inline]
     pub fn http1_only(mut self) -> ClientBuilder {
-        self.config.svc.protocol = Protocol::Http1;
+        self.config.svc.version = Some(Version::HTTP_11);
         self
     }
 
@@ -995,7 +994,7 @@ impl ClientBuilder {
     #[cfg(feature = "http2")]
     #[cfg_attr(docsrs, doc(cfg(feature = "http2")))]
     pub fn http2_only(mut self) -> ClientBuilder {
-        self.config.svc.protocol = Protocol::Http2;
+        self.config.svc.version = Some(Version::HTTP_2);
         self
     }
 
@@ -1009,10 +1008,11 @@ impl ClientBuilder {
     /// [`version`](RequestBuilder::version) overrides this setting. A WebSocket handshake without
     /// an explicit version uses an established HTTP/3 connection whose peer enabled extended
     /// CONNECT, otherwise a dedicated HTTP/1.1 connection.
+    #[inline]
     #[cfg(feature = "http3")]
     #[cfg_attr(docsrs, doc(cfg(feature = "http3")))]
     pub fn http3_only(mut self) -> ClientBuilder {
-        self.config.svc.protocol = Protocol::Http3;
+        self.config.svc.version = Some(Version::HTTP_3);
         self
     }
 
