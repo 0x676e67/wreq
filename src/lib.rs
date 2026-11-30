@@ -16,7 +16,7 @@
 //! - Original Header
 //! - Rotating [Proxies](#proxies)
 //! - [Tower](https://docs.rs/tower/latest/tower) Middleware
-//! - [WebSocket via wreq-util](#websocket)
+//! - [HTTP Upgrade](Response::upgrade)
 //! - HTTPS via [BoringSSL](#tls)
 //! - HTTP/2 over TLS Parity
 //! - [Certificate Store (CAs & mTLS)](#certificate-store)
@@ -121,12 +121,6 @@
 //! # Ok(())
 //! # }
 //! ```
-//!
-//! ## WebSocket
-//!
-//! Enable the `ws` feature of [wreq-util](https://github.com/0x676e67/wreq-util#websocket)
-//! for WebSocket support. Import `wreq_util::WebSocketExt` to use
-//! `client.websocket(uri)` with an existing [`Client`].
 //!
 //! ## Redirect Policies
 //!
