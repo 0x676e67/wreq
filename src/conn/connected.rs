@@ -163,6 +163,7 @@ impl Connected {
     }
 
     /// Determines if the connected transport negotiated HTTP/2 as its next protocol.
+    #[cfg(any(feature = "http2", test))]
     #[inline]
     pub fn is_negotiated_h2(&self) -> bool {
         self.negotiated_h2

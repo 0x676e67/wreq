@@ -984,8 +984,7 @@ impl ClientBuilder {
     /// Uses HTTP/2 without falling back to HTTP/1.
     ///
     /// Cleartext connections use prior knowledge, without an HTTP/1 Upgrade.
-    /// TLS connections offer only `h2` through ALPN; if the peer omits ALPN,
-    /// the client still attempts H2 and fails if the peer cannot speak it.
+    /// TLS connections offer only `h2` through ALPN and fail if the peer does not select it.
     /// An explicit HTTP/1 [`version`](RequestBuilder::version) on a request
     /// overrides this setting, as does HTTP/3 with the `http3` feature, which
     /// connects over QUIC. A WebSocket handshake without an explicit version

@@ -288,6 +288,8 @@ async fn finish(
                 .is_some_and(|alpn| AlpnProtocol::HTTP2.eq(alpn))
             {
                 connected = connected.negotiated_h2();
+            } else if request.version() == Version::HTTP_2 {
+                return Err("HTTP/2 over TLS requires h2 ALPN".into());
             }
             if tls.tls_info() {
                 connected = connected.extra(tls_info(
