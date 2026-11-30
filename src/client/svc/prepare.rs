@@ -75,6 +75,15 @@ impl Prepared {
         };
 
         // Resolve the request override or client default for adaptive probing and dispatch.
+        let is_https = request.uri().is_https();
+        #[cfg(feature = "http2")]
+        let requested = match requested {
+            // A request-level HTTPS preference negotiates unless the client requires HTTP/2.
+            Some(Version::HTTP_2) if is_https && version.as_ref() != Some(&Version::HTTP_2) => {
+                Some(Version::AUTO)
+            }
+            other => other,
+        };
         let probe = requested
             .or_else(|| version.as_ref().copied())
             .unwrap_or(Version::AUTO);
@@ -100,7 +109,6 @@ impl Prepared {
 
         // Normalize the request target to its scheme://authority origin for dialing and pooling.
         let uri = request.uri();
-        let is_https = uri.is_https();
         let origin = uri.origin().map_err(|source| {
             debug!("Client requires absolute-form URIs, received: {uri:?}");
             error::Error::new(ErrorKind::UserAbsoluteUriRequired, source)

@@ -608,11 +608,11 @@ impl RequestBuilder {
     ///
     /// Accepts [`Version`] or [`http::Version`].
     ///
-    /// By default the client preserves the configured ALPN list and falls back to HTTP/1.1
-    /// if TLS does not negotiate HTTP/2. An explicit version pins the protocol without fallback.
-    /// HTTP/2 offers only `h2` over TLS and requires the peer to select it ([RFC 9113 §3.2]).
-    /// Over cleartext it uses prior knowledge ([RFC 9113 §3.3]). HTTP/3 requires an `https` URI
-    /// ([RFC 9114 §3.1]).
+    /// Over HTTPS, requesting HTTP/2 preserves the configured ALPN list and falls back to HTTP/1.1
+    /// if the server does not select `h2` ([RFC 9113 §3.2]). A client configured with
+    /// [`http2_only`](crate::ClientBuilder#method.http2_only) requires `h2`.
+    /// Over cleartext, requesting HTTP/2 uses prior knowledge ([RFC 9113 §3.3]).
+    /// HTTP/3 requires an `https` URI ([RFC 9114 §3.1]).
     ///
     /// [RFC 9113 §3.2]: https://www.rfc-editor.org/rfc/rfc9113#section-3.2
     /// [RFC 9113 §3.3]: https://www.rfc-editor.org/rfc/rfc9113#section-3.3

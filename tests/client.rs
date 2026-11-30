@@ -1173,36 +1173,10 @@ async fn connection_pool_respects_https_version_policy() {
         });
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let url = format!("https://{}/upload?part=1", listener.local_addr().unwrap());
-        let accepts_h2 = alpn == both;
-        let (client_offer, h1_id, h2_id, expected_ids, expected_offers): (
-            &[u8],
-            &str,
-            &str,
-            &[&str],
-            &[&[u8]],
-        ) = match client_version {
-            Some(Version::HTTP_11) => (h1, "0", "1", &["0", "1"], &[h1, h2]),
-            Some(Version::HTTP_2) => (h2, "1", "0", &["0", "1"], &[h2, h1]),
-            None if accepts_h2 => (
-                configured_offer,
-                "1",
-                "2",
-                &["0", "1", "2"],
-                &[configured_offer, h1, h2],
-            ),
-            None => (
-                configured_offer,
-                "1",
-                "",
-                &["0", "1"],
-                &[configured_offer, h1],
-            ),
-            _ => unreachable!(),
-        };
         let server = tokio::spawn(async move {
             let mut connections = tokio::task::JoinSet::new();
             // One transport per resolved protocol; extra dialing cannot pass as reuse.
-            for &id in expected_ids {
+            for id in ["0", "1"] {
                 let (socket, _) = listener.accept().await.unwrap();
                 let stream = server::tls_accept(&acceptor, socket).await;
                 let version = match stream.ssl().selected_alpn_protocol() {
@@ -1269,18 +1243,24 @@ async fn connection_pool_respects_https_version_policy() {
             .build()
             .unwrap();
 
-        // A default request resolves to the client's version and reuses its connection.
-        let mut cases = vec![
-            (None, "0", client_offer),
-            (Some(wreq::Version::HTTP_11), h1_id, h1),
-            (None, "0", client_offer),
-            (Some(wreq::Version::HTTP_11), h1_id, h1),
-        ];
-        if accepts_h2 {
-            cases.push((Some(wreq::Version::HTTP_2), h2_id, h2));
-            cases.push((Some(wreq::Version::HTTP_2), h2_id, h2));
-        }
-        for (version, id, offer) in cases {
+        let preference_offer = if client_version == Some(Version::HTTP_2) {
+            h2
+        } else {
+            configured_offer
+        };
+        // A default request resolves to the client's protocol and reuses its connection.
+        let (client_id, client_offer) = match client_version {
+            Some(Version::HTTP_11) => ("1", h1),
+            _ => ("0", preference_offer),
+        };
+        for (version, id, offer) in [
+            (Some(wreq::Version::HTTP_2), "0", preference_offer),
+            (Some(wreq::Version::HTTP_11), "1", h1),
+            (Some(wreq::Version::HTTP_2), "0", preference_offer),
+            (Some(wreq::Version::HTTP_11), "1", h1),
+            (None, client_id, client_offer),
+            (None, client_id, client_offer),
+        ] {
             let mut request = client.post(&url).body("payload");
             if let Some(version) = version {
                 request = request.version(version);
@@ -1305,7 +1285,7 @@ async fn connection_pool_respects_https_version_policy() {
             .await
             .unwrap()
             .unwrap();
-        assert_eq!(*offers.lock().unwrap(), expected_offers);
+        assert_eq!(*offers.lock().unwrap(), [preference_offer, h1]);
     }
 }
 
@@ -1389,7 +1369,7 @@ async fn connection_pool_http2_errors_respect_negotiation() {
     for (client_h2, request_version, extended_connect) in [
         (true, None, false),
         (true, Some(wreq::Version::HTTP_2), true),
-        (false, Some(wreq::Version::HTTP_2), false),
+        (false, Some(wreq::Version::HTTP_2), true),
         (false, None, true),
     ] {
         let acceptor = server::tls_acceptor(b"");
@@ -1431,10 +1411,11 @@ async fn connection_pool_http2_errors_respect_negotiation() {
             ));
         }
         let error = client.execute(request).await.unwrap_err();
-        let expected = if client_h2 || request_version.is_some() {
+        let expected = if client_h2 {
             assert!(error.is_connect(), "{error:?}");
             "HTTP/2 over TLS requires h2 ALPN"
         } else {
+            assert!(!error.is_connect(), "{error:?}");
             "UserUnsupportedVersion"
         };
         assert!(
