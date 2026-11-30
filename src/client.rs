@@ -8,8 +8,6 @@ pub(super) mod upgrade;
 
 #[cfg(feature = "multipart")]
 pub mod multipart;
-#[cfg(feature = "ws")]
-pub mod ws;
 
 use std::{
     borrow::Cow,
@@ -37,8 +35,6 @@ use tower::{
     feature = "deflate",
 ))]
 use self::layer::decoder::{AcceptEncoding, DecompressionLayer};
-#[cfg(feature = "ws")]
-use self::ws::WebSocketRequestBuilder;
 use self::{
     body::Body,
     emulate::IntoEmulation,
@@ -402,17 +398,6 @@ impl Client {
     pub fn request<U: IntoUri>(&self, method: Method, uri: U) -> RequestBuilder {
         let req = uri.into_uri().map(move |uri| Request::new(method, uri));
         RequestBuilder::new(self.clone(), req)
-    }
-
-    /// Upgrades the [`RequestBuilder`] to perform a
-    /// websocket handshake. This returns a wrapped type, so you must do
-    /// this after you set up your request, and just before you send the
-    /// request.
-    #[inline]
-    #[cfg(feature = "ws")]
-    #[cfg_attr(docsrs, doc(cfg(feature = "ws")))]
-    pub fn websocket<U: IntoUri>(&self, uri: U) -> WebSocketRequestBuilder {
-        WebSocketRequestBuilder::new(self.request(Method::GET, uri))
     }
 
     /// Executes a `Request`.

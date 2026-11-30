@@ -22,7 +22,7 @@ An ergonomic and modular Rust HTTP Client for high-fidelity protocol matching, f
 - Original Header
 - Rotating Proxies
 - Tower Middleware
-- WebSocket Upgrade
+- [WebSocket via wreq-util](#websocket)
 - HTTPS via BoringSSL
 - HTTP/2 over TLS Parity
 - Certificate Store (CAs & mTLS)
@@ -58,6 +58,21 @@ async fn main() -> wreq::Result<()> {
     Ok(())
 }
 ```
+
+## WebSocket
+
+HTTP/1.1 and HTTP/2 WebSocket support has moved to
+[wreq-util](https://github.com/0x676e67/wreq-util#websocket).
+
+- Move the `ws` feature from `wreq` to `wreq-util` and add
+  `use wreq_util::WebSocketExt as _;` to keep calling `client.websocket(uri)`.
+- Replace `wreq::websocket(uri)` with `wreq_util::websocket(uri)`. Import
+  WebSocket types from `wreq_util::ws` and use `wreq_util::ws::Error` for
+  WebSocket errors. Its `as_http()` method gives access to the underlying
+  `wreq::Error` when an HTTP request fails.
+- Enable `ws-json` or `ws-query` on `wreq-util` for JSON message helpers
+  or query parameters. For HTTP/2 Extended CONNECT, enable `wreq-util/http2`
+  and select `wreq::Version::HTTP_2`.
 
 ## Behavior
 

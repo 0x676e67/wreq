@@ -3266,18 +3266,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "tokio-tungstenite"
-version = "0.29.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "8f72a05e828585856dacd553fba484c242c46e391fb0e58917c942ee9202915c"
-dependencies = [
- "futures-util",
- "log",
- "tokio",
- "tungstenite",
-]
-
-[[package]]
 name = "tokio-util"
 version = "0.7.20"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -4007,7 +3995,6 @@ dependencies = [
  "tokio",
  "tokio-btls",
  "tokio-test",
- "tokio-tungstenite",
  "tokio-util",
  "tower",
  "tower-http 0.7.1",
