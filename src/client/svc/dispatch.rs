@@ -90,13 +90,7 @@ where
         uri: &Uri,
         cx: &mut Context<'_>,
     ) -> Step<SendState, Response<Incoming>> {
-        if let Err(error) = reconcile(
-            &mut request,
-            &pooled,
-            self.prepared.negotiable,
-            &self.prepared.upgrade,
-            &mut upgrade,
-        ) {
+        if let Err(error) = reconcile(&mut request, &pooled, &self.prepared.upgrade, &mut upgrade) {
             return Step::Ready(AttemptOutcome::Done(Err(error)));
         }
 
@@ -107,7 +101,7 @@ where
             && !request.headers().contains_key(COOKIE)
         {
             let headers = request.headers_mut();
-            match cookie_store.cookies(uri, pooled.version()) {
+            match cookie_store.cookies(uri, pooled.version().into()) {
                 Cookies::Compressed(value) => {
                     headers.insert(COOKIE, value);
                 }
@@ -148,16 +142,13 @@ where
         result: Result<Response<Incoming>, TrySendError<http::Request<Body>>>,
         mut pooled: pool::Pooled,
         upgrade: upgrade::State,
-        uri: &Uri,
+        _uri: &Uri,
     ) -> AttemptOutcome<Response<Incoming>> {
         let mut response = match result {
             Ok(response) => response,
             Err(mut error) => {
                 let connection_reused = pooled.is_reused();
                 let connect_info = pooled.connected().clone();
-                let unnegotiated_h2 = pooled.version() == Version::HTTP_2
-                    && uri.is_https()
-                    && !connect_info.is_negotiated_h2();
 
                 // A returned request was not sent; only protocol rejections are final,
                 // since they repeat on the same connection.
@@ -168,11 +159,8 @@ where
 
                     return AttemptOutcome::Unsent {
                         retry: Box::new(Retryable {
-                            error: with_h2_alpn_context(
-                                error::Error::new(ErrorKind::Canceled, error.into_error()),
-                                unnegotiated_h2,
-                            )
-                            .with_connect_info(connect_info),
+                            error: error::Error::new(ErrorKind::Canceled, error.into_error())
+                                .with_connect_info(connect_info),
                             request: unsent,
                         }),
                         connection_reused,
@@ -184,9 +172,9 @@ where
                     return AttemptOutcome::Done(Err(error.with_connect_info(connect_info)));
                 }
 
-                return AttemptOutcome::Done(Err(with_h2_alpn_context(
-                    error::Error::new(ErrorKind::SendRequest, error.into_error()),
-                    unnegotiated_h2,
+                return AttemptOutcome::Done(Err(error::Error::new(
+                    ErrorKind::SendRequest,
+                    error.into_error(),
                 )
                 .with_connect_info(connect_info)));
             }
@@ -196,7 +184,7 @@ where
         if let Some(cookie_store) = self.cookie_store.as_deref() {
             let mut cookies = response.headers().get_all(SET_COOKIE).iter().peekable();
             if cookies.peek().is_some() {
-                cookie_store.set_cookies(&mut cookies, uri);
+                cookie_store.set_cookies(&mut cookies, _uri);
             }
         }
 
@@ -294,27 +282,13 @@ where
     }
 }
 
-/// Explains failures of HTTP/2 used over HTTPS without negotiating `h2` in ALPN.
-#[must_use]
-fn with_h2_alpn_context(error: error::Error, unnegotiated_h2: bool) -> error::Error {
-    if unnegotiated_h2 {
-        error.with_context(
-            "HTTP/2 was used for HTTPS without reported h2 ALPN; \
-             the peer may not support HTTP/2",
-        )
-    } else {
-        error
-    }
-}
-
 /// Adjusts `request` to match `pooled` and records Extended CONNECT attempt state.
 ///
-/// Sets the wire version for multiplexed or negotiable requests, rejects incompatible
-/// versions on HTTP/1, and fills in the default port for plain CONNECT targets.
+/// Sets the wire version for multiplexed connections, rejects incompatible versions on
+/// HTTP/1, and fills in the default port for plain CONNECT targets.
 fn reconcile(
     request: &mut http::Request<Body>,
     pooled: &pool::Pooled,
-    negotiable: bool,
     plan: &upgrade::Plan,
     upgrade: &mut upgrade::State,
 ) -> Result<(), error::Error> {
@@ -323,7 +297,7 @@ fn reconcile(
         .map_err(|error| error.with_connect_info(pooled.connected().clone()))?;
 
     let multiplexed = version != Version::HTTP_11;
-    if multiplexed || negotiable {
+    if multiplexed {
         *request.version_mut() = version;
     } else if !matches!(request.version(), Version::HTTP_10 | Version::HTTP_11) {
         warn!(

@@ -15,9 +15,7 @@ use std::{
 
 use bytes::Bytes;
 use futures_util::{Sink, SinkExt, Stream, StreamExt, stream::FusedStream};
-use http::{
-    HeaderMap, HeaderName, HeaderValue, Method, StatusCode, Uri, Version, header, uri::Scheme,
-};
+use http::{HeaderMap, HeaderName, HeaderValue, Method, StatusCode, Uri, header, uri::Scheme};
 use pin_project_lite::pin_project;
 use tokio_tungstenite::tungstenite::{
     self,
@@ -31,7 +29,7 @@ use super::{
     response::Response,
     upgrade::{Protocol, Upgrade},
 };
-use crate::{Error, Upgraded, header::OrigHeaderMap, proxy::Proxy, reuse::Group};
+use crate::{Error, Upgraded, Version, header::OrigHeaderMap, proxy::Proxy, reuse::Group};
 
 /// A WebSocket stream.
 type WebSocketStream = tokio_tungstenite::WebSocketStream<Upgraded>;
@@ -72,6 +70,8 @@ impl WebSocketRequestBuilder {
 
     /// Sets the HTTP version used for the WebSocket handshake.
     ///
+    /// Accepts [`Version`] or [`http::Version`].
+    ///
     /// # Default
     ///
     /// - Uses the Extended CONNECT Protocol ([RFC 8441], [RFC 9220]) on an established pooled
@@ -108,8 +108,11 @@ impl WebSocketRequestBuilder {
     /// [RFC 8441]: https://www.rfc-editor.org/rfc/rfc8441
     /// [RFC 9220]: https://www.rfc-editor.org/rfc/rfc9220
     #[inline]
-    pub fn version(mut self, version: Version) -> Self {
-        self.version = Some(version);
+    pub fn version<V>(mut self, version: V) -> Self
+    where
+        V: Into<Version>,
+    {
+        self.version = Some(version.into());
         self
     }
 
@@ -469,7 +472,7 @@ impl WebSocketRequestBuilder {
 
         // Ensure the request is HTTP/1.1, HTTP/2 or HTTP/3
         let accept_key = match version {
-            None | Some(Version::HTTP_10 | Version::HTTP_11) => {
+            None | Some(Version::AUTO | Version::HTTP_10 | Version::HTTP_11) => {
                 // Generate a nonce if one wasn't provided
                 let nonce = self
                     .accept_key
@@ -483,12 +486,15 @@ impl WebSocketRequestBuilder {
                 );
 
                 *request.method_mut() = Method::GET;
-                *request.version_mut() = Some(Version::HTTP_11);
+                let adaptive = matches!(version, None | Some(Version::AUTO));
+                *request.version_mut() = if adaptive {
+                    version
+                } else {
+                    Some(Version::HTTP_11)
+                };
                 // The default route reuses an established HTTP/2 or HTTP/3 connection whose
                 // peer enabled extended CONNECT, otherwise opens a dedicated HTTP/1.1 socket.
-                *request.upgrade_mut() = version
-                    .is_none()
-                    .then(|| Upgrade::adaptive(Protocol::WEBSOCKET));
+                *request.upgrade_mut() = adaptive.then(|| Upgrade::adaptive(Protocol::WEBSOCKET));
                 Some(nonce)
             }
             #[cfg(feature = "http2")]

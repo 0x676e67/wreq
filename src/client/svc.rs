@@ -30,10 +30,9 @@ use super::{error, pool, proto};
 #[cfg(feature = "cookies")]
 use crate::cookie::CookieStore;
 use crate::{
-    Body,
+    Body, Version,
     config::{ConnectConfig, RequestConfig},
     conn::{self, Conn, Unnameable},
-    protocol::Protocol,
     reuse,
     rt::{DynRuntime, Executor, Timer},
 };
@@ -42,7 +41,7 @@ use crate::{
 /// the low-level [`Client`] service.
 #[derive(Default)]
 pub(super) struct Config {
-    pub(super) protocol: Protocol,
+    pub(super) version: Option<Version>,
     pub(super) config: ConnectConfig,
     pub(super) conn_config: conn::Config,
     pub(super) pool_config: pool::Config,
@@ -56,7 +55,7 @@ pub(super) struct Config {
 /// reconciliation, and retries unsent failures without cloning bodies.
 pub(super) struct Client<C = conn::ConnectService, R = DynRuntime> {
     pool: pool::Pool<reuse::Key, C, R>,
-    protocol: Protocol,
+    version: RequestConfig<Version>,
     config: RequestConfig<ConnectConfig>,
     #[cfg(feature = "cookies")]
     cookie_store: RequestConfig<Arc<dyn CookieStore>>,
@@ -93,7 +92,7 @@ impl Client {
     pub(super) fn new(
         runtime: DynRuntime,
         Config {
-            protocol,
+            version,
             config,
             conn_config,
             pool_config,
@@ -105,7 +104,7 @@ impl Client {
         let proto = proto::Builder::new(runtime.clone(), &config);
         Ok(Self {
             pool: pool::Pool::new(connector, runtime, pool_config, proto),
-            protocol,
+            version: RequestConfig::new(version),
             config: RequestConfig::new(config),
             #[cfg(feature = "cookies")]
             cookie_store: RequestConfig::new(cookie_store),
@@ -117,7 +116,7 @@ impl<C, R> Clone for Client<C, R> {
     fn clone(&self) -> Self {
         Self {
             pool: self.pool.clone(),
-            protocol: self.protocol,
+            version: self.version,
             config: self.config.clone(),
             #[cfg(feature = "cookies")]
             cookie_store: self.cookie_store.clone(),
@@ -143,7 +142,7 @@ where
     }
 
     fn call(&mut self, mut request: http::Request<Body>) -> Self::Future {
-        let dispatch = match Prepared::prepare(&mut request, self.protocol, &self.config) {
+        let dispatch = match Prepared::prepare(&mut request, &self.version, &self.config) {
             Ok(prepared) => Dispatch {
                 #[cfg(feature = "cookies")]
                 cookie_store: self.cookie_store.fetch(request.extensions()).cloned(),
@@ -189,7 +188,7 @@ mod tests {
     use futures_util::future::{self, Ready};
     #[cfg(feature = "cookies")]
     use http::{HeaderValue, header::COOKIE};
-    use http::{Method, Response, Uri, Version};
+    use http::{Method, Response, Uri};
     use tower::{BoxError, Service, ServiceExt};
 
     use super::{
@@ -200,16 +199,13 @@ mod tests {
     #[cfg(feature = "cookies")]
     use crate::cookie::{CookieStore, Cookies};
     use crate::{
-        Body,
+        Body, Version,
         client::{
             error::{self, ErrorKind},
-            pool, proto,
-            request::RequestVersion,
-            upgrade,
+            pool, proto, upgrade,
         },
         config::{ConnectConfig, RequestConfig},
         conn::{Conn, Unnameable},
-        protocol::Protocol,
         rt::{DynRuntime, tokio::TokioRuntime},
     };
 
@@ -251,7 +247,7 @@ mod tests {
                 config.pool_config,
                 proto,
             ),
-            protocol: config.protocol,
+            version: RequestConfig::new(config.version),
             config: RequestConfig::new(config.config),
             #[cfg(feature = "cookies")]
             cookie_store: RequestConfig::new(config.cookie_store),
@@ -261,26 +257,27 @@ mod tests {
     #[test]
     fn entry_checks_reject_requests_and_strip_userinfo_before_keying() {
         let connect_config = RequestConfig::new(ConnectConfig::default());
+        let auto = RequestConfig::default();
         let prepare = |mut request: http::Request<Body>| {
-            Prepared::prepare(&mut request, Protocol::Auto, &connect_config)
+            Prepared::prepare(&mut request, &auto, &connect_config)
                 .map(|prepared| (request, prepared))
         };
         for (method, version, uri, kind) in [
             (
                 Method::CONNECT,
-                Version::HTTP_10,
+                http::Version::HTTP_10,
                 "http://localhost/",
                 "UserUnsupportedRequestMethod",
             ),
             (
                 Method::GET,
-                Version::HTTP_09,
+                http::Version::HTTP_09,
                 "http://localhost/",
                 "UserUnsupportedVersion",
             ),
             (
                 Method::GET,
-                Version::HTTP_11,
+                http::Version::HTTP_11,
                 "/relative",
                 "UserAbsoluteUriRequired",
             ),
@@ -305,52 +302,97 @@ mod tests {
         assert_eq!(userinfo_req.uri(), "http://localhost/");
         assert_eq!(userinfo.key, plain.key);
 
-        let prepare_upgrade =
-            |method: Method, version: Option<Version>, mode: Protocol, u: upgrade::Upgrade| {
-                let mut builder = http::Request::builder()
-                    .method(method)
-                    .uri("https://localhost/");
-                if let Some(version) = version {
-                    builder = builder
-                        .version(version)
-                        .extension(RequestConfig::<RequestVersion>::new(Some(version)));
+        let prepare_upgrade = |method: Method,
+                               request_version: Option<Version>,
+                               client_version: Version,
+                               u: upgrade::Upgrade| {
+            let mut builder = http::Request::builder()
+                .method(method)
+                .uri("https://localhost/");
+            if let Some(request_version) = request_version {
+                if let Some(wire) = request_version.into_inner() {
+                    builder = builder.version(wire);
                 }
-                let mut request = builder
-                    .extension(RequestConfig::<upgrade::Upgrade>::new(Some(u)))
-                    .body(Body::default())
-                    .unwrap();
-                Prepared::prepare(&mut request, mode, &connect_config)
-            };
+                builder = builder.extension(RequestConfig::<Version>::new(request_version));
+            }
+            let mut request = builder
+                .extension(RequestConfig::<upgrade::Upgrade>::new(Some(u)))
+                .body(Body::default())
+                .unwrap();
+            let version = RequestConfig::new(client_version);
+            Prepared::prepare(&mut request, &version, &connect_config)
+        };
 
         #[cfg(feature = "http2")]
         let (_, plain_https) = prepare_uri("https://localhost/");
         let http1 =
-            prepare_upgrade(Method::GET, None, Protocol::Auto, upgrade::Upgrade::http1()).unwrap();
+            prepare_upgrade(Method::GET, None, Version::AUTO, upgrade::Upgrade::http1()).unwrap();
         assert!(http1.key.is_none() && http1.upgrade.is_none());
 
         let adaptive = prepare_upgrade(
             Method::GET,
             None,
-            Protocol::Auto,
+            Version::AUTO,
             upgrade::Upgrade::adaptive(upgrade::Protocol::WEBSOCKET),
         )
         .unwrap();
         assert!(adaptive.key.is_none());
         #[cfg(feature = "http2")]
-        assert_eq!(adaptive.upgrade.adaptive_key(), plain_https.key.as_ref());
+        {
+            assert_eq!(adaptive.upgrade.adaptive_key(), plain_https.key.as_ref());
 
-        for (method, version, mode, u, expected) in [
+            // Explicit HTTP/1.1 suppresses H2 probing even on an HTTP/2-only client.
+            let adaptive_h1 = prepare_upgrade(
+                Method::GET,
+                Some(Version::HTTP_11),
+                Version::HTTP_2,
+                upgrade::Upgrade::adaptive(upgrade::Protocol::WEBSOCKET),
+            )
+            .unwrap();
+            assert!(adaptive_h1.key.is_none() && adaptive_h1.upgrade.is_none());
+
+            // Explicit Auto probes the Auto pool group even on an HTTP/1-only client.
+            let adaptive_auto = prepare_upgrade(
+                Method::GET,
+                Some(Version::AUTO),
+                Version::HTTP_11,
+                upgrade::Upgrade::adaptive(upgrade::Protocol::WEBSOCKET),
+            )
+            .unwrap();
+            assert_eq!(
+                adaptive_auto.upgrade.adaptive_key(),
+                plain_https.key.as_ref()
+            );
+        }
+
+        // CONNECT with a config-level HTTP/1.0 override is rejected even for dedicated upgrades.
+        let mut connect_http10 = http::Request::connect("https://localhost/")
+            .extension(RequestConfig::<Version>::new(Version::HTTP_10))
+            .extension(RequestConfig::<upgrade::Upgrade>::new(
+                upgrade::Upgrade::http1(),
+            ))
+            .body(Body::default())
+            .unwrap();
+        assert_eq!(
+            Prepared::prepare(&mut connect_http10, &auto, &connect_config)
+                .err()
+                .unwrap()
+                .to_string(),
+            "client error (UserUnsupportedRequestMethod)"
+        );
+
+        for (method, request_version, client_version, u, expected) in [
             (
                 Method::GET,
                 None,
-                Protocol::Auto,
+                Version::AUTO,
                 upgrade::Upgrade::extended_connect(upgrade::Protocol::WEBSOCKET),
                 "client error (UserUnsupportedRequestMethod)",
             ),
             (
                 Method::CONNECT,
                 Some(Version::HTTP_11),
-                Protocol::Auto,
+                Version::AUTO,
                 upgrade::Upgrade::extended_connect(upgrade::Protocol::WEBSOCKET),
                 "client error (UserUnsupportedVersion): extended CONNECT requires HTTP/2 or HTTP/3",
             ),
@@ -358,7 +400,7 @@ mod tests {
             (
                 Method::GET,
                 Some(Version::HTTP_2),
-                Protocol::Auto,
+                Version::AUTO,
                 upgrade::Upgrade::http1(),
                 "client error (UserUnsupportedVersion)",
             ),
@@ -366,13 +408,13 @@ mod tests {
             (
                 Method::CONNECT,
                 None,
-                Protocol::Http3,
+                Version::HTTP_3,
                 upgrade::Upgrade::extended_connect(upgrade::Protocol::from_static("custom")),
                 "client error (UserUnsupportedVersion): extended CONNECT protocol is not supported on HTTP/3",
             ),
         ] {
             assert_eq!(
-                prepare_upgrade(method, version, mode, u)
+                prepare_upgrade(method, request_version, client_version, u)
                     .err()
                     .unwrap()
                     .to_string(),
@@ -386,7 +428,7 @@ mod tests {
             let adaptive_h3 = prepare_upgrade(
                 Method::GET,
                 None,
-                Protocol::Http3,
+                Version::HTTP_3,
                 upgrade::Upgrade::adaptive(upgrade::Protocol::from_static("custom")),
             )
             .unwrap();
@@ -399,22 +441,22 @@ mod tests {
         use http_body_util::BodyExt;
 
         let connect_config = RequestConfig::new(ConnectConfig::default());
+        let auto = RequestConfig::default();
         for reused in [true, false] {
             let mut calls = 0;
             let mut request = http::Request::builder()
-                .version(Version::HTTP_10)
+                .version(http::Version::HTTP_10)
                 .uri("http://localhost/upload?part=1")
                 .body(Body::from("payload"))
                 .unwrap();
-            let prepared =
-                Prepared::prepare(&mut request, Protocol::Auto, &connect_config).unwrap();
+            let prepared = Prepared::prepare(&mut request, &auto, &connect_config).unwrap();
             assert!(prepared.key.is_some());
 
             let mut retry = Retry::new(request, |mut request: http::Request<Body>| {
                 calls += 1;
                 if calls == 1 {
                     *request.uri_mut() = Uri::from_static("/upload?part=1");
-                    *request.version_mut() = Version::HTTP_2;
+                    *request.version_mut() = http::Version::HTTP_2;
                     #[cfg(feature = "cookies")]
                     request
                         .headers_mut()
@@ -431,7 +473,7 @@ mod tests {
                     }
                 } else {
                     assert_eq!(request.uri(), "http://localhost/upload?part=1");
-                    assert_eq!(request.version(), Version::HTTP_10);
+                    assert_eq!(request.version(), http::Version::HTTP_10);
                     #[cfg(feature = "cookies")]
                     assert!(!request.headers().contains_key(COOKIE));
                     if calls == 2 {
@@ -532,7 +574,7 @@ mod tests {
         config.insert(DialOption(1));
         let mut client = client(
             Config {
-                protocol: Protocol::Http1,
+                version: Some(Version::HTTP_11),
                 config,
                 ..Config::default()
             },
@@ -645,31 +687,32 @@ mod tests {
         use http::header::{CONNECTION, SEC_WEBSOCKET_KEY, UPGRADE};
 
         let connect_config = RequestConfig::new(ConnectConfig::default());
-        for (method, orig_version, mode, target_version, protocol, expected_headers) in [
+        let auto = RequestConfig::default();
+        for (method, orig_version, client_version, target_version, protocol, expected_headers) in [
             #[cfg(feature = "http2")]
             (
                 Method::GET,
-                Version::HTTP_11,
-                Protocol::Auto,
-                Version::HTTP_2,
+                http::Version::HTTP_11,
+                Version::AUTO,
+                http::Version::HTTP_2,
                 upgrade::Protocol::WEBSOCKET,
                 ["origin", "x-keep"].as_slice(),
             ),
             #[cfg(feature = "http3")]
             (
                 Method::GET,
-                Version::HTTP_11,
-                Protocol::Http3,
+                http::Version::HTTP_11,
                 Version::HTTP_3,
+                http::Version::HTTP_3,
                 upgrade::Protocol::WEBSOCKET,
                 ["origin", "x-keep"].as_slice(),
             ),
             #[cfg(feature = "http2")]
             (
                 Method::POST,
-                Version::HTTP_10,
-                Protocol::Http2,
+                http::Version::HTTP_10,
                 Version::HTTP_2,
+                http::Version::HTTP_2,
                 upgrade::Protocol::from_static("custom"),
                 ["origin", "sec-websocket-key", "x-keep"].as_slice(),
             ),
@@ -690,7 +733,8 @@ mod tests {
                 .body(Body::default())
                 .unwrap();
             let original = request.headers().clone();
-            let prepared = Prepared::prepare(&mut request, mode, &connect_config).unwrap();
+            let version = RequestConfig::new(client_version);
+            let prepared = Prepared::prepare(&mut request, &version, &connect_config).unwrap();
             let ((), state) = prepared
                 .upgrade
                 .try_adaptive(&mut request, |_| Some(()), |_| target_version)
@@ -705,12 +749,13 @@ mod tests {
                     .extensions()
                     .get::<http2::ext::Protocol>()
                     .map(http2::ext::Protocol::as_str),
-                (target_version == Version::HTTP_2).then_some(protocol.as_str())
+                (target_version == http::Version::HTTP_2).then_some(protocol.as_str())
             );
             #[cfg(feature = "http3")]
             assert_eq!(
                 request.extensions().get::<netty::http3::Protocol>(),
-                (target_version == Version::HTTP_3).then_some(&netty::http3::Protocol::WEBSOCKET)
+                (target_version == http::Version::HTTP_3)
+                    .then_some(&netty::http3::Protocol::WEBSOCKET)
             );
             assert!(
                 request
@@ -750,8 +795,7 @@ mod tests {
                 )))
                 .body(body)
                 .unwrap();
-            let prepared =
-                Prepared::prepare(&mut request, Protocol::Auto, &connect_config).unwrap();
+            let prepared = Prepared::prepare(&mut request, &auto, &connect_config).unwrap();
             assert!(prepared.key.is_none() && prepared.upgrade.is_none());
         }
 
@@ -771,7 +815,7 @@ mod tests {
                 .body(body)
                 .unwrap();
             assert_eq!(
-                Prepared::prepare(&mut request, Protocol::Auto, &connect_config)
+                Prepared::prepare(&mut request, &auto, &connect_config)
                     .err()
                     .unwrap()
                     .to_string(),
@@ -786,12 +830,12 @@ mod tests {
                 .extension(http2::ext::Protocol::from_static("websocket"))
                 .body(Body::default())
                 .unwrap();
-            let prepared = Prepared::prepare(&mut get, Protocol::Auto, &connect_config).unwrap();
+            let prepared = Prepared::prepare(&mut get, &auto, &connect_config).unwrap();
             let mut state = upgrade::State::none();
             assert_eq!(
                 prepared
                     .upgrade
-                    .reconcile(&mut get, &mut state, Version::HTTP_11, Some(false))
+                    .reconcile(&mut get, &mut state, http::Version::HTTP_11, Some(false))
                     .unwrap_err()
                     .to_string(),
                 "client error (UserUnsupportedVersion): extended CONNECT protocol does not match the connection's HTTP version"
@@ -799,7 +843,7 @@ mod tests {
             assert_eq!(
                 prepared
                     .upgrade
-                    .reconcile(&mut get, &mut state, Version::HTTP_2, Some(true))
+                    .reconcile(&mut get, &mut state, http::Version::HTTP_2, Some(true))
                     .unwrap_err()
                     .to_string(),
                 "client error (UserUnsupportedRequestMethod)"
@@ -814,7 +858,7 @@ mod tests {
                     .reconcile(
                         &mut connect_with_body,
                         &mut state,
-                        Version::HTTP_2,
+                        http::Version::HTTP_2,
                         Some(true)
                     )
                     .unwrap_err()

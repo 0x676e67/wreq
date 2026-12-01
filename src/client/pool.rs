@@ -39,7 +39,6 @@ use futures_util::{
     FutureExt, TryFutureExt,
     future::{BoxFuture, lazy},
 };
-use http::Version;
 use netty::conn::ResponseFuture;
 use tower::{BoxError, Layer, Service, ServiceBuilder, ServiceExt};
 #[cfg(feature = "http2")]
@@ -64,10 +63,9 @@ use super::{
     proto::{self, Established, http1},
 };
 use crate::{
-    Body,
+    Body, Version,
     config::ConnectConfig,
     conn::{Conn, Connected, Request, Unnameable},
-    protocol::Protocol,
     rt::{Executor, Timer},
     sync::{Mutex, MutexGuard},
 };
@@ -382,7 +380,7 @@ where
         let discarded = entry.prune(expiry);
         #[cfg(feature = "http2")]
         if self.inner.has_max_size
-            && request.protocol() == Protocol::Auto
+            && request.version() == Version::AUTO
             && let Some(pooled) = entry.checkout_ready(expiry)
         {
             // An established sender does not need an upgrade notification.
@@ -489,9 +487,9 @@ impl Pooled {
 
     /// Returns the HTTP version of this connection (HTTP/1 reports HTTP/1.1).
     #[must_use]
-    pub(super) fn version(&self) -> Version {
+    pub(super) fn version(&self) -> http::Version {
         match &self.inner {
-            PooledInner::Http1(_) => Version::HTTP_11,
+            PooledInner::Http1(_) => http::Version::HTTP_11,
             #[cfg(any(feature = "http2", feature = "http3"))]
             PooledInner::Mux(service) => service.inner().version(),
         }
@@ -645,7 +643,7 @@ where
                 // Keep a weak handle to the group mutex for direct mux generation
                 // discard without locking the outer map; HTTP/1 never uses it.
                 #[cfg(any(feature = "http2", feature = "http3"))]
-                let group = if request.protocol() == Protocol::Http1 {
+                let group = if request.version().is_http1() {
                     std::sync::Weak::new()
                 } else {
                     Arc::downgrade(&shared)
@@ -879,13 +877,13 @@ impl<C, R: Executor + Timer + Clone + 'static> PoolTargeter<C, R> {
 
         // Fixed protocol modes use smaller service graphs; only Auto needs both
         // pools and negotiation: https://github.com/hyperium/hyper/issues/3948
-        match request.protocol() {
-            Protocol::Http1 => {
+        match request.version() {
+            Version::HTTP_10 | Version::HTTP_11 => {
                 let service = self.http1_pool(&state, &shared, config).layer(connect());
                 Arc::new(ServiceEntry { service, state })
             }
             #[cfg(feature = "http2")]
-            Protocol::Http2 => Arc::new(ServiceEntry {
+            Version::HTTP_2 => Arc::new(ServiceEntry {
                 service: ServiceBuilder::new()
                     .layer_fn(|maker| Singleton::new(maker, shared.clone()))
                     .layer(self.proto.http2(config))
@@ -893,7 +891,7 @@ impl<C, R: Executor + Timer + Clone + 'static> PoolTargeter<C, R> {
                 state,
             }),
             #[cfg(feature = "http3")]
-            Protocol::Http3 => Arc::new(ServiceEntry {
+            Version::HTTP_3 => Arc::new(ServiceEntry {
                 service: ServiceBuilder::new()
                     .layer_fn(|maker| Singleton::new(maker, shared.clone()))
                     .layer(self.proto.http3(config))
@@ -901,7 +899,7 @@ impl<C, R: Executor + Timer + Clone + 'static> PoolTargeter<C, R> {
                 state,
             }),
             #[cfg(feature = "http2")]
-            Protocol::Auto => {
+            _ => {
                 let inspect: fn(&Established) -> bool =
                     |established| established.connected().is_negotiated_h2();
                 let upgrade = ServiceBuilder::new()
@@ -916,7 +914,7 @@ impl<C, R: Executor + Timer + Clone + 'static> PoolTargeter<C, R> {
                 Arc::new(ServiceEntry { service, state })
             }
             #[cfg(not(feature = "http2"))]
-            Protocol::Auto => {
+            _ => {
                 let service = self.http1_pool(&state, &shared, config).layer(connect());
                 Arc::new(ServiceEntry { service, state })
             }

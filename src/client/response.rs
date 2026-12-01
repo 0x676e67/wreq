@@ -7,7 +7,7 @@ use std::{
 use bytes::Bytes;
 #[cfg(feature = "stream")]
 use futures_util::Stream;
-use http::{HeaderMap, StatusCode, Uri, Version};
+use http::{HeaderMap, StatusCode, Uri};
 use http_body::{Body as HttpBody, Frame};
 use http_body_util::{BodyExt, Collected};
 use netty::ext::ReasonPhrase;
@@ -22,7 +22,7 @@ use {
 #[cfg(feature = "cookies")]
 use crate::cookie;
 use crate::{
-    Body, Error,
+    Body, Error, Version,
     conn::{Connected, HttpInfo},
     error::BoxError,
     ext::RequestUri,
@@ -67,7 +67,7 @@ impl Response {
     /// Get the HTTP [`Version`] of this [`Response`].
     #[inline]
     pub fn version(&self) -> Version {
-        self.res.version()
+        self.res.version().into()
     }
 
     /// Get the [`HeaderMap`] of this [`Response`].

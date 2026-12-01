@@ -65,13 +65,12 @@ use crate::cookie;
 #[cfg(feature = "http2")]
 use crate::http2::Http2Options;
 use crate::{
-    IntoUri, Method, Proxy,
+    IntoUri, Method, Proxy, Version,
     conn::{BoxedConnectService, Conn, Unnameable},
     dns::IntoResolve,
     error::Error,
     header::OrigHeaderMap,
     http1::Http1Options,
-    protocol::Protocol,
     proxy::Matcher as ProxyMatcher,
     redirect::{self, FollowRedirectPolicy},
     retry,
@@ -978,15 +977,14 @@ impl ClientBuilder {
     /// [`version`](RequestBuilder::version) overrides this client setting.
     #[inline]
     pub fn http1_only(mut self) -> ClientBuilder {
-        self.config.svc.protocol = Protocol::Http1;
+        self.config.svc.version = Some(Version::HTTP_11);
         self
     }
 
     /// Uses HTTP/2 without falling back to HTTP/1.
     ///
     /// Cleartext connections use prior knowledge, without an HTTP/1 Upgrade.
-    /// TLS connections offer only `h2` through ALPN; if the peer omits ALPN,
-    /// the client still attempts H2 and fails if the peer cannot speak it.
+    /// TLS connections offer only `h2` through ALPN and fail if the peer does not select it.
     /// An explicit HTTP/1 [`version`](RequestBuilder::version) on a request
     /// overrides this setting, as does HTTP/3 with the `http3` feature, which
     /// connects over QUIC. A WebSocket handshake without an explicit version
@@ -995,7 +993,7 @@ impl ClientBuilder {
     #[cfg(feature = "http2")]
     #[cfg_attr(docsrs, doc(cfg(feature = "http2")))]
     pub fn http2_only(mut self) -> ClientBuilder {
-        self.config.svc.protocol = Protocol::Http2;
+        self.config.svc.version = Some(Version::HTTP_2);
         self
     }
 
@@ -1009,10 +1007,11 @@ impl ClientBuilder {
     /// [`version`](RequestBuilder::version) overrides this setting. A WebSocket handshake without
     /// an explicit version uses an established HTTP/3 connection whose peer enabled extended
     /// CONNECT, otherwise a dedicated HTTP/1.1 connection.
+    #[inline]
     #[cfg(feature = "http3")]
     #[cfg_attr(docsrs, doc(cfg(feature = "http3")))]
     pub fn http3_only(mut self) -> ClientBuilder {
-        self.config.svc.protocol = Protocol::Http3;
+        self.config.svc.version = Some(Version::HTTP_3);
         self
     }
 

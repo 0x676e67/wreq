@@ -10,13 +10,14 @@ use std::{
 use futures_util::future::{self, BoxFuture, Either, Ready};
 use http::Uri;
 #[cfg(feature = "socks")]
-use netty::proxy::socks::{DnsResolve, SocksConnector, Version};
+use netty::proxy::socks::{self, DnsResolve, SocksConnector};
 use netty::proxy::tunnel::{TunnelConnector, TunnelError};
 use tower::{BoxError, Service, ServiceExt, service_fn};
 
 #[cfg(feature = "socks")]
 use crate::dns::{DynResolver, Name};
 use crate::{
+    Version,
     config::ConnectConfig,
     conn::{
         Conn, Connected, HttpInfo, Io, Request, Routed, Transport,
@@ -25,7 +26,6 @@ use crate::{
     },
     error::{ProxyConnect, ProxyMismatch},
     ext::UriExt,
-    protocol::Protocol,
     proxy::{Intercepted, matcher::Intercept},
     rt::Connection,
     tls::{
@@ -135,8 +135,8 @@ impl State {
                     proxy.uri().scheme_str() =>
             {
                 let version = match scheme {
-                    "socks4" | "socks4a" => Version::V4,
-                    _ => Version::V5,
+                    "socks4" | "socks4a" => socks::Version::V4,
+                    _ => socks::Version::V5,
                 };
                 let dns = match scheme {
                     "socks4a" | "socks5h" => DnsResolve::Remote,
@@ -218,7 +218,7 @@ impl State {
                 (
                     tls,
                     request.uri().clone(),
-                    alpn(request.protocol()),
+                    alpn(request.version()),
                     request.body().clone(),
                 )
             });
@@ -256,7 +256,7 @@ async fn finish(
                 io,
                 request.uri(),
                 tls_peer,
-                alpn(request.protocol()),
+                alpn(request.version()),
                 remote_addr.map(|addr| addr.ip()),
                 request.body(),
             )
@@ -288,6 +288,8 @@ async fn finish(
                 .is_some_and(|alpn| AlpnProtocol::HTTP2.eq(alpn))
             {
                 connected = connected.negotiated_h2();
+            } else if request.version() == Version::HTTP_2 {
+                return Err("HTTP/2 over TLS requires h2 ALPN".into());
             }
             if tls.tls_info() {
                 connected = connected.extra(tls_info(
@@ -304,15 +306,13 @@ async fn finish(
     })
 }
 
-/// Returns the ALPN override for an explicit stream protocol.
-fn alpn(protocol: Protocol) -> Option<AlpnProtocol> {
-    match protocol {
-        Protocol::Http1 => Some(AlpnProtocol::HTTP1),
+/// Returns the ALPN override for an explicit stream HTTP version.
+fn alpn(version: Version) -> Option<AlpnProtocol> {
+    match version {
+        Version::HTTP_10 | Version::HTTP_11 => Some(AlpnProtocol::HTTP1),
         #[cfg(feature = "http2")]
-        Protocol::Http2 => Some(AlpnProtocol::HTTP2),
-        Protocol::Auto => None,
-        #[cfg(feature = "http3")]
-        Protocol::Http3 => None,
+        Version::HTTP_2 => Some(AlpnProtocol::HTTP2),
+        _ => None,
     }
 }
 
@@ -322,7 +322,7 @@ fn socks_connector<C, R>(
     proxy: &Intercept,
     hop: C,
     resolver: R,
-    (version, dns): (Version, DnsResolve),
+    (version, dns): (socks::Version, DnsResolve),
 ) -> SocksConnector<C, R> {
     let mut connector = SocksConnector::new(proxy.uri().clone(), hop, resolver);
     connector.set_auth(proxy.raw_auth());
