@@ -2,7 +2,7 @@
 name = "wreq"
 version = "0.16.1"
 description = "An ergonomic, privacy-aware Rust HTTP Client"
-keywords = ["http", "client", "ja3", "ja4"]
+keywords = ["http", "client", "quic", "ja3", "ja4"]
 categories = ["web-programming::http-client"]
 repository = "https://github.com/0x676e67/wreq"
 documentation = "https://docs.rs/wreq"
