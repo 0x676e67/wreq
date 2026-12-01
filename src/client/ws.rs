@@ -38,8 +38,6 @@ type WebSocketStream = tokio_tungstenite::WebSocketStream<Upgraded>;
 /// websocket handshake when sent.
 pub struct WebSocketRequestBuilder {
     inner: RequestBuilder,
-    /// Handshake version from [`Self::version`]; `None` selects the default route.
-    version: Option<Version>,
     accept_key: Option<Cow<'static, str>>,
     protocols: Option<Vec<Cow<'static, str>>>,
     config: WebSocketConfig,
@@ -50,7 +48,6 @@ impl WebSocketRequestBuilder {
     pub fn new(inner: RequestBuilder) -> Self {
         Self {
             inner,
-            version: None,
             accept_key: None,
             protocols: None,
             config: WebSocketConfig::default(),
@@ -103,7 +100,7 @@ impl WebSocketRequestBuilder {
     ///
     /// - [`Version::HTTP_10`] is sent as HTTP/1.1
     /// - [`Version::HTTP_09`], and [`Version::HTTP_2`] or [`Version::HTTP_3`] without its feature,
-    ///   fail the handshake with an upgrade error
+    ///   fail the handshake
     ///
     /// [RFC 8441]: https://www.rfc-editor.org/rfc/rfc8441
     /// [RFC 9220]: https://www.rfc-editor.org/rfc/rfc9220
@@ -112,7 +109,7 @@ impl WebSocketRequestBuilder {
     where
         V: Into<Version>,
     {
-        self.version = Some(version.into());
+        self.inner = self.inner.version(version);
         self
     }
 
@@ -461,7 +458,7 @@ impl WebSocketRequestBuilder {
             *uri = Uri::from_parts(parts).map_err(Error::builder)?;
         }
 
-        let version = self.version;
+        let version = request.version();
 
         // Set the headers for the websocket handshake
         let headers = request.headers_mut();
@@ -472,7 +469,7 @@ impl WebSocketRequestBuilder {
 
         // Ensure the request is HTTP/1.1, HTTP/2 or HTTP/3
         let accept_key = match version {
-            None | Some(Version::AUTO | Version::HTTP_10 | Version::HTTP_11) => {
+            None | Some(Version::HTTP_10 | Version::HTTP_11) => {
                 // Generate a nonce if one wasn't provided
                 let nonce = self
                     .accept_key
@@ -486,32 +483,22 @@ impl WebSocketRequestBuilder {
                 );
 
                 *request.method_mut() = Method::GET;
-                let adaptive = matches!(version, None | Some(Version::AUTO));
-                *request.version_mut() = if adaptive {
-                    version
+                if version.is_none() {
+                    // The default route reuses an established HTTP/2 or HTTP/3 connection whose
+                    // peer enabled extended CONNECT, otherwise opens a dedicated HTTP/1.1 socket.
+                    *request.upgrade_mut() = Some(Upgrade::adaptive(Protocol::WEBSOCKET));
                 } else {
-                    Some(Version::HTTP_11)
-                };
-                // The default route reuses an established HTTP/2 or HTTP/3 connection whose
-                // peer enabled extended CONNECT, otherwise opens a dedicated HTTP/1.1 socket.
-                *request.upgrade_mut() = adaptive.then(|| Upgrade::adaptive(Protocol::WEBSOCKET));
+                    *request.version_mut() = Some(Version::HTTP_11);
+                    *request.upgrade_mut() = None;
+                }
                 Some(nonce)
             }
-            #[cfg(feature = "http2")]
-            Some(Version::HTTP_2) => {
+            Some(Version::HTTP_2 | Version::HTTP_3) => {
                 *request.method_mut() = Method::CONNECT;
-                *request.version_mut() = Some(Version::HTTP_2);
                 *request.upgrade_mut() = Some(Upgrade::extended_connect(Protocol::WEBSOCKET));
                 None
             }
-            #[cfg(feature = "http3")]
-            Some(Version::HTTP_3) => {
-                *request.method_mut() = Method::CONNECT;
-                *request.version_mut() = Some(Version::HTTP_3);
-                *request.upgrade_mut() = Some(Upgrade::extended_connect(Protocol::WEBSOCKET));
-                None
-            }
-            unsupported => {
+            Some(unsupported) => {
                 return Err(Error::upgrade(format!(
                     "unsupported version: {unsupported:?}"
                 )));
