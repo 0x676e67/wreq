@@ -17,7 +17,7 @@ pub trait SslConnectorBuilderExt {
     fn set_cert_store(self, store: Option<&CertStore>) -> crate::Result<SslConnectorBuilder>;
 
     /// Configure the certificate verification for the given `SslConnectorBuilder`.
-    fn set_cert_verification(self, enable: bool) -> SslConnectorBuilder;
+    fn set_verify_cert(self, enabled: bool) -> SslConnectorBuilder;
 
     /// Configure the certificate compressors for the given `SslConnectorBuilder`.
     fn set_cert_compressors(
@@ -84,8 +84,8 @@ impl SslConnectorBuilderExt for SslConnectorBuilder {
         Ok(self)
     }
 
-    fn set_cert_verification(mut self, enable: bool) -> SslConnectorBuilder {
-        self.set_verify(if enable {
+    fn set_verify_cert(mut self, enabled: bool) -> SslConnectorBuilder {
+        self.set_verify(if enabled {
             SslVerifyMode::PEER
         } else {
             SslVerifyMode::NONE

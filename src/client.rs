@@ -528,8 +528,8 @@ impl ClientBuilder {
                     .max_version(config.tls_max_version)
                     .min_version(config.tls_min_version)
                     .tls_sni(config.tls_sni)
-                    .verify_hostname(config.tls_verify_hostname)
                     .verify_cert(config.tls_verify_cert)
+                    .verify_hostname(config.tls_verify_hostname)
                     .session_store(config.tls_session_cache)
                 })
                 .with_http(|http| {
