@@ -95,7 +95,7 @@ pub struct TlsConnectorBuilder {
     max_version: Option<TlsVersion>,
     min_version: Option<TlsVersion>,
     tls_sni: bool,
-    verify_cert: bool,
+    verify: bool,
     verify_hostname: bool,
     identity: Option<Identity>,
     cert_store: Option<CertStore>,
@@ -145,7 +145,7 @@ impl TlsConnector {
             max_version: None,
             identity: None,
             tls_sni: true,
-            verify_cert: true,
+            verify: true,
             verify_hostname: true,
             cert_store: None,
             keylog: None,
@@ -322,8 +322,8 @@ impl TlsConnectorBuilder {
 
     /// Sets the certificate verification flag.
     #[inline]
-    pub fn verify_cert(mut self, enabled: bool) -> Self {
-        self.verify_cert = enabled;
+    pub fn verify(mut self, enabled: bool) -> Self {
+        self.verify = enabled;
         self
     }
 
@@ -363,7 +363,7 @@ impl TlsConnectorBuilder {
             .map_err(Error::tls)?
             .set_identity(self.identity.as_ref())?
             .set_cert_store(self.cert_store.as_ref())?
-            .set_verify_cert(self.verify_cert)
+            .with_verify(self.verify)
             .set_cert_compressors(opts.certificate_compressors.as_deref())?;
 
         // The specification distinguishes an empty requested list from omitting the extension.
