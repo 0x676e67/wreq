@@ -561,7 +561,7 @@ async fn proxy_tunnel_connect_error() {
     }
 
     let client = Client::builder()
-        .tls_cert_verification(false)
+        .tls_verify_cert(false)
         .no_proxy()
         .dns_resolver(Resolver)
         .build()

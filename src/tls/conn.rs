@@ -98,7 +98,7 @@ pub struct TlsConnectorBuilder {
     verify_hostname: bool,
     identity: Option<Identity>,
     cert_store: Option<CertStore>,
-    cert_verification: bool,
+    verify_cert: bool,
     keylog: Option<KeyLog>,
     session_cache: Arc<dyn TlsSessionCache>,
 }
@@ -147,7 +147,7 @@ impl TlsConnector {
             tls_sni: true,
             verify_hostname: true,
             cert_store: None,
-            cert_verification: true,
+            verify_cert: true,
             keylog: None,
             session_cache: Arc::new(LruTlsSessionCache::new(8)),
         }
@@ -295,8 +295,8 @@ impl TlsConnectorBuilder {
 
     /// Sets the certificate verification flag.
     #[inline]
-    pub fn cert_verification(mut self, enabled: bool) -> Self {
-        self.cert_verification = enabled;
+    pub fn verify_cert(mut self, enabled: bool) -> Self {
+        self.verify_cert = enabled;
         self
     }
 
@@ -363,7 +363,7 @@ impl TlsConnectorBuilder {
             .map_err(Error::tls)?
             .set_identity(self.identity.as_ref())?
             .set_cert_store(self.cert_store.as_ref())?
-            .set_cert_verification(self.cert_verification)
+            .set_cert_verification(self.verify_cert)
             .set_cert_compressors(opts.certificate_compressors.as_deref())?;
 
         // The specification distinguishes an empty requested list from omitting the extension.

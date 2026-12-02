@@ -52,7 +52,7 @@ async fn main() -> wreq::Result<()> {
     // Skip certificate verification for self-signed certificates
     let client = Client::builder()
         .tls_info(true)
-        .tls_cert_verification(false)
+        .tls_verify_cert(false)
         .build()?;
 
     // Use the API you're already familiar with

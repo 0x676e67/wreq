@@ -218,7 +218,7 @@ struct Config {
     tls_keylog: Option<KeyLog>,
     tls_identity: Option<Identity>,
     tls_cert_store: Option<CertStore>,
-    tls_cert_verification: bool,
+    tls_verify_cert: bool,
     tls_verify_hostname: bool,
     tls_min_version: Option<TlsVersion>,
     tls_max_version: Option<TlsVersion>,
@@ -309,7 +309,7 @@ impl Client {
                 tls_keylog: None,
                 tls_identity: None,
                 tls_cert_store: None,
-                tls_cert_verification: true,
+                tls_verify_cert: true,
                 tls_verify_hostname: true,
                 tls_min_version: None,
                 tls_max_version: None,
@@ -529,7 +529,7 @@ impl ClientBuilder {
                     .min_version(config.tls_min_version)
                     .tls_sni(config.tls_sni)
                     .verify_hostname(config.tls_verify_hostname)
-                    .cert_verification(config.tls_cert_verification)
+                    .verify_cert(config.tls_verify_cert)
                     .session_store(config.tls_session_cache)
                 })
                 .with_http(|http| {
@@ -1417,20 +1417,18 @@ impl ClientBuilder {
         self
     }
 
-    /// Controls the use of certificate validation.
+    /// Controls TLS certificate verification.
     ///
     /// Defaults to `true`.
     ///
     /// # Warning
     ///
-    /// You should think very carefully before using this method. If
-    /// invalid certificates are trusted, *any* certificate for *any* site
-    /// will be trusted for use. This includes expired certificates. This
-    /// introduces significant vulnerabilities, and should only be used
-    /// as a last resort.
+    /// Setting this to `false` accepts untrusted or expired certificates and hostname
+    /// mismatches, even when [`tls_verify_hostname`](Self::tls_verify_hostname) is enabled.
+    /// This makes the connection vulnerable to man-in-the-middle attacks.
     #[inline]
-    pub fn tls_cert_verification(mut self, cert_verification: bool) -> ClientBuilder {
-        self.config.tls_cert_verification = cert_verification;
+    pub fn tls_verify_cert(mut self, verify_cert: bool) -> ClientBuilder {
+        self.config.tls_verify_cert = verify_cert;
         self
     }
 
