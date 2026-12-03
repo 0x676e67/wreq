@@ -154,7 +154,8 @@ impl TlsConnector {
     }
 
     fn setup_ssl(&self, uri: Uri) -> Result<Ssl, BoxError> {
-        let cfg = self.ssl.configure()?;
+        let mut cfg = self.ssl.configure()?;
+        cfg.set_verify_hostname(self.settings.verify_hostname);
         let host = uri.host().ok_or("URI missing host")?;
         let host = Self::normalize_host(host);
         let ssl = cfg.into_ssl(host)?;
@@ -362,8 +363,7 @@ impl TlsConnectorBuilder {
         let mut connector = SslConnector::bare_builder(SslMethod::tls())
             .map_err(Error::tls)?
             .set_identity(self.identity.as_ref())?
-            .set_cert_store(self.cert_store.as_ref())?
-            .set_verify_peer(self.verify)
+            .set_verify_peer(self.verify, self.cert_store.as_ref())?
             .set_cert_compressors(opts.certificate_compressors.as_deref())?;
 
         // The specification distinguishes an empty requested list from omitting the extension.
@@ -479,7 +479,7 @@ impl TlsConnectorBuilder {
         // Create the handshake settings with the default session cache capacity.
         let settings = HandshakeSettings {
             tls_sni: self.tls_sni,
-            verify_hostname: self.verify_hostname,
+            verify_hostname: self.verify && self.verify_hostname,
             no_ticket: opts.psk_skip_session_ticket,
             alpn_protocols,
             alps_protocols: opts.alps_protocols.clone(),
