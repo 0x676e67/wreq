@@ -108,7 +108,7 @@ async fn http3_setup_does_not_wait_for_stream_credit() {
     let client = Client::builder_tokio()
         .no_proxy()
         .http3_only()
-        .tls_cert_verification(false)
+        .tls_verify(false)
         .connect_timeout(Duration::from_millis(500))
         .build()
         .unwrap();
