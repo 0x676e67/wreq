@@ -44,13 +44,9 @@ pub struct Policy {
 pub struct Request<'a>(&'a mut http::Request<()>);
 
 /// The response for one hop, together with the method and URI that produced it.
-#[derive(Debug)]
 pub struct Response<'a> {
-    method: &'a Method,
-    uri: &'a Uri,
-    status: StatusCode,
-    version: Version,
-    headers: &'a HeaderMap,
+    request: &'a http::Request<()>,
+    response: &'a http::Response<()>,
 }
 
 /// A type that holds information on the next request and previous requests
@@ -353,27 +349,39 @@ impl fmt::Debug for Request<'_> {
 impl Response<'_> {
     /// Returns the request method that produced this response.
     pub fn method(&self) -> &Method {
-        self.method
+        self.request.method()
     }
 
     /// Returns the URI that produced this response.
     pub fn uri(&self) -> &Uri {
-        self.uri
+        self.request.uri()
     }
 
     /// Returns the response status.
     pub fn status(&self) -> StatusCode {
-        self.status
+        self.response.status()
     }
 
     /// Returns the HTTP version of this response.
     pub fn version(&self) -> Version {
-        self.version
+        self.response.version()
     }
 
     /// Returns the response headers.
     pub fn headers(&self) -> &HeaderMap {
-        self.headers
+        self.response.headers()
+    }
+}
+
+impl fmt::Debug for Response<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Response")
+            .field("method", self.method())
+            .field("uri", self.uri())
+            .field("status", &self.status())
+            .field("version", &self.version())
+            .field("headers", self.headers())
+            .finish()
     }
 }
 
@@ -609,25 +617,28 @@ impl FollowRedirectPolicy {
     pub(crate) fn on_response<B>(
         &self,
         request: &http::Request<()>,
-        response: &http::Response<B>,
-    ) -> ControlFlow<()> {
+        mut response: http::Response<B>,
+    ) -> ControlFlow<http::Response<B>, http::Response<B>> {
         if let Some(callback) = self
             .policy
             .as_ref()
             .and_then(|policy| policy.on_response.as_ref())
         {
-            callback(Response {
-                method: request.method(),
-                uri: request.uri(),
-                status: response.status(),
-                version: response.version(),
-                headers: response.headers(),
-            })?;
+            let (parts, body) = response.into_parts();
+            let head = http::Response::from_parts(parts, ());
+            let flow = callback(Response {
+                request,
+                response: &head,
+            });
+            response = head.map(|()| body);
+            if flow.is_break() {
+                return ControlFlow::Break(response);
+            }
         }
         if self.follows_redirects() {
-            ControlFlow::Continue(())
+            ControlFlow::Continue(response)
         } else {
-            ControlFlow::Break(())
+            ControlFlow::Break(response)
         }
     }
 
