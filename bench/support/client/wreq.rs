@@ -24,7 +24,7 @@ pub(super) fn create_client(
         .no_proxy()
         .redirect(::wreq::redirect::Policy::none())
         .pool_strategy(pool_strategy)
-        .tls_cert_verification(!target.tls.is_enabled());
+        .tls_verify(!target.tls.is_enabled());
 
     let builder = match target.http_version {
         HttpVersion::Http1 => builder.http1_only(),

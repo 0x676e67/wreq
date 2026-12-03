@@ -1393,33 +1393,36 @@ impl ClientBuilder {
         self
     }
 
-    /// Controls the use of certificate validation.
+    /// Requires the TLS peer's certificate to pass verification. Defaults to `true`.
     ///
-    /// Applies to targets and to `https://` and `quic://` proxies. Defaults to `true`.
+    /// Applies to targets and to `https://` and `quic://` proxies. Setting this to `false`
+    /// lets the handshake continue after certificate verification failures, including a name
+    /// mismatch even when [`tls_verify_hostname`](Self::tls_verify_hostname) is enabled.
+    /// TLS still checks handshake signatures and integrity.
     ///
     /// # Warning
     ///
-    /// You should think very carefully before using this method. If
-    /// invalid certificates are trusted, *any* certificate for *any* site
-    /// will be trusted for use. This includes expired certificates. This
-    /// introduces significant vulnerabilities, and should only be used
-    /// as a last resort.
+    /// Disabling certificate verification lets an attacker impersonate the peer.
     #[inline]
-    pub fn tls_cert_verification(mut self, cert_verification: bool) -> ClientBuilder {
-        self.config.svc.conn_config.tls_config.cert_verification = cert_verification;
+    pub fn tls_verify(mut self, verify: bool) -> ClientBuilder {
+        self.config.svc.conn_config.tls_config.verify = verify;
         self
     }
 
-    /// Configures the use of hostname verification when connecting.
+    /// Checks the connection's DNS name or IP address against the peer certificate.
+    /// Defaults to `true`.
     ///
-    /// Each hop is checked against its own host: an `https://` or `quic://` proxy against the
-    /// proxy host, the target against the request host. Defaults to `true`.
+    /// Each hop uses its own host. An `https://` or `quic://` proxy uses the proxy host,
+    /// and the target uses the request host. This check can reject a connection only when
+    /// [`tls_verify`](Self::tls_verify) is enabled. Disabling it leaves certificate trust checks
+    /// and any expected name set by
+    /// [`CertStoreBuilder::verify_host`](crate::tls::trust::CertStoreBuilder::verify_host) in
+    /// effect while `tls_verify` is enabled.
     ///
     /// # Warning
     ///
-    /// You should think very carefully before you use this method. If hostname verification is not
-    /// used, *any* valid certificate for *any* site will be trusted for use from any other. This
-    /// introduces a significant vulnerability to man-in-the-middle attacks.
+    /// If you disable this check without configuring an expected name, a trusted certificate
+    /// issued for a different host can pass verification.
     #[inline]
     pub fn tls_verify_hostname(mut self, verify_hostname: bool) -> ClientBuilder {
         self.config.svc.conn_config.tls_config.verify_hostname = verify_hostname;

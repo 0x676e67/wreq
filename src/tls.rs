@@ -498,8 +498,8 @@ pub(crate) struct Config {
     pub(crate) min_version: Option<TlsVersion>,
     pub(crate) max_version: Option<TlsVersion>,
     pub(crate) sni: bool,
+    pub(crate) verify: bool,
     pub(crate) verify_hostname: bool,
-    pub(crate) cert_verification: bool,
     pub(crate) keylog: Option<KeyLog>,
     pub(crate) identity: Option<Identity>,
     pub(crate) cert_store: Option<CertStore>,
@@ -783,7 +783,7 @@ impl Config {
             identity.configure(builder)?;
         }
         CertStore::configure(self.cert_store.as_ref(), builder)?;
-        builder.set_verify(if self.cert_verification {
+        builder.set_verify(if self.verify {
             SslVerifyMode::PEER
         } else {
             SslVerifyMode::NONE
@@ -805,7 +805,7 @@ impl Config {
     pub(crate) fn enable_resumption(&self, builder: &mut SslContextBuilder) -> crate::Result<()> {
         // BoringSSL skips certificate checks on resumption unless a custom verifier re-runs them.
         // Skip when verification is off, since VERIFY_NONE does not support re-verification.
-        if self.cert_verification {
+        if self.verify {
             builder.set_custom_verify_callback(SslVerifyMode::PEER, |ssl| {
                 Ok(ssl.verify_peer_cert_chain()?)
             });
@@ -825,8 +825,8 @@ impl Default for Config {
             min_version: None,
             max_version: None,
             sni: true,
+            verify: true,
             verify_hostname: true,
-            cert_verification: true,
             keylog: None,
             identity: None,
             cert_store: None,

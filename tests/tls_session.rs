@@ -176,7 +176,7 @@ fn client_builder() -> ClientBuilder {
         .no_proxy()
         .http1_only()
         .pool_max_idle_per_host(0)
-        .tls_cert_verification(false)
+        .tls_verify(false)
         .timeout(Duration::from_secs(5))
 }
 
@@ -246,7 +246,7 @@ async fn tls13_tickets_resume_across_alpn_and_alps_offers() {
     let client = Client::builder_tokio()
         .no_proxy()
         .pool_max_idle_per_host(0)
-        .tls_cert_verification(false)
+        .tls_verify(false)
         .timeout(Duration::from_secs(5))
         .build()
         .unwrap();
@@ -376,7 +376,7 @@ async fn psk_skip_session_ticket_omits_ticket_only_on_tls13_resumption() {
 async fn tls13_tickets_resume_with_certificate_verification() {
     let (url, server) = serve_tickets(LOCALHOST_IDENTITY, SslVersion::TLS1_3, 2).await;
     let client = client_builder()
-        .tls_cert_verification(true)
+        .tls_verify(true)
         .tls_cert_store(CertStore::from_der_certs([LOCALHOST_CA]).unwrap())
         .build()
         .unwrap();

@@ -269,7 +269,7 @@ async fn test_emulation() -> wreq::Result<()> {
     let client = Client::builder_tokio()
         .emulation(emulation_template())
         .connect_timeout(Duration::from_secs(10))
-        .tls_cert_verification(false)
+        .tls_verify(false)
         .build()?;
 
     let text = client
@@ -295,7 +295,7 @@ async fn test_emulation() -> wreq::Result<()> {
 async fn test_request_with_emulation() -> wreq::Result<()> {
     let client = Client::builder_tokio()
         .connect_timeout(Duration::from_secs(10))
-        .tls_cert_verification(false)
+        .tls_verify(false)
         .build()?;
 
     let text = client
@@ -322,7 +322,7 @@ async fn test_request_with_emulation() -> wreq::Result<()> {
 async fn test_request_with_emulation_tls() -> wreq::Result<()> {
     let client = Client::builder_tokio()
         .connect_timeout(Duration::from_secs(10))
-        .tls_cert_verification(false)
+        .tls_verify(false)
         .build()?;
 
     let emulation = Emulation::builder().config(tls_options_template()).build();
@@ -347,7 +347,7 @@ async fn test_request_with_emulation_tls() -> wreq::Result<()> {
 async fn test_request_with_emulation_http2() -> wreq::Result<()> {
     let client = Client::builder_tokio()
         .connect_timeout(Duration::from_secs(10))
-        .tls_cert_verification(false)
+        .tls_verify(false)
         .build()?;
 
     let emulation = Emulation::builder()

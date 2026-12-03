@@ -1219,7 +1219,7 @@ async fn connection_pool_respects_https_version_policy() {
         let client = builder
             .tls_options(tls)
             .no_proxy()
-            .tls_cert_verification(false)
+            .tls_verify(false)
             .tls_info(true)
             .pool_idle_timeout(None)
             .timeout(Duration::from_secs(5))
@@ -1391,7 +1391,7 @@ async fn connection_pool_http2_errors_respect_negotiation() {
         };
         let client = builder
             .no_proxy()
-            .tls_cert_verification(false)
+            .tls_verify(false)
             .timeout(Duration::from_secs(5))
             .build()
             .unwrap();

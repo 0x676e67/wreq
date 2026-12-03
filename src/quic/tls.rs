@@ -89,7 +89,7 @@ impl Context {
             .as_ref()
             .is_some_and(|options| options.pre_shared_key);
         let handshake = Arc::new(Handshake {
-            verify_peer: self.config.cert_verification,
+            verify_peer: self.config.verify,
             options,
             rejected: OnceLock::new(),
         });

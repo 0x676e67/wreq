@@ -5,7 +5,7 @@ async fn main() -> wreq::Result<()> {
     // Build a client
     let client = Client::builder_tokio()
         .tls_keylog(KeyLog::from_file("keylog.txt"))
-        .tls_cert_verification(false)
+        .tls_verify(false)
         .build()?;
 
     // Use the API you're already familiar with

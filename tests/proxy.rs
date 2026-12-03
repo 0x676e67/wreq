@@ -285,7 +285,7 @@ async fn https_proxy_keeps_transport_and_target_alpn_separate() {
                     }),
             )
             .tcp_nodelay(false)
-            .tls_cert_verification(false)
+            .tls_verify(false)
             .tls_options(
                 TlsOptions::builder()
                     .alpn_protocols([AlpnProtocol::HTTP1])
@@ -972,7 +972,7 @@ async fn proxy_tunnel_connect_error() {
     }
 
     let client = Client::builder_tokio()
-        .tls_cert_verification(false)
+        .tls_verify(false)
         .no_proxy()
         .dns_resolver(Resolver)
         .build()
