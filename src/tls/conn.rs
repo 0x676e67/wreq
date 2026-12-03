@@ -73,6 +73,7 @@ fn ech_grease_parameters(
 pub struct HandshakeSettings {
     no_ticket: bool,
     ech_grease: Option<EchGrease>,
+    verify: bool,
     verify_hostname: bool,
     tls_sni: bool,
     alpn_protocols: Option<Cow<'static, [AlpnProtocol]>>,
@@ -155,7 +156,8 @@ impl TlsConnector {
 
     fn setup_ssl(&self, uri: Uri) -> Result<Ssl, BoxError> {
         let mut cfg = self.ssl.configure()?;
-        cfg.set_verify_hostname(self.settings.verify_hostname);
+        // Proxy hops keep hostname verification whenever peer verification is enabled.
+        cfg.set_verify_hostname(self.settings.verify);
         let host = uri.host().ok_or("URI missing host")?;
         let host = Self::normalize_host(host);
         let ssl = cfg.into_ssl(host)?;
@@ -479,6 +481,7 @@ impl TlsConnectorBuilder {
         // Create the handshake settings with the default session cache capacity.
         let settings = HandshakeSettings {
             tls_sni: self.tls_sni,
+            verify: self.verify,
             verify_hostname: self.verify && self.verify_hostname,
             no_ticket: opts.psk_skip_session_ticket,
             alpn_protocols,
