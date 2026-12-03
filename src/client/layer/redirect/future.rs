@@ -18,7 +18,10 @@ use super::{
     BodyRepr,
     policy::{Action, Attempt},
 };
-use crate::{Body, ext::RequestUri, into_uri::IntoUriSealed, redirect::FollowRedirectPolicy};
+use crate::{
+    Body, ext::RequestUri, into_uri::IntoUriSealed, redirect::FollowRedirectPolicy,
+    upgrade::Upgrade,
+};
 
 /// Pending future state for handling redirects.
 pub struct Pending<Response> {
@@ -116,7 +119,11 @@ where
                         }
                     }
                     StatusCode::SEE_OTHER => {
-                        // A user agent can perform a GET or HEAD request (RFC 7231 section 6.4.4.).
+                        // A 303 points to a resource to retrieve with GET or HEAD.
+                        // https://www.rfc-editor.org/rfc/rfc9110#section-15.4.4
+                        if request.method() == Method::CONNECT {
+                            Upgrade::clear_extended_connect(request);
+                        }
                         if request.method() != Method::HEAD {
                             *request.method_mut() = Method::GET;
                         }
