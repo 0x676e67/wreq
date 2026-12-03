@@ -5,7 +5,7 @@ use wreq::{header::HeaderValue, redirect::Policy};
 #[tokio::main]
 async fn main() -> wreq::Result<()> {
     let policy = Policy::default()
-        .on_request(|request| {
+        .on_request(|mut request| {
             request
                 .headers_mut()
                 .insert("x-client", HeaderValue::from_static("wreq"));
@@ -14,12 +14,12 @@ async fn main() -> wreq::Result<()> {
             println!("--> {} {}", request.method(), request.uri());
             println!("{:#?}", request.headers());
         })
-        .on_response(|request, response| {
+        .on_response(|response| {
             println!(
                 "<-- {} {:?} {}",
                 response.status(),
                 response.version(),
-                request.uri(),
+                response.uri(),
             );
             println!("{:#?}", response.headers());
             ControlFlow::Continue(())

@@ -277,22 +277,21 @@ async fn test_redirect_referrer_policy() {
 
 type Events = Arc<Mutex<Vec<String>>>;
 
-/// Records each hop as `> METHOD PATH #HOP` and `< STATUS METHOD PATH`.
+/// Records each hop as `> METHOD PATH` and `< STATUS METHOD PATH`.
 fn record(policy: Policy, events: &Events) -> Policy {
     let (requests, responses) = (events.clone(), events.clone());
     policy
         .on_request(move |req| {
-            let hop = req.extensions().get::<usize>().map_or(1, |hop| hop + 1);
-            req.extensions_mut().insert(hop);
-            let event = format!("> {} {} #{hop}", req.method(), req.uri().path());
+            let event = format!("> {} {}", req.method(), req.uri().path());
             requests.lock().unwrap().push(event);
         })
-        .on_response(move |req, res| {
+        .on_response(move |res| {
+            assert_eq!(res.version(), http::Version::HTTP_11);
             let event = format!(
                 "< {} {} {}",
                 res.status().as_u16(),
-                req.method(),
-                req.uri().path()
+                res.method(),
+                res.uri().path()
             );
             responses.lock().unwrap().push(event);
             ControlFlow::Continue(())
@@ -355,15 +354,19 @@ async fn test_redirect_callbacks_observe_each_hop() {
         assert_eq!(attempt.uri.path(), "/challenge");
         attempt.follow()
     })
-    .on_response(move |req, res| {
+    .on_response(move |res| {
         let event = format!(
             "< {} {} {}",
             res.status().as_u16(),
-            req.method(),
-            req.uri().path()
+            res.method(),
+            res.uri().path()
         );
         responses.lock().unwrap().push(event);
-        if req.uri().path() == "/challenge" {
+        if res
+            .headers()
+            .get(header::LOCATION)
+            .is_some_and(|location| location == "/end")
+        {
             ControlFlow::Break(())
         } else {
             ControlFlow::Continue(())
@@ -396,38 +399,45 @@ async fn test_redirect_callbacks_observe_each_hop() {
         assert_eq!(res.text().await.unwrap(), body);
 
         let mut expected = vec![
-            "> POST /start #1",
+            "> POST /start",
             "< 302 POST /start",
-            "> GET /challenge #2",
+            "> GET /challenge",
             "< 302 GET /challenge",
         ];
         if !stops {
-            expected.extend(["> GET /end #3", "< 200 GET /end"]);
+            expected.extend(["> GET /end", "< 200 GET /end"]);
         }
         assert_eq!(take(&events), expected);
     }
 }
 
 #[tokio::test]
-async fn test_redirect_callback_rewrites_hop() {
+async fn test_redirect_callback_sets_per_origin_headers() {
     let destination = server::http(|req| async move {
-        assert_eq!(req.uri(), "/new");
         assert_eq!(req.headers()[header::AUTHORIZATION], "destination");
         http::Response::default()
     });
-    let source = redirect_to(format!("http://{}/old", destination.addr()));
+    let destination_addr = destination.addr();
+    let source = server::http(move |req| async move {
+        assert_eq!(req.headers()[header::AUTHORIZATION], "source");
+        http::Response::builder()
+            .status(StatusCode::FOUND)
+            .header(header::LOCATION, format!("http://{destination_addr}/end"))
+            .body(Body::default())
+            .unwrap()
+    });
 
-    // The callback overrides the stripped credentials and the redirect target.
-    let policy = Policy::default().on_request(|req| {
-        if req.uri().path() == "/old" {
-            assert!(!req.headers().contains_key(header::AUTHORIZATION));
-            let uri = req.uri().to_string().replace("/old", "/new");
-            *req.uri_mut() = uri.parse().unwrap();
-            req.headers_mut().insert(
-                header::AUTHORIZATION,
-                header::HeaderValue::from_static("destination"),
-            );
-        }
+    let policy = Policy::default().on_request(move |mut req| {
+        assert!(!req.headers().contains_key(header::AUTHORIZATION));
+        let credential = if req.uri().port_u16() == Some(destination_addr.port()) {
+            "destination"
+        } else {
+            "source"
+        };
+        req.headers_mut().insert(
+            header::AUTHORIZATION,
+            header::HeaderValue::from_static(credential),
+        );
     });
     let res = Client::builder()
         .redirect(policy)
@@ -435,14 +445,11 @@ async fn test_redirect_callback_rewrites_hop() {
         .build()
         .unwrap()
         .get(format!("http://{}/start", source.addr()))
-        .header(header::AUTHORIZATION, "secret")
         .send()
         .await
         .unwrap();
 
     assert_eq!(res.status(), StatusCode::OK);
-    let history = res.extensions().get::<History>().unwrap();
-    assert_eq!(history.into_iter().next().unwrap().uri.path(), "/new");
 }
 
 #[tokio::test]
@@ -487,7 +494,7 @@ async fn test_redirect_callbacks_observe_unfollowed_hop() {
         }
         assert_eq!(
             take(&events),
-            [format!("> GET {path} #1"), format!("< 302 GET {path}")],
+            [format!("> GET {path}"), format!("< 302 GET {path}")],
         );
     }
 }

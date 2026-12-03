@@ -7,7 +7,7 @@
 use std::{borrow::Cow, error::Error as StdError, fmt, ops::ControlFlow, sync::Arc};
 
 use futures_util::FutureExt;
-use http::{HeaderMap, HeaderName, StatusCode, Uri};
+use http::{HeaderMap, HeaderName, Method, StatusCode, Uri, Version};
 
 use self::referrer::Referrer;
 use crate::{
@@ -18,9 +18,8 @@ use crate::{
     header::{AUTHORIZATION, COOKIE, PROXY_AUTHORIZATION, REFERER, WWW_AUTHENTICATE},
 };
 
-type RequestCallback = dyn Fn(&mut http::Request<()>) + Send + Sync;
-type ResponseCallback =
-    dyn Fn(&http::Request<()>, &http::Response<()>) -> ControlFlow<()> + Send + Sync;
+type RequestCallback = dyn Fn(Request<'_>) + Send + Sync;
+type ResponseCallback = dyn Fn(Response<'_>) -> ControlFlow<()> + Send + Sync;
 
 /// A type that controls the policy on how to handle the following of redirects.
 ///
@@ -39,6 +38,19 @@ pub struct Policy {
     inner: PolicyKind,
     on_request: Option<Arc<RequestCallback>>,
     on_response: Option<Arc<ResponseCallback>>,
+}
+
+/// The outgoing hop passed to [`Policy::on_request`].
+pub struct Request<'a>(&'a mut http::Request<()>);
+
+/// The response for one hop, together with the method and URI that produced it.
+#[derive(Debug)]
+pub struct Response<'a> {
+    method: &'a Method,
+    uri: &'a Uri,
+    status: StatusCode,
+    version: Version,
+    headers: &'a HeaderMap,
 }
 
 /// A type that holds information on the next request and previous requests
@@ -74,7 +86,7 @@ pub struct HistoryEntry {
     /// The status code of the redirect response.
     pub status: StatusCode,
 
-    /// The destination URI, including changes made by the request callback.
+    /// The destination URI of the followed redirect.
     pub uri: Uri,
 
     /// The URI that produced the redirect response.
@@ -187,14 +199,10 @@ impl Policy {
     /// Sets a callback for the initial request and each followed redirect.
     ///
     /// Runs after redirect method changes and credential stripping, also with [`Policy::none`].
-    /// Header and extension edits carry over to later hops; cookies and protocol headers are
-    /// added afterward. The body is represented by `()` and is unaffected by method changes.
-    ///
-    /// The callback sees the previous hop's `Referer`, which is then computed for the final URI
-    /// unless the callback edited it and kept the URI. On the initial request it is recomputed
-    /// only when the URI moves to another origin. A changed URI is validated again and drops
-    /// credentials when it crosses origins.
-    /// <https://w3c.github.io/webappsec-referrer-policy/#determine-requests-referrer>
+    /// Header edits carry over to later hops. Cookies and protocol headers are added afterward.
+    /// On redirects, the client computes `Referer` after the callback unless the callback edits it.
+    /// With automatic decompression enabled, a hop with `Range` is sent with `Accept-Encoding:
+    /// identity`.
     ///
     /// # Example
     ///
@@ -203,17 +211,17 @@ impl Policy {
     /// use wreq::{header::HeaderValue, redirect::Policy};
     ///
     /// let policy = Policy::default()
-    ///     .on_request(|request| {
+    ///     .on_request(|mut request| {
     ///         request.headers_mut().insert("x-client", HeaderValue::from_static("wreq"));
     ///     })
-    ///     .on_response(|request, response| {
-    ///         eprintln!("{} {}", request.uri(), response.status());
+    ///     .on_response(|response| {
+    ///         eprintln!("{} {}", response.uri(), response.status());
     ///         ControlFlow::Continue(())
     ///     });
     /// ```
     pub fn on_request<F>(mut self, callback: F) -> Self
     where
-        F: Fn(&mut http::Request<()>) + Send + Sync + 'static,
+        F: Fn(Request<'_>) + Send + Sync + 'static,
     {
         self.on_request = Some(Arc::new(callback));
         self
@@ -221,15 +229,12 @@ impl Policy {
 
     /// Sets a callback for every hop's response, including responses that are not followed.
     ///
-    /// Runs before preparing the next request, borrowing its source request and response.
-    /// Both bodies are represented by `()`; response headers and extensions are not copied.
-    /// The request reflects the [`on_request`](Self::on_request) stage, not final wire headers.
-    ///
+    /// Runs before the client decides whether to follow a redirect.
     /// Return [`ControlFlow::Break`] to stop and return the current response, including its body.
     /// [`ControlFlow::Continue`] leaves the redirect decision to this policy.
     pub fn on_response<F>(mut self, callback: F) -> Self
     where
-        F: Fn(&http::Request<()>, &http::Response<()>) -> ControlFlow<()> + Send + Sync + 'static,
+        F: Fn(Response<'_>) -> ControlFlow<()> + Send + Sync + 'static,
     {
         self.on_response = Some(Arc::new(callback));
         self
@@ -308,6 +313,69 @@ impl Default for Policy {
 }
 
 impl_request_config_value!(Policy);
+
+// ===== impl Request =====
+
+impl Request<'_> {
+    /// Returns the method for this hop.
+    pub fn method(&self) -> &Method {
+        self.0.method()
+    }
+
+    /// Returns this hop's destination URI.
+    pub fn uri(&self) -> &Uri {
+        self.0.uri()
+    }
+
+    /// Returns the request headers for this hop.
+    pub fn headers(&self) -> &HeaderMap {
+        self.0.headers()
+    }
+
+    /// Returns a mutable reference to this hop's request headers.
+    pub fn headers_mut(&mut self) -> &mut HeaderMap {
+        self.0.headers_mut()
+    }
+}
+
+impl fmt::Debug for Request<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Request")
+            .field("method", self.method())
+            .field("uri", self.uri())
+            .field("headers", self.headers())
+            .finish()
+    }
+}
+
+// ===== impl Response =====
+
+impl Response<'_> {
+    /// Returns the request method that produced this response.
+    pub fn method(&self) -> &Method {
+        self.method
+    }
+
+    /// Returns the URI that produced this response.
+    pub fn uri(&self) -> &Uri {
+        self.uri
+    }
+
+    /// Returns the response status.
+    pub fn status(&self) -> StatusCode {
+        self.status
+    }
+
+    /// Returns the HTTP version of this response.
+    pub fn version(&self) -> Version {
+        self.version
+    }
+
+    /// Returns the response headers.
+    pub fn headers(&self) -> &HeaderMap {
+        self.headers
+    }
+}
 
 // ===== impl Attempt =====
 
@@ -512,84 +580,68 @@ impl FollowRedirectPolicy {
             .is_some_and(|policy| !matches!(policy.inner, PolicyKind::None))
     }
 
-    pub(crate) fn on_request(&mut self, req: &mut http::Request<()>) -> Result<(), BoxError> {
-        let redirected = !self.uris.is_empty();
+    pub(crate) fn on_request(&mut self, req: &mut http::Request<()>) {
         remove_sensitive_headers(req, &self.uris);
 
-        // The callback sees the previous hop's `Referer`; it is computed below for the final URI.
-        let mut apply_referrer = redirected;
         if let Some(callback) = self
             .policy
             .as_ref()
             .and_then(|policy| policy.on_request.as_ref())
         {
-            let previous = req.uri().clone();
             let referer = req.headers().get(REFERER).cloned();
-            callback(req);
+            callback(Request(req));
 
-            let changed = req.uri() != &previous;
-            if changed {
-                remove_sensitive_headers(req, std::slice::from_ref(&previous));
-            }
-
-            // An edited `Referer` becomes the new source and is kept unless the URI changes.
-            let edited = req.headers().get(REFERER) != referer.as_ref();
-            if edited && let Some(referrer) = &mut self.referrer {
+            if let Some(referrer) = &mut self.referrer
+                && req.headers().get(REFERER) != referer.as_ref()
+            {
                 referrer.set_source(req.headers());
+                return;
             }
-            apply_referrer = if changed {
-                redirected || !same_origin(req.uri(), &previous)
-            } else {
-                redirected && !edited
-            };
         }
 
-        if apply_referrer && let Some(referrer) = &mut self.referrer {
+        if !self.uris.is_empty()
+            && let Some(referrer) = &mut self.referrer
+        {
             referrer.apply(req);
         }
-
-        let uri = req.uri();
-        if !(uri.is_http() || uri.is_https()) {
-            return Err(Error::uri_bad_scheme(uri.clone()).into());
-        }
-        if self.https_only && !uri.is_https() {
-            let error = Error::uri_bad_scheme(uri.clone());
-            return Err(if redirected {
-                Error::redirect(error, uri.clone())
-            } else {
-                error
-            }
-            .into());
-        }
-        Ok(())
     }
 
     pub(crate) fn on_response<B>(
         &self,
         request: &http::Request<()>,
-        mut response: http::Response<B>,
-    ) -> ControlFlow<http::Response<B>, http::Response<B>> {
+        response: &http::Response<B>,
+    ) -> ControlFlow<()> {
         if let Some(callback) = self
             .policy
             .as_ref()
             .and_then(|policy| policy.on_response.as_ref())
         {
-            let (parts, body) = response.into_parts();
-            let head = http::Response::from_parts(parts, ());
-            let flow = callback(request, &head);
-            response = head.map(|_| body);
-            if flow.is_break() {
-                return ControlFlow::Break(response);
-            }
+            callback(Response {
+                method: request.method(),
+                uri: request.uri(),
+                status: response.status(),
+                version: response.version(),
+                headers: response.headers(),
+            })?;
         }
         if self.follows_redirects() {
-            ControlFlow::Continue(response)
+            ControlFlow::Continue(())
         } else {
-            ControlFlow::Break(response)
+            ControlFlow::Break(())
         }
     }
 
-    pub(crate) fn record_redirect<B>(&mut self, response: &http::Response<B>, uri: &Uri) {
+    pub(crate) fn on_follow<B>(
+        &mut self,
+        response: &http::Response<B>,
+        uri: &Uri,
+    ) -> Result<(), BoxError> {
+        if !(uri.is_http() || uri.is_https()) {
+            return Err(Error::uri_bad_scheme(uri.clone()).into());
+        }
+        if self.https_only && !uri.is_https() {
+            return Err(Error::redirect(Error::uri_bad_scheme(uri.clone()), uri.clone()).into());
+        }
         if let Some(previous) = self.uris.last() {
             self.history.get_or_insert_default().push(HistoryEntry {
                 status: response.status(),
@@ -598,6 +650,7 @@ impl FollowRedirectPolicy {
                 headers: response.headers().clone(),
             });
         }
+        Ok(())
     }
 
     pub(crate) fn finish<B>(&mut self, mut response: http::Response<B>) -> http::Response<B> {
@@ -1038,86 +1091,56 @@ mod referrer {
 mod tests {
     use super::*;
 
-    const SOURCE: &str = "https://a.test/private";
-
-    /// Runs one `on_request` hop from `uri` that a callback rewrites to `target`.
-    fn rewrite_hop(
-        uri: &'static str,
-        target: &'static str,
-        redirected: bool,
-        https_only: bool,
-        remove_referer: bool,
-    ) -> Result<http::Request<()>, BoxError> {
-        let mut referer = http::HeaderValue::from_static(SOURCE);
-        referer.set_sensitive(true);
-        let mut req = http::Request::builder()
-            .uri(uri)
-            .header(AUTHORIZATION, "secret")
-            .header(REFERER, referer)
-            .body(())
-            .unwrap();
-
-        let policy = Policy::default().on_request(move |req| {
-            *req.uri_mut() = Uri::from_static(target);
-            if remove_referer {
-                req.headers_mut().remove(REFERER);
-            }
-        });
-        let mut handler = FollowRedirectPolicy::new(policy)
-            .with_referer(true)
-            .with_https_only(https_only)
-            .for_request(&mut req)
-            .unwrap();
-        if redirected {
-            handler.uris.push(Uri::from_static("https://a.test/start"));
-        }
-
-        handler.on_request(&mut req).map(|()| req)
-    }
-
     #[test]
-    fn request_callback_validates_final_uri() {
-        // `Ok` holds whether credentials are kept, `Err` whether the error is a redirect error.
-        for (target, redirected, https_only, expected) in [
-            ("https://a.test/next", false, false, Ok(true)),
-            ("https://b.test/next", false, false, Ok(false)),
-            ("ftp://a.test/next", false, false, Err(false)),
-            ("http://a.test/next", false, true, Err(false)),
-            ("http://a.test/next", true, true, Err(true)),
-        ] {
-            let actual = rewrite_hop("https://a.test/", target, redirected, https_only, false)
-                .map(|req| req.headers().contains_key(AUTHORIZATION))
-                .map_err(|err| err.downcast::<Error>().unwrap().is_redirect());
-            assert_eq!(actual, expected, "{target}");
-        }
-    }
-
-    #[test]
-    fn request_callback_computes_referrer_for_final_uri() {
-        const ORIGIN: &str = "https://a.test/";
-
-        for (uri, target, redirected, expected) in [
-            // Redirect hops compute the `Referer` for the rewritten destination.
-            ("http://a.test/", "https://a.test/", true, Some(SOURCE)),
-            ("https://b.test/", "https://a.test/", true, Some(SOURCE)),
-            ("https://a.test/", "http://a.test/", true, None),
-            // The initial request keeps it for same-origin edits and strips it across origins.
-            ("https://a.test/", "https://a.test/x", false, Some(SOURCE)),
-            ("https://a.test/", "https://b.test/", false, Some(ORIGIN)),
-        ] {
-            let req = rewrite_hop(uri, target, redirected, false, false).unwrap();
-            let referer = req.headers().get(REFERER);
-            let actual = referer.map(|value| (value.to_str().unwrap(), value.is_sensitive()));
+    fn validates_followed_uri() {
+        let mut policy = FollowRedirectPolicy::new(Policy::default()).with_https_only(true);
+        for (target, redirect_error) in [("ftp://a.test/", false), ("http://a.test/", true)] {
+            let err = policy
+                .on_follow(&http::Response::new(()), &Uri::from_static(target))
+                .unwrap_err();
             assert_eq!(
-                actual,
-                expected.map(|value| (value, true)),
-                "{uri} -> {target}"
+                err.downcast::<Error>().unwrap().is_redirect(),
+                redirect_error
             );
         }
+    }
 
-        // A removal is kept even when the original destination had no `Referer`.
-        let req = rewrite_hop("http://a.test/", "https://a.test/", true, false, true).unwrap();
-        assert!(!req.headers().contains_key(REFERER));
+    #[test]
+    fn request_callback_referrer_edits_carry_over() {
+        let policy = Policy::default().on_request(|mut request| match request.uri().path() {
+            "/start" => {
+                let mut value = http::HeaderValue::from_static("https://a.test/private");
+                value.set_sensitive(true);
+                request.headers_mut().insert(REFERER, value);
+            }
+            "/clear" => {
+                request.headers_mut().remove(REFERER);
+            }
+            _ => {}
+        });
+        let mut req = http::Request::builder()
+            .uri("https://a.test/start")
+            .body(())
+            .unwrap();
+        let mut handler = FollowRedirectPolicy::new(policy)
+            .with_referer(true)
+            .for_request(&mut req)
+            .unwrap();
+        handler.on_request(&mut req);
+        for (uri, expected) in [
+            ("https://b.test/next", Some("https://a.test/")),
+            ("https://b.test/clear", None),
+            ("https://b.test/end", None),
+        ] {
+            handler.uris.push(req.uri().clone());
+            *req.uri_mut() = Uri::from_static(uri);
+            handler.on_request(&mut req);
+            let referer = req.headers().get(REFERER);
+            assert_eq!(
+                referer.map(|value| (value.to_str().unwrap(), value.is_sensitive())),
+                expected.map(|value| (value, true))
+            );
+        }
     }
 
     #[test]

@@ -4,7 +4,6 @@ mod future;
 mod policy;
 
 use std::{
-    future::ready,
     mem,
     task::{Context, Poll},
 };
@@ -114,11 +113,7 @@ where
 
         let (parts, body) = req.into_parts();
         let mut request = Request::from_parts(parts, ());
-        if let Err(err) = policy.on_request(&mut request) {
-            return ResponseFuture::Error {
-                future: ready(Err(err.into())),
-            };
-        }
+        policy.on_request(&mut request);
 
         let service = self.inner.clone();
         let mut service = mem::replace(&mut self.inner, service);

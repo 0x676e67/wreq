@@ -1,6 +1,5 @@
 use std::{
-    future::{Future, Ready},
-    ops::ControlFlow,
+    future::Future,
     pin::Pin,
     str,
     task::{Context, Poll, ready},
@@ -50,10 +49,6 @@ pin_project! {
             #[pin]
             future: S::Future,
         },
-        Error {
-            #[pin]
-            future: Ready<Result<S::Response, S::Error>>,
-        },
     }
 }
 
@@ -67,7 +62,6 @@ where
     fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
         match self.project() {
             ResponseFutureProj::Direct { mut future } => future.as_mut().poll(cx),
-            ResponseFutureProj::Error { future } => future.poll(cx),
             ResponseFutureProj::Redirect {
                 mut future,
                 pending_future,
@@ -112,10 +106,9 @@ where
 
                 // Observe the completed hop before rewriting its method or headers for a redirect.
                 // https://www.rfc-editor.org/rfc/rfc9110.html#section-15.4
-                let res = match policy.on_response(request, res) {
-                    ControlFlow::Continue(res) => res,
-                    ControlFlow::Break(res) => return Poll::Ready(Ok(policy.finish(res))),
-                };
+                if policy.on_response(request, &res).is_break() {
+                    return Poll::Ready(Ok(policy.finish(res)));
+                }
 
                 // Determine if the response is a redirect
                 match res.status() {
@@ -252,12 +245,12 @@ where
 {
     match redirect.action {
         Action::Follow => {
-            *redirect.request.uri_mut() = redirect.location;
-            redirect.policy.on_request(redirect.request)?;
-            redirect.body_repr.try_clone_from(&redirect.body);
             redirect
                 .policy
-                .record_redirect(&redirect.res, redirect.request.uri());
+                .on_follow(&redirect.res, &redirect.location)?;
+            *redirect.request.uri_mut() = redirect.location;
+            redirect.policy.on_request(redirect.request);
+            redirect.body_repr.try_clone_from(&redirect.body);
 
             redirect.future.set(Either::Right(Oneshot::new(
                 redirect.service.clone(),
