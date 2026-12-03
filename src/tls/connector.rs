@@ -124,7 +124,7 @@ impl TlsConnector {
         let options = config.get_ref::<TlsOptions>();
         let mut cfg = self.inner.configure()?;
 
-        cfg.set_verify_hostname(tls.verify_hostname);
+        cfg.set_verify_hostname(tls.verify && tls.verify_hostname);
         cfg.set_use_server_name_indication(tls.sni);
 
         if let Some(options) = options

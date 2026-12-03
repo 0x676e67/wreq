@@ -782,12 +782,13 @@ impl Config {
         if let Some(identity) = &self.identity {
             identity.configure(builder)?;
         }
-        CertStore::configure(self.cert_store.as_ref(), builder)?;
-        builder.set_verify(if self.verify {
-            SslVerifyMode::PEER
+        if self.verify {
+            CertStore::configure(self.cert_store.as_ref(), builder)?;
+            builder.set_verify(SslVerifyMode::PEER);
         } else {
-            SslVerifyMode::NONE
-        });
+            // Plain VERIFY_NONE still builds the X.509 chain and ignores verification errors.
+            builder.set_custom_verify_callback(SslVerifyMode::NONE, |_| Ok(()));
+        }
 
         if let Some(policy) = self.keylog.clone()
             && let Some(handle) = policy.handle().map_err(Error::tls)?
