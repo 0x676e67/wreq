@@ -45,9 +45,7 @@ pub struct DecompressionLayer {
 /// The wrapped `tower-http` service then advertises enabled encodings and decodes matching
 /// responses.
 #[derive(Clone)]
-pub struct Decompression<S> {
-    decoder: Option<decompression::Decompression<S>>,
-}
+pub struct Decompression<S>(Option<decompression::Decompression<S>>);
 
 // ===== AcceptEncoding =====
 
@@ -129,9 +127,7 @@ impl<S> Layer<S> for DecompressionLayer {
             .no_deflate()
             .no_gzip()
             .no_zstd();
-        Decompression {
-            decoder: Some(Decompression::<S>::accept_in_place(decoder, &self.accept)),
-        }
+        Decompression(Some(Decompression::accept_in_place(decoder, &self.accept)))
     }
 }
 
@@ -180,17 +176,17 @@ where
 
     #[inline(always)]
     fn poll_ready(&mut self, cx: &mut Context<'_>) -> Poll<Result<(), Self::Error>> {
-        self.decoder.as_mut().expect(Self::BUG_MSG).poll_ready(cx)
+        self.0.as_mut().expect(Self::BUG_MSG).poll_ready(cx)
     }
 
     fn call(&mut self, req: Request<ReqBody>) -> Self::Future {
         if let Some(accept_encoding) = RequestConfig::<AcceptEncoding>::get(req.extensions())
-            && let Some(decoder) = self.decoder.take()
+            && let Some(decoder) = self.0.take()
         {
-            self.decoder
-                .replace(Decompression::accept_in_place(decoder, accept_encoding));
+            self.0
+                .replace(Self::accept_in_place(decoder, accept_encoding));
         }
 
-        self.decoder.as_mut().expect(Self::BUG_MSG).call(req)
+        self.0.as_mut().expect(Self::BUG_MSG).call(req)
     }
 }
