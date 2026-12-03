@@ -22,7 +22,7 @@ An ergonomic and modular Rust HTTP Client for high-fidelity protocol matching, f
 - Original Header
 - Rotating Proxies
 - Tower Middleware
-- WebSocket Upgrade
+- HTTP Upgrade
 - HTTPS via BoringSSL
 - HTTP/2 over TLS Parity
 - Certificate Store (CAs & mTLS)
@@ -72,6 +72,17 @@ Due to the complexity of **TLS** encryption and the widespread adoption of **HTT
 - **Device Emulation**
 
 **TLS** and **HTTP/2** fingerprints are often identical across various browser models because these underlying protocols evolve slower than browser release cycles. **100+ browser device emulation profiles** are maintained in [wreq-util](https://github.com/0x676e67/wreq-util).
+
+## MSRV and Edition
+
+The current MSRV is 1.100. The current edition is Rust 2024.
+
+`wreq` has a rolling MSRV (Minimum Supported Rust Version) policy to support the current and previous Rust
+compiler versions, and the latest [edition of Rust](https://doc.rust-lang.org/edition-guide/editions/index.html).
+
+We may periodically lag the MSRV behind this latest version/edition in rare cases for our dependencies to catch up and
+for us to perform any necessary
+fixes.
 
 ## Building
 

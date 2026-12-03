@@ -2,7 +2,7 @@
 name = "wreq"
 version = "0.16.1"
 description = "An ergonomic, privacy-aware Rust HTTP Client"
-keywords = ["http", "client", "websocket", "ja3", "ja4"]
+keywords = ["http", "client", "quic", "ja3", "ja4"]
 categories = ["web-programming::http-client"]
 repository = "https://github.com/0x676e67/wreq"
 documentation = "https://docs.rs/wreq"
@@ -10,7 +10,7 @@ authors = ["0x676e67 <gngppz@gmail.com>"]
 readme = "README.md"
 license = "Apache-2.0"
 edition = "2024"
-rust-version = "1.98"
+rust-version = "1.100"
 include = ["/README.md", "/LICENSE", "/src/**/*.rs"]
 
 [package.metadata.docs.rs]
@@ -19,19 +19,31 @@ rustdoc-args = ["--cfg", "docsrs"]
 targets = ["x86_64-unknown-linux-gnu"]
 
 [features]
-default = ["webpki-roots", "tokio-rt"]
+default = ["webpki-roots", "tokio-rt", "http2"]
+
+# Enable HTTP/2 support (default).
+http2 = ["dep:http2", "netty/http2"]
 
 # Enable tokio as the async runtime (default).
-tokio-rt = ["tokio/rt", "tokio/net", "tokio/fs", "wreq-rt/tokio-rt"]
+tokio-rt = ["tokio/rt", "tokio/time", "tokio/net", "tokio/fs"]
 
 # Enable compio as the async runtime (completion-based, io_uring/IOCP).
-compio-rt = ["dep:compio", "compio?/runtime", "compio?/net", "wreq-rt/compio-rt"]
+compio-rt = [
+    "dep:compio",
+    "compio?/runtime",
+    "compio?/time",
+    "compio?/net",
+    "dep:send_wrapper",
+]
 
 # Enable support for decoding text.
 charset = ["dep:encoding_rs", "dep:mime"]
 
 # Enable cookies store support.
 cookies = ["dep:cookie"]
+
+# Reject cookies scoped to public suffixes using the Public Suffix List.
+cookies-psl = ["cookies", "dep:psl"]
 
 # Enable gzip decompression support.
 gzip = ["dep:tower-http", "tower-http?/decompression-gzip"]
@@ -64,10 +76,7 @@ hickory-dns = ["dep:hickory-resolver"]
 stream = ["dep:tokio-util", "dep:sync_wrapper", "sync_wrapper?/futures"]
 
 # Enable SOCKS/4/5 proxy support.
-socks = ["dep:tokio-socks"]
-
-# Enable WebSocket support.
-ws = ["dep:tokio-tungstenite", "tokio-tungstenite?/handshake"]
+socks = ["netty/socks"]
 
 # Use static Mozilla root certificates for TLS verification (default).
 webpki-roots = ["dep:webpki-root-certs"]
@@ -79,10 +88,10 @@ chromium-roots = ["dep:chromium-roots"]
 system-proxy = ["dep:system-configuration", "dep:windows-registry"]
 
 # Enable tracing logging.
-tracing = ["dep:tracing", "wreq-proto/tracing"]
+tracing = ["dep:tracing", "netty/tracing"]
 
 # Enables the `parking_lot` crate for synchronization primitives.
-parking_lot = ["dep:parking_lot", "http2/parking_lot"]
+parking_lot = ["dep:parking_lot", "http2?/parking_lot"]
 
 # Prefix BoringSSL symbols in libcrypto/libssl to avoid linker conflicts
 # when multiple OpenSSL versions coexist in the same process.
@@ -92,8 +101,7 @@ prefix-symbols = ["btls/prefix-symbols"]
 url = "2.5.8"
 bytes = "1.11.1"
 http = "1.4.0"
-http2 = "0.5.17"
-httparse = "1.10.1"
+http2 = { version = "0.5.17", optional = true }
 http-body = "1.0.1"
 http-body-util = "0.1.4"
 percent-encoding = "2.3.2"
@@ -101,14 +109,14 @@ pin-project-lite = "0.2.17"
 futures-util = { version = "0.3.33", default-features = false }
 socket2 = { version = "0.6.3", features = ["all"] }
 ipnet = "2.12.0"
-lru = "0.18.0"
+lru = "0.19.0"
 btls = "0.5.6"
 btls-sys = "0.5.6"
 tokio-btls = "0.5.6"
-tokio = { version = "1.52.3", default-features = false }
+tokio = { version = "1.52.3", default-features = false, features = ["io-util", "sync"] }
 compio = { version = "0.19.2", features = ["io", "io-compat"], optional = true }
-wreq-rt = { version = "0.2.2-rc.2", default-features = false }
-wreq-proto = { version = "0.2.3", default-features = false }
+send_wrapper = { version = "0.6.0", features = ["futures"], optional = true }
+netty = { version = "0.2.5", default-features = false, features = ["tunnel"] }
 tower = { version = "0.5.3", default-features = false, features = [
     "timeout",
     "util",
@@ -140,15 +148,10 @@ chromium-roots = { version = "0.1.1", optional = true }
 
 ## cookies
 cookie = { version = "0.18", optional = true }
+psl = { version = "2.1", optional = true }
 
 ## tower http
 tower-http = { version = "0.7.1", default-features = false, optional = true }
-
-## tokio socks
-tokio-socks = { version = "0.5.2", optional = true }
-
-## tokio websocket
-tokio-tungstenite = { version = "0.29.0", default-features = false, optional = true }
 
 ## tokio util
 tokio-util = { version = "0.7.18", default-features = false, optional = true }
@@ -157,7 +160,7 @@ tokio-util = { version = "0.7.18", default-features = false, optional = true }
 hickory-resolver = { version = "0.26.0", optional = true }
 
 ## parking_lot
-parking_lot = { version = "0.12.5", optional = true }
+parking_lot = { version = "0.13.0", optional = true }
 
 ## tracing
 tracing = { version = "0.1", default-features = false, optional = true }
@@ -175,7 +178,6 @@ system-configuration = { version = "0.8.0", optional = true }
 libc = "0.2.186"
 
 [dev-dependencies]
-wreq-rt = { version = "0.2.2-rc.1", features = ["tokio-rt", "compio-rt"] }
 tokio = { version = "1.0", default-features = false, features = [
     "macros",
     "rt-multi-thread",
@@ -200,12 +202,12 @@ tokio-test = "0.4.5"
 tracing = "0.1"
 tracing-subscriber = "0.3.20"
 pretty_env_logger = "0.5"
-brotli = "8.0.2"
+brotli = "9.0.0"
 flate2 = "1.1.9"
 zstd = "0.14.2"
 
 # for benchmarks
-sysinfo = { version = "0.39.1", default-features = false, features = ["system"] }
+sysinfo = { version = "0.40.4", default-features = false, features = ["system"] }
 criterion = { version = "0.8.2", features = ["async_tokio"] }
 reqwest = { version = "0.13.3", default-features = false, features = ["rustls", "stream", "http2"] }
 cyper = { version = "0.9.0", default-features = false, features = ["rustls", "stream", "http2"] }
@@ -222,49 +224,49 @@ incremental = false
 name = "http1_current_thread"
 path = "bench/http1_current_thread.rs"
 harness = false
-required-features = ["tokio-rt", "stream"]
+required-features = ["tokio-rt", "stream", "http2"]
 
 [[bench]]
 name = "http1_multi_thread"
 path = "bench/http1_multi_thread.rs"
 harness = false
-required-features = ["tokio-rt", "stream"]
+required-features = ["tokio-rt", "stream", "http2"]
 
 [[bench]]
 name = "http2_current_thread"
 path = "bench/http2_current_thread.rs"
 harness = false
-required-features = ["tokio-rt", "stream"]
+required-features = ["tokio-rt", "stream", "http2"]
 
 [[bench]]
 name = "http2_multi_thread"
 path = "bench/http2_multi_thread.rs"
 harness = false
-required-features = ["tokio-rt", "stream"]
+required-features = ["tokio-rt", "stream", "http2"]
 
 [[bench]]
 name = "http1_over_tls_current_thread"
 path = "bench/http1_over_tls_current_thread.rs"
 harness = false
-required-features = ["tokio-rt", "stream"]
+required-features = ["tokio-rt", "stream", "http2"]
 
 [[bench]]
 name = "http1_over_tls_multi_thread"
 path = "bench/http1_over_tls_multi_thread.rs"
 harness = false
-required-features = ["tokio-rt", "stream"]
+required-features = ["tokio-rt", "stream", "http2"]
 
 [[bench]]
 name = "http2_over_tls_current_thread"
 path = "bench/http2_over_tls_current_thread.rs"
 harness = false
-required-features = ["tokio-rt", "stream"]
+required-features = ["tokio-rt", "stream", "http2"]
 
 [[bench]]
 name = "http2_over_tls_multi_thread"
 path = "bench/http2_over_tls_multi_thread.rs"
 harness = false
-required-features = ["tokio-rt", "stream"]
+required-features = ["tokio-rt", "stream", "http2"]
 
 [[test]]
 name = "cookie"
@@ -297,13 +299,13 @@ path = "tests/multipart.rs"
 required-features = ["multipart", "stream"]
 
 [[test]]
-name = "retry"
-path = "tests/retry.rs"
+name = "emulate"
+path = "tests/emulate.rs"
+required-features = ["http2"]
 
 [[test]]
-name = "websocket"
-path = "tests/websocket.rs"
-required-features = ["ws"]
+name = "retry"
+path = "tests/retry.rs"
 
 [[example]]
 name = "json_dynamic"
@@ -328,7 +330,7 @@ required-features = ["tracing"]
 [[example]]
 name = "emulate"
 path = "examples/emulate.rs"
-required-features = ["gzip", "brotli", "zstd", "deflate", "tracing"]
+required-features = ["gzip", "brotli", "zstd", "deflate", "tracing", "http2"]
 
 [[example]]
 name = "cert_store"
@@ -351,7 +353,7 @@ required-features = ["socks"]
 [[example]]
 name = "request_with_emulate"
 path = "examples/request_with_emulate.rs"
-required-features = ["gzip", "brotli", "zstd", "deflate", "tracing"]
+required-features = ["gzip", "brotli", "zstd", "deflate", "tracing", "http2"]
 
 [[example]]
 name = "request_with_local_address"
@@ -362,16 +364,6 @@ name = "request_with_interface"
 path = "examples/request_with_interface.rs"
 
 [[example]]
-name = "http1_websocket"
-path = "examples/http1_websocket.rs"
-required-features = ["ws", "futures-util/std"]
-
-[[example]]
-name = "http2_websocket"
-path = "examples/http2_websocket.rs"
-required-features = ["ws", "futures-util/std"]
-
-[[example]]
 name = "keylog"
 path = "examples/keylog.rs"
 
@@ -379,12 +371,9 @@ path = "examples/keylog.rs"
 name = "unix_socket"
 path = "examples/unix_socket.rs"
 
-[[example]]
-name = "rt"
-path = "examples/rt.rs"
-required-features = ["compio-rt"]
-
 [patch.crates-io]
 btls = { git = "https://github.com/0x676e67/btls", branch = "main" }
 btls-sys = { git = "https://github.com/0x676e67/btls", branch = "main" }
 tokio-btls = { git = "https://github.com/0x676e67/btls", branch = "main" }
+http2 = { git = "https://github.com/0x676e67/http2", branch = "master" }
+netty = { git = "https://github.com/0x676e67/netty", branch = "main" }

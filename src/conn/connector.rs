@@ -6,6 +6,7 @@ use std::{
 };
 
 use futures_util::future::BoxFuture;
+use netty::proxy::tunnel::TunnelConnector;
 use tokio_btls::SslStream;
 use tower::{
     BoxError, Layer, Service, ServiceBuilder, ServiceExt,
@@ -20,7 +21,6 @@ use super::{
     descriptor::ConnectionDescriptor,
     http::HttpConnect,
     net::TcpConnector,
-    proxy,
     timeout::{Timeout, TimeoutLayer},
     verbose::Verbose,
 };
@@ -350,7 +350,9 @@ impl TransportConnector {
 
                 #[cfg(feature = "socks")]
                 {
-                    use proxy::socks::{DnsResolve, SocksConnector, Version};
+                    use netty::proxy::socks::{DnsResolve, SocksConnector, Version};
+
+                    use crate::dns::Name;
 
                     if let Some((version, dns_resolve)) = match proxy_uri.scheme_str() {
                         Some("socks4") => Some((Version::V4, DnsResolve::Local)),
@@ -367,12 +369,12 @@ impl TransportConnector {
                             let mut socks = SocksConnector::new(
                                 proxy_uri,
                                 self.http.clone(),
-                                self.resolver.clone(),
+                                self.resolver.clone().map_request(Name::new),
                             );
                             socks.set_auth(proxy.raw_auth());
                             socks.set_version(version);
                             socks.set_dns_mode(dns_resolve);
-                            socks.call(uri).await?
+                            socks.oneshot(uri).await?
                         };
 
                         // Build an HTTPS connector.
@@ -402,8 +404,7 @@ impl TransportConnector {
 
                     // Build a tunnel connector to establish the CONNECT tunnel.
                     let tunneled = {
-                        let mut tunnel =
-                            proxy::tunnel::TunnelConnector::new(proxy_uri, connector.clone());
+                        let mut tunnel = TunnelConnector::new(proxy_uri, connector.clone());
 
                         // If the proxy requires basic authentication, add it to the tunnel.
                         if let Some(auth) = proxy.basic_auth() {
@@ -416,7 +417,7 @@ impl TransportConnector {
                         }
 
                         // Connect to the proxy and establish the tunnel.
-                        tunnel.call(uri).await?
+                        tunnel.oneshot(uri).await?
                     };
 
                     // Wrap the established tunneled stream with TLS.
@@ -456,14 +457,9 @@ impl TransportConnector {
 
                     // The tunnel connector will first establish a CONNECT tunnel,
                     // then perform the TLS handshake over the tunneled stream.
-                    let tunneled = {
-                        // Create a tunnel connector using the Unix socket and the HTTPS
-                        // connector.
-                        let mut tunnel =
-                            proxy::tunnel::TunnelConnector::new(proxy_uri, connector.clone());
-
-                        tunnel.call(uri).await?
-                    };
+                    let tunneled = TunnelConnector::new(proxy_uri, connector.clone())
+                        .oneshot(uri)
+                        .await?;
 
                     // Wrap the established tunneled stream with TLS.
                     let io = connector

@@ -1,7 +1,9 @@
 use std::{error::Error as StdError, fmt, io};
 
 use http::Uri;
-use wreq_proto::ext::ReasonPhrase;
+#[cfg(feature = "socks")]
+use netty::proxy::socks::SocksError;
+use netty::{ext::ReasonPhrase, proxy::tunnel::TunnelError};
 
 use crate::{StatusCode, util::Escape};
 
@@ -36,8 +38,6 @@ enum Kind {
     Body,
     Decode,
     Upgrade,
-    #[cfg(feature = "ws")]
-    WebSocket,
 }
 
 impl Error {
@@ -87,12 +87,6 @@ impl Error {
     #[inline]
     pub(crate) fn upgrade<E: Into<BoxError>>(e: E) -> Error {
         Error::new(Kind::Upgrade, Some(e))
-    }
-
-    #[inline]
-    #[cfg(feature = "ws")]
-    pub(crate) fn websocket<E: Into<BoxError>>(e: E) -> Error {
-        Error::new(Kind::WebSocket, Some(e))
     }
 
     #[inline]
@@ -183,7 +177,7 @@ impl Error {
                 return true;
             }
 
-            if let Some(core_err) = err.downcast_ref::<wreq_proto::Error>()
+            if let Some(core_err) = err.downcast_ref::<netty::Error>()
                 && core_err.is_timeout()
             {
                 return true;
@@ -245,11 +239,48 @@ impl Error {
         false
     }
 
+    /// Returns `true` for a 407 response to HTTP CONNECT or a SOCKS5 authentication error.
+    ///
+    /// With the `socks` feature, the SOCKS5 cases are missing required credentials, rejected
+    /// credentials, and negotiation with no acceptable authentication method.
+    /// A forwarding proxy's 407 is available through [`Response::status`](crate::Response::status).
+    pub fn is_proxy_auth(&self) -> bool {
+        let mut source = self.source();
+
+        while let Some(err) = source {
+            if let Some(TunnelError::ProxyAuthRequired) = err.downcast_ref::<TunnelError>() {
+                return true;
+            }
+
+            #[cfg(feature = "socks")]
+            if let Some(
+                SocksError::PasswordAuthFailure(_)
+                | SocksError::AuthorizationRequired
+                | SocksError::NoAcceptableAuthMethods,
+            ) = err.downcast_ref::<SocksError>()
+            {
+                return true;
+            }
+
+            source = err.source();
+        }
+
+        false
+    }
+
     /// Returns true if the error is related to a connection reset.
+    ///
+    /// Resets during SOCKS proxy setup are reported by [`Self::is_proxy_connect`] instead.
+    /// The underlying I/O error remains available through the source chain.
     pub fn is_connection_reset(&self) -> bool {
         let mut source = self.source();
 
         while let Some(err) = source {
+            #[cfg(feature = "socks")]
+            if err.is::<SocksError>() {
+                return false;
+            }
+
             if let Some(io) = err.downcast_ref::<io::Error>()
                 && io.kind() == io::ErrorKind::ConnectionReset
             {
@@ -298,13 +329,6 @@ impl Error {
     #[inline]
     pub fn is_upgrade(&self) -> bool {
         matches!(self.inner.kind, Kind::Upgrade)
-    }
-
-    /// Returns true if the error is related to WebSocket operations
-    #[inline]
-    #[cfg(feature = "ws")]
-    pub fn is_websocket(&self) -> bool {
-        matches!(self.inner.kind, Kind::WebSocket)
     }
 
     /// Returns the status code, if the error was generated from a response.
@@ -368,8 +392,6 @@ impl fmt::Display for Error {
             Kind::Decode => f.write_str("error decoding response body")?,
             Kind::Redirect => f.write_str("error following redirect")?,
             Kind::Upgrade => f.write_str("error upgrading connection")?,
-            #[cfg(feature = "ws")]
-            Kind::WebSocket => f.write_str("websocket error")?,
             Kind::Status(ref code, ref reason) => {
                 let prefix = if code.is_client_error() {
                     "HTTP status client error"
@@ -544,6 +566,53 @@ mod tests {
         let io = io::Error::from(io::ErrorKind::TimedOut);
         let nested = Error::request(io);
         assert!(nested.is_timeout());
+    }
+
+    #[test]
+    fn is_proxy_auth() {
+        let err = Error::request(ProxyConnect(Box::new(TunnelError::ProxyAuthRequired)));
+        assert!(err.is_proxy_auth());
+
+        let err = Error::request(ProxyConnect(Box::new(TunnelError::TunnelUnsuccessful(
+            StatusCode::SERVICE_UNAVAILABLE,
+        ))));
+        assert!(!err.is_proxy_auth());
+    }
+
+    #[cfg(feature = "socks")]
+    #[test]
+    fn is_proxy_auth_socks() {
+        for error in [
+            SocksError::PasswordAuthFailure(1),
+            SocksError::AuthorizationRequired,
+            SocksError::NoAcceptableAuthMethods,
+        ] {
+            let err = Error::request(ProxyConnect(Box::new(error)));
+            assert!(err.is_proxy_auth(), "{err:?}");
+        }
+
+        let err = Error::request(ProxyConnect(Box::new(SocksError::MissingHost)));
+        assert!(!err.is_proxy_auth());
+    }
+
+    #[cfg(feature = "socks")]
+    #[test]
+    fn socks_connect_failure_exposes_its_io_error() {
+        let refused = io::Error::from(io::ErrorKind::ConnectionRefused);
+        let err = Error::request(ProxyConnect(Box::new(SocksError::ConnectFailed(Box::new(
+            refused,
+        )))));
+
+        let mut source = err.source();
+        let mut kind = None;
+        while let Some(inner) = source {
+            if let Some(io) = inner.downcast_ref::<io::Error>() {
+                kind = Some(io.kind());
+            }
+            source = inner.source();
+        }
+
+        assert_eq!(kind, Some(io::ErrorKind::ConnectionRefused));
     }
 
     #[test]
