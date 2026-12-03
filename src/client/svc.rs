@@ -732,6 +732,11 @@ mod tests {
                 )))
                 .body(Body::default())
                 .unwrap();
+            for _ in 0..16 {
+                request
+                    .headers_mut()
+                    .append("x-keep", http::HeaderValue::from_static("extra"));
+            }
             let original = request.headers().clone();
             let version = RequestConfig::new(client_version);
             let prepared = Prepared::prepare(&mut request, &version, &connect_config).unwrap();
@@ -743,6 +748,14 @@ mod tests {
             assert!(state.is_extended_connect());
             assert_eq!(request.method(), Method::CONNECT);
             assert_eq!(request.version(), target_version);
+            assert!(request.headers().capacity() <= original.capacity());
+            assert!(
+                request
+                    .headers()
+                    .get_all("x-keep")
+                    .iter()
+                    .eq(original.get_all("x-keep").iter())
+            );
             #[cfg(feature = "http2")]
             assert_eq!(
                 request
