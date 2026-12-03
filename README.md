@@ -22,7 +22,7 @@ An ergonomic and modular Rust HTTP Client for high-fidelity protocol matching, f
 - Original Header
 - Rotating Proxies
 - Tower Middleware
-- WebSocket Upgrade
+- HTTP Upgrade
 - HTTPS via BoringSSL
 - HTTP/2 over TLS Parity
 - Certificate Store (CAs & mTLS)

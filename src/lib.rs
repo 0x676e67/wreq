@@ -16,7 +16,7 @@
 //! - Original Header
 //! - Rotating [Proxies](#proxies)
 //! - [Tower](https://docs.rs/tower/latest/tower) Middleware
-//! - [WebSocket](#websocket) Upgrade
+//! - [HTTP Upgrade](Response::upgrade)
 //! - HTTPS via [BoringSSL](#tls)
 //! - HTTP/2 over TLS Parity
 //! - [Certificate Store (CAs & mTLS)](#certificate-store)
@@ -122,44 +122,6 @@
 //! # }
 //! ```
 //!
-//! ## Websocket
-//!
-//! The `websocket` module provides a way to upgrade a connection to a websocket.
-//!
-//! ```rust,no_run
-//! use futures_util::{SinkExt, StreamExt, TryStreamExt};
-//! use wreq::{header, ws::message::Message};
-//!
-//! #[tokio::main]
-//! async fn main() -> wreq::Result<()> {
-//!     // Use the API you're already familiar with
-//!     let websocket = wreq::websocket("wss://echo.websocket.org")
-//!         .header(header::USER_AGENT, env!("CARGO_PKG_NAME"))
-//!         .send()
-//!         .await?;
-//!
-//!     assert_eq!(websocket.version(), http::Version::HTTP_11);
-//!
-//!     let (mut tx, mut rx) = websocket.into_websocket().await?.split();
-//!
-//!     tokio::spawn(async move {
-//!         for i in 1..11 {
-//!             if let Err(err) = tx.send(Message::text(format!("Hello, World! {i}"))).await {
-//!                 eprintln!("failed to send message: {err}");
-//!             }
-//!         }
-//!     });
-//!
-//!     while let Some(message) = rx.try_next().await? {
-//!         if let Message::Text(text) = message {
-//!             println!("received: {text}");
-//!         }
-//!     }
-//!
-//!     Ok(())
-//! }
-//! ```
-//!
 //! ## Redirect Policies
 //!
 //! By default, the client does not handle HTTP redirects.
@@ -238,7 +200,6 @@
 //! - **charset**: Improved support for decoding text.
 //! - **stream**: Adds support for `futures::Stream`.
 //! - **socks**: Provides SOCKS5 and SOCKS4 proxy support.
-//! - **ws**: Provides websocket support.
 //! - **hickory-dns**: Enables a hickory-dns async resolver instead of default threadpool using
 //!   `getaddrinfo`.
 //! - **chromium-roots**: Load static Chromium Root Store certificates.
@@ -329,8 +290,6 @@ pub mod tls;
 
 #[cfg(feature = "multipart")]
 pub use self::client::multipart;
-#[cfg(feature = "ws")]
-pub use self::client::ws;
 pub use self::{
     client::{
         Client, ClientBuilder,
@@ -383,14 +342,8 @@ fn _assert_impls() {
 
     assert_send::<Request>();
     assert_send::<RequestBuilder>();
-    #[cfg(feature = "ws")]
-    assert_send::<ws::WebSocketRequestBuilder>();
 
     assert_send::<Response>();
-    #[cfg(feature = "ws")]
-    assert_send::<ws::WebSocketResponse>();
-    #[cfg(feature = "ws")]
-    assert_send::<ws::WebSocket>();
 
     assert_send::<Error>();
     assert_sync::<Error>();
@@ -592,58 +545,4 @@ pub fn options<T: IntoUri>(uri: T) -> RequestBuilder {
 #[inline]
 pub fn request<T: IntoUri>(method: Method, uri: T) -> RequestBuilder {
     Client::new().request(method, uri)
-}
-
-/// Shortcut method to quickly make a WebSocket request.
-///
-/// See also the methods on the
-/// [`wreq::ws::WebSocketRequestBuilder`](./ws/struct.WebSocketRequestBuilder.html) type.
-///
-/// **NOTE**: This function creates a new internal `Client` on each call,
-/// and so should not be used if making many requests. Create a
-/// [`Client`](./struct.Client.html) instead.
-///
-/// # Examples
-///
-/// ```rust
-/// # async fn run() -> wreq::Result<()> {
-/// use futures_util::{SinkExt, StreamExt, TryStreamExt};
-/// use wreq::{header, ws::message::Message};
-///
-/// let resp = wreq::websocket("wss://echo.websocket.org")
-///     .header(header::USER_AGENT, env!("CARGO_PKG_NAME"))
-///     .read_buffer_size(1024 * 1024)
-///     .send()
-///     .await?;
-///
-/// assert_eq!(resp.version(), http::Version::HTTP_11);
-///
-/// let websocket = resp.into_websocket().await?;
-/// if let Some(protocol) = websocket.protocol() {
-///     println!("WebSocket subprotocol: {:?}", protocol);
-/// }
-///
-/// let (mut tx, mut rx) = websocket.split();
-///
-/// tokio::spawn(async move {
-///     for i in 1..11 {
-///         if let Err(err) = tx.send(Message::text(format!("Hello, World! {i}"))).await {
-///             eprintln!("failed to send message: {err}");
-///         }
-///     }
-/// });
-///
-/// while let Some(message) = rx.try_next().await? {
-///     if let Message::Text(text) = message {
-///         println!("received: {text}");
-///     }
-/// }
-/// # Ok(())
-/// # }
-/// ```
-#[inline]
-#[cfg(feature = "ws")]
-#[cfg_attr(docsrs, doc(cfg(feature = "ws")))]
-pub fn websocket<T: IntoUri>(uri: T) -> ws::WebSocketRequestBuilder {
-    Client::new().websocket(uri)
 }
