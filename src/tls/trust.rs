@@ -4,12 +4,14 @@
 //! bundle management. Provides DER/PEM parsing for BoringSSL and
 //! supports both system and custom trust stores.
 
+mod cache;
 mod identity;
 mod parse;
 mod store;
 
 use btls::x509::X509;
 
+pub(in crate::tls) use self::cache::{VerifyTarget, verify_target_index};
 pub use self::{
     identity::Identity,
     store::{CertStore, CertStoreBuilder},

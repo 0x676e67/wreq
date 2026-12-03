@@ -35,7 +35,7 @@ use crate::{
         AlpnProtocol, AlpsProtocol, EchGrease, KeyShare, TlsOptions, TlsVersion,
         keylog::KeyLog,
         session::{Key, LruTlsSessionCache, TlsSession, TlsSessionCache},
-        trust::{CertStore, Identity},
+        trust::{CertStore, Identity, VerifyTarget, verify_target_index},
     },
 };
 
@@ -73,6 +73,7 @@ fn ech_grease_parameters(
 pub struct HandshakeSettings {
     no_ticket: bool,
     ech_grease: Option<EchGrease>,
+    verify: bool,
     verify_hostname: bool,
     tls_sni: bool,
     alpn_protocols: Option<Cow<'static, [AlpnProtocol]>>,
@@ -154,9 +155,12 @@ impl TlsConnector {
     }
 
     fn setup_ssl(&self, uri: Uri) -> Result<Ssl, BoxError> {
-        let cfg = self.ssl.configure()?;
+        let mut cfg = self.ssl.configure()?;
         let host = uri.host().ok_or("URI missing host")?;
         let host = Self::normalize_host(host);
+        if self.settings.verify {
+            cfg.set_ex_data(verify_target_index()?, VerifyTarget::Host(host.into()));
+        }
         let ssl = cfg.into_ssl(host)?;
         Ok(ssl)
     }
@@ -219,6 +223,15 @@ impl TlsConnector {
             cfg.set_enable_ech_grease(true);
             // NSS sizes name padding from the URL host, even for IPs or when SNI is disabled.
             cfg.set_ex_data(host_length_index()?, host.len());
+        }
+
+        if self.settings.verify {
+            let target = if self.settings.verify_hostname {
+                VerifyTarget::Host(host.into())
+            } else {
+                VerifyTarget::SkipHostname
+            };
+            cfg.set_ex_data(verify_target_index()?, target);
         }
 
         if let Some(ref cache) = self.cache {
@@ -362,8 +375,7 @@ impl TlsConnectorBuilder {
         let mut connector = SslConnector::bare_builder(SslMethod::tls())
             .map_err(Error::tls)?
             .set_identity(self.identity.as_ref())?
-            .set_cert_store(self.cert_store.as_ref())?
-            .set_verify_peer(self.verify)
+            .set_verify_peer(self.verify, self.cert_store.as_ref())?
             .set_cert_compressors(opts.certificate_compressors.as_deref())?;
 
         // The specification distinguishes an empty requested list from omitting the extension.
@@ -479,6 +491,7 @@ impl TlsConnectorBuilder {
         // Create the handshake settings with the default session cache capacity.
         let settings = HandshakeSettings {
             tls_sni: self.tls_sni,
+            verify: self.verify,
             verify_hostname: self.verify_hostname,
             no_ticket: opts.psk_skip_session_ticket,
             alpn_protocols,

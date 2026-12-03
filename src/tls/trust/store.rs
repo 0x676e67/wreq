@@ -1,12 +1,16 @@
 use std::{net::IpAddr, sync::Arc};
 
-use btls::x509::{
-    store::{X509Store, X509StoreBuilder},
-    verify::X509CheckFlags,
+use btls::{
+    ssl::{SslContextBuilder, SslVerifyMode},
+    x509::{
+        store::{X509Store, X509StoreBuilder},
+        verify::X509CheckFlags,
+    },
 };
 
 use super::{
     Certificate, CertificateInput,
+    cache::VerifyCache,
     parse::{filter_map_certs, parse_certs, parse_certs_with_stack, process_certs},
 };
 use crate::{Error, Result};
@@ -156,9 +160,13 @@ impl CertStoreBuilder {
     pub fn build(self) -> Result<CertStore> {
         self.builder
             .map(X509StoreBuilder::build)
-            .map(Arc::new)
-            .map(CertStore)
+            .map(CertStore::from_x509_store)
     }
+}
+
+struct Inner {
+    store: X509Store,
+    cache: VerifyCache,
 }
 
 /// A thread-safe certificate store for TLS connections.
@@ -175,9 +183,27 @@ impl CertStoreBuilder {
 /// [`Rc`]: std::rc::Rc
 /// [`Arc`]: std::sync::Arc
 #[derive(Clone)]
-pub struct CertStore(pub(in crate::tls) Arc<X509Store>);
+pub struct CertStore(Arc<Inner>);
 
 impl CertStore {
+    fn from_x509_store(store: X509Store) -> Self {
+        CertStore(Arc::new(Inner {
+            store,
+            cache: VerifyCache::new(),
+        }))
+    }
+
+    pub(in crate::tls) fn configure(&self, builder: &mut SslContextBuilder) {
+        builder.set_cert_store_ref(&self.0.store);
+        let inner = self.0.clone();
+        builder.set_custom_verify_callback(SslVerifyMode::PEER, move |ssl| inner.cache.verify(ssl));
+    }
+
+    #[cfg(test)]
+    pub(super) fn cache(&self) -> &VerifyCache {
+        &self.0.cache
+    }
+
     /// Creates a new [`CertStoreBuilder`].
     #[inline]
     pub fn builder() -> CertStoreBuilder {
@@ -193,9 +219,7 @@ impl CertStore {
         C: IntoIterator,
         C::Item: Into<CertificateInput<'c>>,
     {
-        parse_certs(certs, Certificate::from_der)
-            .map(Arc::new)
-            .map(CertStore)
+        parse_certs(certs, Certificate::from_der).map(Self::from_x509_store)
     }
 
     /// Creates a new [`CertStore`] from a collection of PEM-encoded certificates.
@@ -205,9 +229,7 @@ impl CertStore {
         C: IntoIterator,
         C::Item: Into<CertificateInput<'c>>,
     {
-        parse_certs(certs, Certificate::from_pem)
-            .map(Arc::new)
-            .map(CertStore)
+        parse_certs(certs, Certificate::from_pem).map(Self::from_x509_store)
     }
 
     /// Creates a new [`CertStore`] from a PEM-encoded certificate stack.
@@ -216,8 +238,6 @@ impl CertStore {
     where
         C: AsRef<[u8]>,
     {
-        parse_certs_with_stack(certs, Certificate::stack_from_pem)
-            .map(Arc::new)
-            .map(CertStore)
+        parse_certs_with_stack(certs, Certificate::stack_from_pem).map(Self::from_x509_store)
     }
 }
