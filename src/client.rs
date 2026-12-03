@@ -85,7 +85,7 @@ use crate::{
     feature = "brotli",
     feature = "deflate"
 )))]
-type RequestService<T> = Retry<RetryPolicy, FollowRedirect<T>>;
+type MaybeDecompression<T> = T;
 
 #[cfg(any(
     feature = "gzip",
@@ -93,9 +93,7 @@ type RequestService<T> = Retry<RetryPolicy, FollowRedirect<T>>;
     feature = "brotli",
     feature = "deflate"
 ))]
-type RequestService<T> = self::layer::decoder::Decompression<
-    Retry<RetryPolicy, FollowRedirect<tower_http::set_header::SetRequestHeader<T, AcceptEncoding>>>,
->;
+type MaybeDecompression<T> = self::layer::decoder::Decompression<T>;
 
 #[cfg(not(any(
     feature = "gzip",
@@ -113,7 +111,29 @@ type MaybeDecompressionBody<T> = T;
 ))]
 type MaybeDecompressionBody<T> = tower_http::decompression::DecompressionBody<T>;
 
-type ClientService = Timeout<ConfigService<RequestService<HttpClient<Connector, Body>>>>;
+#[cfg(not(any(
+    feature = "gzip",
+    feature = "zstd",
+    feature = "brotli",
+    feature = "deflate"
+)))]
+type MaybeSetAcceptEncoding<T> = T;
+
+#[cfg(any(
+    feature = "gzip",
+    feature = "zstd",
+    feature = "brotli",
+    feature = "deflate"
+))]
+type MaybeSetAcceptEncoding<T> = tower_http::set_header::SetRequestHeader<T, AcceptEncoding>;
+
+type ClientService = Timeout<
+    ConfigService<
+        MaybeDecompression<
+            Retry<RetryPolicy, FollowRedirect<MaybeSetAcceptEncoding<HttpClient<Connector, Body>>>>,
+        >,
+    >,
+>;
 
 type BoxedClientService = BoxCloneSyncService<
     http::Request<Body>,
