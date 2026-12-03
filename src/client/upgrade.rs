@@ -276,13 +276,40 @@ impl Upgrade {
         Self(Kind::ExtendedConnect(protocol.into()))
     }
 
-    /// Uses a dedicated HTTP/1 upgrade, first probing an established HTTP/2 or HTTP/3
-    /// connection whose peer enabled Extended CONNECT for `protocol`.
+    /// Reuses an established HTTP/2 or HTTP/3 connection for Extended CONNECT when possible.
     ///
-    /// On a hit, rewrites to `CONNECT` with `:protocol` (stripping `connection`, headers listed
-    /// in `connection`, `upgrade`, and `sec-websocket-key` for [`Protocol::WEBSOCKET`]) and
-    /// restores the request if unsent. Requests whose body is not known to be empty stay on the
-    /// dedicated HTTP/1 path because Extended CONNECT cannot carry a request body.
+    /// Prepare the HTTP/1 handshake with `Connection: upgrade`, an `Upgrade` header naming
+    /// `protocol`, and any other headers the protocol requires. If no suitable connection is
+    /// available or the body is not known to be empty, the client sends that request on a
+    /// dedicated HTTP/1 connection.
+    ///
+    /// If the connection supports `protocol` and the peer enabled Extended CONNECT, the client
+    /// rewrites the request to `CONNECT` with `:protocol`. It strips `Connection`, the headers
+    /// named by `Connection`, and `Upgrade`. For [`Protocol::WEBSOCKET`], it also strips
+    /// `Sec-WebSocket-Key`. It restores the original request before retrying an unsent attempt.
+    ///
+    /// # Examples
+    ///
+    /// ```no_run
+    /// use wreq::{
+    ///     Client, Upgraded,
+    ///     header::{CONNECTION, UPGRADE},
+    ///     upgrade::Upgrade,
+    /// };
+    ///
+    /// async fn open_chat(client: &Client) -> wreq::Result<Upgraded> {
+    ///     let protocol = "chat";
+    ///     client
+    ///         .get("https://example.com/chat")
+    ///         .header(CONNECTION, "upgrade")
+    ///         .header(UPGRADE, protocol)
+    ///         .upgrade(Upgrade::adaptive(protocol))
+    ///         .send()
+    ///         .await?
+    ///         .upgrade()
+    ///         .await
+    /// }
+    /// ```
     #[inline]
     #[must_use]
     pub fn adaptive<P: Into<Protocol>>(protocol: P) -> Self {
