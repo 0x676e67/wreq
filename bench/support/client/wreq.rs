@@ -27,7 +27,7 @@ impl ClientAdapter for Adapter {
         let builder = ::wreq::Client::builder()
             .no_proxy()
             .redirect(::wreq::redirect::Policy::none())
-            .tls_cert_verification(!target.tls.is_enabled());
+            .tls_verify(!target.tls.is_enabled());
 
         let builder = match target.http_version {
             HttpVersion::Http1 => builder.http1_only(),

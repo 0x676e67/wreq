@@ -218,7 +218,7 @@ struct Config {
     tls_keylog: Option<KeyLog>,
     tls_identity: Option<Identity>,
     tls_cert_store: Option<CertStore>,
-    tls_cert_verification: bool,
+    tls_verify: bool,
     tls_verify_hostname: bool,
     tls_min_version: Option<TlsVersion>,
     tls_max_version: Option<TlsVersion>,
@@ -309,7 +309,7 @@ impl Client {
                 tls_keylog: None,
                 tls_identity: None,
                 tls_cert_store: None,
-                tls_cert_verification: true,
+                tls_verify: true,
                 tls_verify_hostname: true,
                 tls_min_version: None,
                 tls_max_version: None,
@@ -528,8 +528,8 @@ impl ClientBuilder {
                     .max_version(config.tls_max_version)
                     .min_version(config.tls_min_version)
                     .tls_sni(config.tls_sni)
+                    .verify(config.tls_verify)
                     .verify_hostname(config.tls_verify_hostname)
-                    .cert_verification(config.tls_cert_verification)
                     .session_store(config.tls_session_cache)
                 })
                 .with_http(|http| {
@@ -1417,31 +1417,35 @@ impl ClientBuilder {
         self
     }
 
-    /// Controls the use of certificate validation.
+    /// Requires the TLS peer's certificate to pass verification. Defaults to `true`.
     ///
-    /// Defaults to `true`.
+    /// Setting this to `false` lets the handshake continue after a certificate verification
+    /// failure, including an untrusted issuer, an expired certificate, or a name mismatch.
+    /// This applies even when [`tls_verify_hostname`](Self::tls_verify_hostname) is enabled.
+    /// TLS still checks handshake signatures and integrity.
     ///
     /// # Warning
     ///
-    /// You should think very carefully before using this method. If
-    /// invalid certificates are trusted, *any* certificate for *any* site
-    /// will be trusted for use. This includes expired certificates. This
-    /// introduces significant vulnerabilities, and should only be used
-    /// as a last resort.
+    /// Disabling certificate verification lets an attacker impersonate the peer.
     #[inline]
-    pub fn tls_cert_verification(mut self, cert_verification: bool) -> ClientBuilder {
-        self.config.tls_cert_verification = cert_verification;
+    pub fn tls_verify(mut self, verify: bool) -> ClientBuilder {
+        self.config.tls_verify = verify;
         self
     }
 
-    /// Configures the use of hostname verification when connecting.
-    ///
+    /// Checks the connection's DNS name or IP address against the peer certificate.
     /// Defaults to `true`.
+    ///
+    /// This check can reject a connection only when [`tls_verify`](Self::tls_verify) is enabled.
+    /// With `tls_verify` enabled, setting this to `false` leaves certificate trust checks and
+    /// any name set by
+    /// [`CertStoreBuilder::verify_host`](crate::tls::trust::CertStoreBuilder::verify_host)
+    /// in effect.
+    ///
     /// # Warning
     ///
-    /// You should think very carefully before you use this method. If hostname verification is not
-    /// used, *any* valid certificate for *any* site will be trusted for use from any other. This
-    /// introduces a significant vulnerability to man-in-the-middle attacks.
+    /// If you disable this check without configuring an expected name, a trusted certificate
+    /// issued for a different host can pass verification.
     #[inline]
     pub fn tls_verify_hostname(mut self, verify_hostname: bool) -> ClientBuilder {
         self.config.tls_verify_hostname = verify_hostname;

@@ -122,9 +122,7 @@ async fn self_signed_certificate_requires_explicit_trust() {
     assert_verification_failure(send(Client::builder(), &url).await);
     assert_verification_failure(send(Client::builder().tls_verify_hostname(false), &url).await);
 
-    let builder = Client::builder()
-        .tls_cert_verification(false)
-        .tls_info(true);
+    let builder = Client::builder().tls_verify(false).tls_info(true);
     let response = send(builder, &url).await.unwrap();
     assert!(response.status().is_success());
     let peer_cert = response
@@ -134,7 +132,7 @@ async fn self_signed_certificate_requires_explicit_trust() {
         .unwrap();
     assert_eq!(peer_cert, cert.to_der().unwrap().as_slice());
 
-    let response = send(Client::builder().tls_cert_verification(false), &url)
+    let response = send(Client::builder().tls_verify(false), &url)
         .await
         .unwrap();
     assert!(response.extensions().get::<TlsInfo>().is_none());

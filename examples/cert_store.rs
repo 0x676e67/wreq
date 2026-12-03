@@ -48,12 +48,8 @@ async fn main() -> wreq::Result<()> {
     // Use the API you're already familiar with
     client.get("https://www.google.com").send().await?;
 
-    // Self-signed certificate Client
-    // Skip certificate verification for self-signed certificates
-    let client = Client::builder()
-        .tls_info(true)
-        .tls_cert_verification(false)
-        .build()?;
+    // Read the demo server's certificate over an unauthenticated TLS connection.
+    let client = Client::builder().tls_info(true).tls_verify(false).build()?;
 
     // Use the API you're already familiar with
     let resp = client.get("https://self-signed.badssl.com/").send().await?;

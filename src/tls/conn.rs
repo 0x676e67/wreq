@@ -95,10 +95,10 @@ pub struct TlsConnectorBuilder {
     max_version: Option<TlsVersion>,
     min_version: Option<TlsVersion>,
     tls_sni: bool,
+    verify: bool,
     verify_hostname: bool,
     identity: Option<Identity>,
     cert_store: Option<CertStore>,
-    cert_verification: bool,
     keylog: Option<KeyLog>,
     session_cache: Arc<dyn TlsSessionCache>,
 }
@@ -145,9 +145,9 @@ impl TlsConnector {
             max_version: None,
             identity: None,
             tls_sni: true,
+            verify: true,
             verify_hostname: true,
             cert_store: None,
-            cert_verification: true,
             keylog: None,
             session_cache: Arc::new(LruTlsSessionCache::new(8)),
         }
@@ -293,13 +293,6 @@ impl TlsConnectorBuilder {
         self
     }
 
-    /// Sets the certificate verification flag.
-    #[inline]
-    pub fn cert_verification(mut self, enabled: bool) -> Self {
-        self.cert_verification = enabled;
-        self
-    }
-
     /// Sets the minimum TLS version to use.
     #[inline]
     pub fn min_version<T>(mut self, version: T) -> Self
@@ -324,6 +317,13 @@ impl TlsConnectorBuilder {
     #[inline]
     pub fn tls_sni(mut self, enabled: bool) -> Self {
         self.tls_sni = enabled;
+        self
+    }
+
+    /// Sets the certificate verification flag.
+    #[inline]
+    pub fn verify(mut self, enabled: bool) -> Self {
+        self.verify = enabled;
         self
     }
 
@@ -363,7 +363,7 @@ impl TlsConnectorBuilder {
             .map_err(Error::tls)?
             .set_identity(self.identity.as_ref())?
             .set_cert_store(self.cert_store.as_ref())?
-            .set_cert_verification(self.cert_verification)
+            .set_verify_peer(self.verify)
             .set_cert_compressors(opts.certificate_compressors.as_deref())?;
 
         // The specification distinguishes an empty requested list from omitting the extension.

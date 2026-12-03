@@ -109,7 +109,7 @@ async fn main() -> wreq::Result<()> {
     // Build a client with emulation config
     let client = Client::builder()
         .emulation(emulation)
-        .tls_cert_verification(false)
+        .tls_verify(false)
         .build()?;
 
     // Use the API you're already familiar with
