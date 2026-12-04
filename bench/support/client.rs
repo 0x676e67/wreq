@@ -227,13 +227,14 @@ fn add_body_size(body_size: &mut usize, chunk_size: usize) {
 /// # Panics
 ///
 /// Panics on an unexpected version, body error, size overflow, or size mismatch.
-async fn assert_response_body<S, E>(
+async fn assert_response_body<V, S, E>(
     client: &str,
-    version: http::Version,
+    version: V,
     expected_version: http::Version,
     stream: S,
     expected_size: usize,
 ) where
+    V: Debug + PartialEq<http::Version>,
     S: Stream<Item = Result<Bytes, E>>,
     E: Debug,
 {

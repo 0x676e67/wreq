@@ -84,6 +84,67 @@ async fn test_redirect_307_and_308_tries_to_get_again() {
     }
 }
 
+#[cfg(feature = "http2")]
+#[tokio::test]
+async fn test_redirect_extended_connect() {
+    use http::Method;
+    use wreq::upgrade::Upgrade;
+
+    let server = server::http_with_config(
+        async |req: http::Request<hyper::body::Incoming>| {
+            let path = req.uri().path();
+            let protocol = req.extensions().get::<hyper::ext::Protocol>();
+            assert_eq!(req.version(), http::Version::HTTP_2);
+            let response = if path == "/dst" {
+                assert_eq!(req.method(), Method::GET);
+                assert!(protocol.is_none());
+                http::Response::builder()
+            } else {
+                assert_eq!(req.method(), Method::CONNECT, "{path}");
+                assert_eq!(
+                    protocol.map(hyper::ext::Protocol::as_str),
+                    Some("foobar"),
+                    "{path}"
+                );
+                let (status, next) = match path {
+                    "/307" => (StatusCode::TEMPORARY_REDIRECT, "/308"),
+                    "/308" => (StatusCode::PERMANENT_REDIRECT, "/303"),
+                    "/303" => (StatusCode::SEE_OTHER, "/dst"),
+                    _ => panic!("unexpected redirect path: {path}"),
+                };
+                http::Response::builder()
+                    .status(status)
+                    .header(header::LOCATION, next)
+            };
+            response.body(Body::default())
+        },
+        |builder| {
+            builder.http2().enable_connect_protocol();
+        },
+    );
+    let client = Client::builder_tokio()
+        .http2_only()
+        .no_proxy()
+        .redirect(Policy::default())
+        .build()
+        .unwrap();
+    let url = format!("http://{}/307", server.addr());
+    let connect = || client.request(Method::CONNECT, &url);
+    let explicit = connect()
+        .upgrade(Upgrade::extended_connect("foobar"))
+        .build()
+        .unwrap();
+    let mut raw = connect().build().unwrap();
+    raw.extensions_mut()
+        .insert(http2::ext::Protocol::from_static("foobar"));
+
+    for request in [explicit, raw] {
+        let response = client.execute(request).await.unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(response.uri().path(), "/dst");
+    }
+}
+
 #[tokio::test]
 async fn test_redirect_307_and_308_tries_to_post_again() {
     let _ = pretty_env_logger::env_logger::try_init();

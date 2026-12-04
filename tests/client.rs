@@ -917,6 +917,9 @@ async fn http2_requires_feature() {
 #[cfg(feature = "http2")]
 #[tokio::test]
 async fn request_version_configuration_survives_clone_and_conversion() {
+    use wreq::Version;
+
+    assert_eq!(Version::default(), Version::HTTP_11);
     for version in [
         None,
         Some(Version::HTTP_10),
@@ -933,10 +936,17 @@ async fn request_version_configuration_survives_clone_and_conversion() {
         assert_eq!(request.version(), version);
         *cloned.version_mut() = version;
         let converted = http::Request::<wreq::Body>::from(cloned);
-        assert_eq!(converted.version(), version.unwrap_or(Version::HTTP_11));
+        assert_eq!(
+            converted.version(),
+            match version {
+                Some(Version::HTTP_10) => Version::HTTP_10,
+                Some(Version::HTTP_2) => Version::HTTP_2,
+                _ => Version::HTTP_11,
+            }
+        );
         let mut converted = wreq::Request::from(converted);
         assert_eq!(converted.version(), version);
-        // Clearing the preference leaves no stale wire version behind.
+        // Clearing the version leaves no stale wire version behind.
         *converted.version_mut() = None;
         let converted = http::Request::<wreq::Body>::from(converted);
         assert_eq!(converted.version(), Version::HTTP_11);
@@ -948,6 +958,13 @@ async fn request_version_configuration_survives_clone_and_conversion() {
         .no_proxy()
         .build()
         .unwrap();
+    let err = client
+        .get(format!("http://{}", server.addr()))
+        .version(Version::HTTP_09)
+        .send()
+        .await
+        .unwrap_err();
+    assert!(err.is_request() && !err.is_connect(), "{err:?}");
     let request = wreq::Request::new(
         http::Method::GET,
         format!("http://{}", server.addr()).parse().unwrap(),
@@ -959,7 +976,7 @@ async fn request_version_configuration_survives_clone_and_conversion() {
 
     let request = http::Request::builder()
         .uri(format!("http://{}", server.addr()))
-        .version(Version::HTTP_11)
+        .version(http::Version::HTTP_11)
         .body(wreq::Body::default())
         .unwrap();
     let request = wreq::Request::from(request);
@@ -987,7 +1004,7 @@ async fn request_version_configuration_survives_clone_and_conversion() {
         .http2_only()
         .layer(tower::util::MapRequestLayer::new(
             |mut request: http::Request<wreq::Body>| {
-                *request.version_mut() = Version::HTTP_11;
+                *request.version_mut() = http::Version::HTTP_11;
                 request
             },
         ))
@@ -1088,7 +1105,7 @@ async fn connection_pool_respects_https_version_policy() {
     impl wreq::cookie::CookieStore for VersionCookies {
         fn set_cookies(&self, _: &mut dyn Iterator<Item = &http::HeaderValue>, _: &http::Uri) {}
 
-        fn cookies(&self, _: &http::Uri, version: Version) -> wreq::cookie::Cookies {
+        fn cookies(&self, _: &http::Uri, version: wreq::Version) -> wreq::cookie::Cookies {
             wreq::cookie::Cookies::Compressed(http::HeaderValue::from_static(
                 if version == Version::HTTP_2 {
                     "h2=1"
@@ -1237,10 +1254,10 @@ async fn connection_pool_respects_https_version_policy() {
             _ => ("0", preference_offer),
         };
         for (version, id, offer) in [
-            (Some(Version::HTTP_2), "0", preference_offer),
-            (Some(Version::HTTP_11), "1", h1),
-            (Some(Version::HTTP_2), "0", preference_offer),
-            (Some(Version::HTTP_11), "1", h1),
+            (Some(wreq::Version::HTTP_2), "0", preference_offer),
+            (Some(wreq::Version::HTTP_11), "1", h1),
+            (Some(wreq::Version::HTTP_2), "0", preference_offer),
+            (Some(wreq::Version::HTTP_11), "1", h1),
             (None, client_id, client_offer),
             (None, client_id, client_offer),
         ] {
@@ -1347,13 +1364,13 @@ async fn tls_alps_follows_alpn_offer() {
 async fn connection_pool_http2_errors_respect_negotiation() {
     use std::error::Error as _;
 
-    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::io::AsyncReadExt;
 
-    for (request_version, extended_connect, forced) in [
-        (None, false, true),
-        (Some(Version::HTTP_2), false, true),
-        (Some(Version::HTTP_2), true, true),
-        (Some(Version::HTTP_2), true, false),
+    for (client_h2, request_version, extended_connect) in [
+        (true, None, false),
+        (true, Some(wreq::Version::HTTP_2), true),
+        (false, Some(wreq::Version::HTTP_2), true),
+        (false, None, true),
     ] {
         let acceptor = server::tls_acceptor(b"");
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -1362,21 +1379,8 @@ async fn connection_pool_http2_errors_respect_negotiation() {
             let (socket, _) = listener.accept().await.unwrap();
             let mut stream = server::tls_accept(&acceptor, socket).await;
             assert!(stream.ssl().selected_alpn_protocol().is_none());
-            let mut buffer = [0; 1024];
-            if forced {
-                let mut preface = [0; 24];
-                stream.read_exact(&mut preface).await.unwrap();
-                assert_eq!(&preface, b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n");
-                stream
-                    .write_all(b"HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\n\r\n")
-                    .await
-                    .unwrap();
-                // Drain input so a TCP reset cannot hide the protocol parsing error.
-                while stream.read(&mut buffer).await.unwrap_or_default() != 0 {}
-            } else {
-                // Extended CONNECT is refused before any HTTP/1 bytes are written.
-                assert_eq!(stream.read(&mut buffer).await.unwrap_or_default(), 0);
-            }
+            // Neither the HTTP/2 preface nor an HTTP/1 extended CONNECT may be sent.
+            assert!(stream.read_u8().await.is_err(), "received application data");
             assert!(
                 tokio::time::timeout(Duration::from_millis(100), listener.accept())
                     .await
@@ -1384,7 +1388,7 @@ async fn connection_pool_http2_errors_respect_negotiation() {
             );
         });
 
-        let builder = if forced {
+        let builder = if client_h2 {
             Client::builder_tokio().http2_only()
         } else {
             Client::builder_tokio()
@@ -1402,35 +1406,23 @@ async fn connection_pool_http2_errors_respect_negotiation() {
         let mut request = request.build().unwrap();
         if extended_connect {
             *request.method_mut() = http::Method::CONNECT;
-            request
-                .extensions_mut()
-                .insert(http2::ext::Protocol::from_static("websocket"));
+            *request.upgrade_mut() = Some(wreq::upgrade::Upgrade::extended_connect(
+                wreq::upgrade::Protocol::WEBSOCKET,
+            ));
         }
-        let result = client.execute(request).await;
-        if forced {
-            let error = result.unwrap_err();
-            assert!(!error.is_timeout(), "{error:?}");
-            let mut source = error.source();
-            let mut has_context = false;
-            let mut has_protocol_error = false;
-            while let Some(error) = source {
-                has_context |= error.to_string().contains("without reported h2 ALPN");
-                has_protocol_error |= error
-                    .downcast_ref::<http2::Error>()
-                    .is_some_and(|error| error.reason() == Some(http2::Reason::FRAME_SIZE_ERROR));
-                source = error.source();
-            }
-            assert!(has_context && has_protocol_error, "{error:?}");
+        let error = client.execute(request).await.unwrap_err();
+        let expected = if client_h2 {
+            assert!(error.is_connect(), "{error:?}");
+            "HTTP/2 over TLS requires h2 ALPN"
         } else {
-            let error = result.unwrap_err();
-            let mut source = error.source();
-            let mut unsupported = false;
-            while let Some(error) = source {
-                unsupported |= error.to_string().contains("UserUnsupportedVersion");
-                source = error.source();
-            }
-            assert!(unsupported, "{error:?}");
-        }
+            assert!(!error.is_connect(), "{error:?}");
+            "UserUnsupportedVersion"
+        };
+        assert!(
+            std::iter::successors(error.source(), |&source| source.source())
+                .any(|source| source.to_string().contains(expected)),
+            "{error:?}"
+        );
         drop(client);
         tokio::time::timeout(Duration::from_secs(5), server)
             .await

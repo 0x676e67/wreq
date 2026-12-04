@@ -259,11 +259,11 @@ async fn https_proxy_keeps_transport_and_target_alpn_separate() {
                     stream.ssl().selected_alpn_protocol(),
                     Some(b"http/1.1".as_slice())
                 );
-                server::serve_connection(stream, Version::HTTP_11, handler)
+                server::serve_connection(stream, http::Version::HTTP_11, handler)
                     .await
                     .unwrap();
             } else {
-                server::serve_connection(stream, Version::HTTP_11, handler)
+                server::serve_connection(stream, http::Version::HTTP_11, handler)
                     .await
                     .unwrap();
             }
@@ -295,16 +295,11 @@ async fn https_proxy_keeps_transport_and_target_alpn_separate() {
             .build()
             .unwrap();
         for _ in 0..2 {
-            let response = client
-                .get(url)
-                .version(if tunnel && cfg!(feature = "http2") {
-                    Version::HTTP_2
-                } else {
-                    Version::HTTP_11
-                })
-                .send()
-                .await
-                .unwrap();
+            let mut request = client.get(url);
+            if !tunnel {
+                request = request.version(wreq::Version::HTTP_11);
+            }
+            let response = request.send().await.unwrap();
             assert_eq!(response.version(), Version::HTTP_11);
             // Both routes report the socket to the proxy, beneath its TLS.
             assert_eq!(response.remote_addr(), Some(proxy_addr));

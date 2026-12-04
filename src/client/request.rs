@@ -8,7 +8,7 @@ use std::{
 
 #[cfg(any(feature = "form", feature = "json", feature = "multipart"))]
 use http::header::CONTENT_TYPE;
-use http::{Extensions, Uri, Version};
+use http::{Extensions, Uri};
 #[cfg(any(feature = "query", feature = "form", feature = "json"))]
 use serde::Serialize;
 #[cfg(feature = "multipart")]
@@ -25,12 +25,13 @@ use super::{
     Body, Client, IntoEmulation, Pending, Response,
     emulate::Emulation,
     layer::{config::DefaultHeaders, timeout::TimeoutOptions},
+    upgrade::Upgrade,
 };
 #[cfg(feature = "cookies")]
 use crate::cookie::{CookieStore, IntoCookieStore};
 use crate::{
-    Error, Method, Proxy,
-    config::{ConnectConfig, RequestConfig, RequestConfigValue, impl_request_config_value},
+    Error, Method, Proxy, Version,
+    config::{ConnectConfig, RequestConfig, RequestConfigValue},
     ext::UriExt,
     header::{AUTHORIZATION, HeaderMap, HeaderName, HeaderValue, OrigHeaderMap},
     redirect,
@@ -49,12 +50,6 @@ pub struct RequestBuilder {
     client: Client,
     request: crate::Result<Request>,
 }
-
-/// Request-level HTTP version preference, resolved when the connection key is frozen.
-#[derive(Clone, Copy)]
-pub(crate) struct RequestVersion;
-
-impl_request_config_value!(RequestVersion, Version);
 
 impl Request {
     /// Constructs a new [`Request`].
@@ -114,17 +109,29 @@ impl Request {
     }
 
     /// Returns the request-level HTTP version override.
-    /// `None` uses the client's configured protocol preference.
+    /// `None` uses the client's configured version.
     #[inline]
     pub fn version(&self) -> Option<Version> {
-        RequestConfig::<RequestVersion>::get(self.extensions()).copied()
+        RequestConfig::<Version>::get(self.extensions()).copied()
     }
 
     /// Returns the request-level HTTP version override for mutation.
-    /// Setting it to `None` restores the client's protocol preference.
+    /// Setting it to `None` restores the client's configured version.
     #[inline]
     pub fn version_mut(&mut self) -> &mut Option<Version> {
-        self.config_mut::<RequestVersion>()
+        self.config_mut::<Version>()
+    }
+
+    /// Returns the request-level HTTP upgrade configuration, if set.
+    #[inline]
+    pub fn upgrade(&self) -> Option<&Upgrade> {
+        RequestConfig::<Upgrade>::get(self.extensions())
+    }
+
+    /// Returns the request-level HTTP upgrade configuration for mutation.
+    #[inline]
+    pub fn upgrade_mut(&mut self) -> &mut Option<Upgrade> {
+        self.config_mut::<Upgrade>()
     }
 
     /// Returns a reference to the associated extensions.
@@ -597,19 +604,33 @@ impl RequestBuilder {
         self
     }
 
-    /// Sets the HTTP version for this request.
+    /// Sets the HTTP protocol and version for this request.
     ///
-    /// HTTP/2 over HTTPS is a preference and may negotiate HTTP/1.1, unless the
-    /// client uses [`ClientBuilder::http2_only`](crate::ClientBuilder#method.http2_only).
-    /// This preference preserves the configured TLS ALPN list and its order.
-    /// Cleartext HTTP/2 uses prior knowledge without an HTTP/1 Upgrade.
-    /// Negotiation does not rewrite an HTTP/2 WebSocket handshake into HTTP/1 Upgrade.
-    /// HTTP/3 requires an explicit `Version::HTTP_3` or an HTTP/3-only client.
-    /// An explicit version can share a pool group with the client's default when
-    /// both resolve to the same protocol selection and connection settings.
-    pub fn version(mut self, version: Version) -> RequestBuilder {
+    /// Accepts [`Version`] or [`http::Version`].
+    ///
+    /// Over HTTPS, requesting HTTP/2 preserves the configured ALPN list and falls back to HTTP/1.1
+    /// if the server does not select `h2` ([RFC 9113 §3.2]). A client configured with
+    /// [`http2_only`](crate::ClientBuilder#method.http2_only) requires `h2`.
+    /// Over cleartext, requesting HTTP/2 uses prior knowledge ([RFC 9113 §3.3]).
+    /// HTTP/3 requires an `https` URI ([RFC 9114 §3.1]).
+    ///
+    /// [RFC 9113 §3.2]: https://www.rfc-editor.org/rfc/rfc9113#section-3.2
+    /// [RFC 9113 §3.3]: https://www.rfc-editor.org/rfc/rfc9113#section-3.3
+    /// [RFC 9114 §3.1]: https://www.rfc-editor.org/rfc/rfc9114#section-3.1
+    pub fn version<V>(mut self, version: V) -> RequestBuilder
+    where
+        V: Into<Version>,
+    {
         if let Ok(ref mut req) = self.request {
-            req.version_mut().replace(version);
+            req.version_mut().replace(version.into());
+        }
+        self
+    }
+
+    /// Configures HTTP upgrade or Extended CONNECT handling for this request.
+    pub fn upgrade(mut self, upgrade: Upgrade) -> RequestBuilder {
+        if let Ok(ref mut req) = self.request {
+            req.upgrade_mut().replace(upgrade);
         }
         self
     }
@@ -947,11 +968,11 @@ impl<T: Into<Body>> From<http::Request<T>> for Request {
     #[inline]
     fn from(req: http::Request<T>) -> Request {
         let mut request = Request(req.map(Into::into).map(Some));
-        // Move the wire version into the preference, so clearing it leaves no stale version.
+        // Move the wire version into the config, so clearing it leaves no stale version.
         // HTTP/1.1 is http::Request's default; other versions are explicit.
         let version = std::mem::take(request.0.version_mut());
-        if version != Version::HTTP_11 {
-            *request.version_mut() = Some(version);
+        if version != http::Version::HTTP_11 {
+            *request.version_mut() = Some(version.into());
         }
         request
     }
@@ -960,7 +981,7 @@ impl<T: Into<Body>> From<http::Request<T>> for Request {
 impl From<Request> for http::Request<Body> {
     #[inline]
     fn from(req: Request) -> http::Request<Body> {
-        let version = req.version();
+        let version = req.version().and_then(Version::into_inner);
         let mut request = req.0.map(|body| body.unwrap_or_else(Body::empty));
         // Protocol validation and encoding must see the request-local wire version.
         if let Some(version) = version {

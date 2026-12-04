@@ -152,7 +152,7 @@
 //! ```rust,no_run
 //! use std::time::Duration;
 //!
-//! use http::Version;
+//! use wreq::Version;
 //! # #[cfg(feature = "tokio-rt")]
 //! use wreq::{Client, rt::tokio::TokioRuntime};
 //!
@@ -307,11 +307,11 @@ mod config;
 mod conn;
 mod error;
 mod into_uri;
-mod protocol;
 mod proxy;
 mod reuse;
 mod sync;
 mod util;
+mod version;
 
 #[cfg(feature = "cookies")]
 pub mod cookie;
@@ -334,13 +334,14 @@ pub use self::{
         pool::PoolStrategy,
         request::{Request, RequestBuilder},
         response::Response,
-        upgrade::Upgraded,
+        upgrade::{self, Upgraded},
     },
     error::{Error, Result},
     ext::{ResponseBuilderExt, ResponseExt},
     into_uri::IntoUri,
     proxy::{NoProxy, Proxy},
     reuse::Group,
+    version::Version,
 };
 
 pub mod http1 {
@@ -367,8 +368,8 @@ pub mod http3 {
     //! HTTP/3 protocol options and utilities.
 
     pub use netty::http3::{
-        Http3Options, Http3OptionsBuilder, Protocol, PseudoId, PseudoOrder, PseudoOrderBuilder,
-        SettingId, SettingsOrder, SettingsOrderBuilder,
+        Http3Options, Http3OptionsBuilder, PseudoId, PseudoOrder, PseudoOrderBuilder, SettingId,
+        SettingsOrder, SettingsOrderBuilder,
     };
 }
 
@@ -376,7 +377,7 @@ pub mod http3 {
 #[cfg_attr(docsrs, doc(cfg(feature = "http3")))]
 pub mod quic;
 
-pub use http::{Method, StatusCode, Uri, Version};
+pub use http::{Method, StatusCode, Uri};
 #[cfg(unix)]
 use libc as _;
 
@@ -388,9 +389,19 @@ fn _assert_impls() {
     assert_send::<Client>();
     assert_sync::<Client>();
     assert_clone::<Client>();
+    assert_send::<Version>();
+    assert_sync::<Version>();
+    assert_clone::<Version>();
 
     assert_send::<Request>();
     assert_send::<RequestBuilder>();
+    assert_send::<upgrade::Protocol>();
+    assert_sync::<upgrade::Protocol>();
+    assert_clone::<upgrade::Protocol>();
+    assert_send::<upgrade::Upgrade>();
+    assert_sync::<upgrade::Upgrade>();
+    assert_clone::<upgrade::Upgrade>();
+    assert_send::<Upgraded>();
     #[cfg(feature = "ws")]
     assert_send::<ws::WebSocketRequestBuilder>();
 

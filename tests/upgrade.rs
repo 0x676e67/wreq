@@ -54,6 +54,207 @@ async fn http_upgrade() {
 
 #[cfg(feature = "http2")]
 #[tokio::test]
+async fn adaptive_and_extended_connect_custom_protocol() {
+    use std::convert::Infallible;
+
+    #[cfg(feature = "cookies")]
+    use http::header::{COOKIE, SET_COOKIE};
+    use http::{
+        Method, StatusCode, Version,
+        header::{CONNECTION, UPGRADE},
+    };
+    use http_body_util::BodyExt;
+    use support::server::Event;
+    use wreq::upgrade::{Protocol, Upgrade};
+
+    const PROTO: Protocol = Protocol::from_static("foobar");
+
+    for enabled in [true, false] {
+        let mut server = server::http_with_config(
+            async |mut req: http::Request<hyper::body::Incoming>| {
+                let mut res = http::Response::new(wreq::Body::default());
+                if req.method() == Method::CONNECT {
+                    assert_eq!(
+                        req.extensions()
+                            .get::<hyper::ext::Protocol>()
+                            .map(hyper::ext::Protocol::as_str),
+                        Some("foobar")
+                    );
+                    assert!(
+                        [UPGRADE, CONNECTION]
+                            .iter()
+                            .all(|h| !req.headers().contains_key(h))
+                    );
+                    assert!(!req.headers().contains_key("x-hop"));
+                    #[cfg(feature = "cookies")]
+                    if req.headers().contains_key("x-adaptive") {
+                        assert!(!req.headers().contains_key(COOKIE));
+                    } else {
+                        assert_eq!(req.headers()[COOKIE], "session=secret");
+                    }
+                } else if req.headers().contains_key(UPGRADE) {
+                    assert_eq!(req.headers()["x-hop"], "secret");
+                    assert_eq!(req.headers()["x-keep"], "1");
+                    #[cfg(feature = "cookies")]
+                    if req.method() == Method::GET {
+                        assert_eq!(req.headers()[COOKIE], "manual=1");
+                    }
+                    let on_upgrade = hyper::upgrade::on(&mut req);
+                    if req.method() == Method::POST {
+                        let body = req.into_body().collect().await.unwrap().to_bytes();
+                        assert_eq!(body, &b"stream-body"[..]);
+                    }
+                    *res.status_mut() = StatusCode::SWITCHING_PROTOCOLS;
+                    res.headers_mut().insert(UPGRADE, "foobar".parse().unwrap());
+                    res.headers_mut()
+                        .insert(CONNECTION, "upgrade".parse().unwrap());
+                    tokio::spawn(async move {
+                        let mut io = hyper_util::rt::TokioIo::new(on_upgrade.await.unwrap());
+                        let mut buf = [0; 4];
+                        io.read_exact(&mut buf).await.unwrap();
+                        io.write_all(&buf).await.unwrap();
+                    });
+                    return Ok::<_, Infallible>(res);
+                } else {
+                    #[cfg(feature = "cookies")]
+                    res.headers_mut()
+                        .insert(SET_COOKIE, "session=secret; Path=/".parse().unwrap());
+                    return Ok::<_, Infallible>(res);
+                }
+                assert_eq!(req.headers()["x-keep"], "1");
+                tokio::spawn(async move {
+                    let mut io =
+                        hyper_util::rt::TokioIo::new(hyper::upgrade::on(req).await.unwrap());
+                    let mut buf = [0; 4];
+                    io.read_exact(&mut buf).await.unwrap();
+                    io.write_all(&buf).await.unwrap();
+                });
+                Ok::<_, Infallible>(res)
+            },
+            move |b| {
+                if enabled {
+                    b.http2().enable_connect_protocol();
+                }
+            },
+        );
+        let builder = Client::builder_tokio().http2_only().no_proxy();
+        #[cfg(feature = "cookies")]
+        let builder = builder.cookie_store(true);
+        let client = builder.build().unwrap();
+        let url = format!("http://{}/tunnel", server.addr());
+
+        client
+            .get(&url)
+            .send()
+            .await
+            .unwrap()
+            .bytes()
+            .await
+            .unwrap();
+        let adaptive = client
+            .get(&url)
+            .header(CONNECTION, "upgrade, x-hop, Cookie")
+            .header(UPGRADE, "foobar")
+            .header("x-hop", "secret")
+            .header("x-adaptive", "1")
+            .header("x-keep", "1");
+        #[cfg(feature = "cookies")]
+        let adaptive = adaptive.header(COOKIE, "manual=1");
+        let res = adaptive
+            .upgrade(Upgrade::adaptive(PROTO))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(
+            res.version(),
+            if enabled {
+                Version::HTTP_2
+            } else {
+                Version::HTTP_11
+            }
+        );
+        let accepts = server
+            .events()
+            .into_iter()
+            .filter(|e| matches!(e, Event::ConnectionAccepted))
+            .count();
+        assert_eq!(accepts, if enabled { 1 } else { 2 });
+
+        let mut io = res.upgrade().await.unwrap();
+        io.write_all(b"ping").await.unwrap();
+        let mut buf = Vec::new();
+        io.read_to_end(&mut buf).await.unwrap();
+        assert_eq!(buf, b"ping");
+
+        // An unknown-length streaming body must stay on HTTP/1 so the body is never dropped.
+        if enabled {
+            let stream_body = wreq::Body::wrap(http_body_util::StreamBody::new(
+                futures_util::stream::once(async {
+                    Ok::<_, Infallible>(http_body::Frame::data(bytes::Bytes::from_static(
+                        b"stream-body",
+                    )))
+                }),
+            ));
+            let res = client
+                .post(&url)
+                .header(CONNECTION, "upgrade, x-hop")
+                .header(UPGRADE, "foobar")
+                .header("x-hop", "secret")
+                .header("x-keep", "1")
+                .body(stream_body)
+                .upgrade(Upgrade::adaptive(PROTO))
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(res.version(), Version::HTTP_11);
+            let mut io = res.upgrade().await.unwrap();
+            io.write_all(b"ping").await.unwrap();
+            let mut buf = Vec::new();
+            io.read_to_end(&mut buf).await.unwrap();
+            assert_eq!(buf, b"ping");
+        }
+
+        let explicit = client
+            .request(Method::CONNECT, &url)
+            .header("x-keep", "1")
+            .upgrade(Upgrade::extended_connect(PROTO))
+            .send()
+            .await;
+        if enabled {
+            assert_eq!(explicit.unwrap().status(), StatusCode::OK);
+
+            // Explicit HTTP/2 extended CONNECT must reject unknown-length streaming bodies
+            // instead of silently dropping them when handing the stream to the tunnel.
+            let stream_body = wreq::Body::wrap(http_body_util::StreamBody::new(
+                futures_util::stream::once(async {
+                    Ok::<_, Infallible>(http_body::Frame::data(bytes::Bytes::from_static(
+                        b"stream-body",
+                    )))
+                }),
+            ));
+            let err = client
+                .request(Method::CONNECT, &url)
+                .body(stream_body)
+                .upgrade(Upgrade::extended_connect(PROTO))
+                .send()
+                .await
+                .unwrap_err();
+            assert!(err.is_request(), "{err:?}");
+            assert!(
+                format!("{err:?}").contains("extended CONNECT does not support a request body"),
+                "{err:?}"
+            );
+        } else {
+            assert!(
+                format!("{:?}", explicit.unwrap_err())
+                    .contains("peer did not enable extended CONNECT")
+            );
+        }
+    }
+}
+
+#[cfg(feature = "http2")]
+#[tokio::test]
 async fn http2_upgrade() {
     let server = server::http_with_config(
         move |req| {
@@ -138,6 +339,21 @@ async fn connect_target_names_default_port() {
             assert_eq!(res.headers()["x-host"], host);
         }
     }
+
+    #[cfg(feature = "http2")]
+    {
+        let client = Client::builder_tokio().proxy(proxy).build().unwrap();
+        let mut request = client
+            .request(http::Method::CONNECT, "http://connect.test/")
+            .version(http::Version::HTTP_11)
+            .build()
+            .unwrap();
+        request
+            .extensions_mut()
+            .insert(http2::ext::Protocol::from_static("foobar"));
+        let error = client.execute(request).await.unwrap_err();
+        assert!(format!("{error:?}").contains("UserUnsupportedVersion"));
+    }
 }
 
 #[cfg(feature = "ws")]
@@ -214,6 +430,27 @@ async fn websocket_uses_dedicated_http1_connection() {
     // The idle connection is still pooled, and the WebSocket socket never joined it.
     get().await.unwrap().bytes().await.unwrap();
     assert_eq!(accepted.load(Ordering::SeqCst), 2);
+
+    let request =
+        client
+            .get(format!("ws://{addr}"))
+            .upgrade(wreq::upgrade::Upgrade::extended_connect(
+                wreq::upgrade::Protocol::WEBSOCKET,
+            ));
+    let websocket = wreq::ws::WebSocketRequestBuilder::new(request)
+        .version(http::Version::HTTP_11)
+        .send()
+        .await
+        .unwrap()
+        .into_websocket()
+        .await
+        .unwrap();
+    assert_eq!(accepted.load(Ordering::SeqCst), 2);
+    drop(websocket);
+
+    // The explicit HTTP/1.1 handshake consumed the idle socket.
+    get().await.unwrap().bytes().await.unwrap();
+    assert_eq!(accepted.load(Ordering::SeqCst), 3);
 }
 
 #[cfg(all(feature = "ws", feature = "http2"))]

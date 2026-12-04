@@ -8,16 +8,15 @@ pub(super) mod layer;
 pub(super) mod pool;
 pub(super) mod request;
 pub(super) mod response;
-pub(super) mod upgrade;
 
 #[cfg(feature = "multipart")]
 pub mod multipart;
+pub mod upgrade;
 #[cfg(feature = "ws")]
 pub mod ws;
 
 use std::{
     borrow::Cow,
-    collections::HashMap,
     convert::TryInto,
     net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr},
     num::NonZeroUsize,
@@ -66,13 +65,12 @@ use crate::cookie;
 #[cfg(feature = "http2")]
 use crate::http2::Http2Options;
 use crate::{
-    IntoUri, Method, Proxy,
+    IntoUri, Method, Proxy, Version,
     conn::{BoxedConnectService, Conn, Unnameable},
-    dns::{DynResolver, IntoResolve, OverrideResolver, Resolve},
+    dns::IntoResolve,
     error::Error,
     header::OrigHeaderMap,
     http1::Http1Options,
-    protocol::Protocol,
     proxy::Matcher as ProxyMatcher,
     redirect::{self, FollowRedirectPolicy},
     retry,
@@ -173,8 +171,6 @@ struct Config {
     redirect_policy: redirect::Policy,
     referer: bool,
     timeout_options: TimeoutOptions,
-    dns_overrides: HashMap<Cow<'static, str>, Vec<SocketAddr>>,
-    dns_resolver: Option<Arc<dyn Resolve>>,
     https_only: bool,
     layers: Vec<BoxedClientServiceLayer>,
     svc: svc::Config,
@@ -223,8 +219,6 @@ impl Client {
                 redirect_policy: redirect::Policy::none(),
                 referer: true,
                 timeout_options: TimeoutOptions::default(),
-                dns_overrides: HashMap::new(),
-                dns_resolver: None,
                 https_only: false,
                 layers: Vec::new(),
                 svc: svc::Config::default(),
@@ -456,23 +450,9 @@ impl ClientBuilder {
                 .push(ProxyMatcher::system());
         }
 
-        // Create base client service
-        let service = {
-            let resolver = {
-                let mut resolver: Arc<dyn Resolve> = match self.config.dns_resolver {
-                    Some(dns_resolver) => dns_resolver,
-                    None => self.runtime.resolver(),
-                };
-                if !self.config.dns_overrides.is_empty() {
-                    resolver = Arc::new(OverrideResolver::new(resolver, self.config.dns_overrides));
-                }
-                DynResolver::new(resolver)
-            };
-            svc::Client::new(self.runtime.clone(), resolver, self.config.svc)?
-        };
-
         // Configured client service with layers
         let client = {
+            let client = svc::Client::new(self.runtime.clone(), self.config.svc)?;
             let service = ServiceBuilder::new()
                 .layer({
                     let policy = FollowRedirectPolicy::new(self.config.redirect_policy)
@@ -481,7 +461,7 @@ impl ClientBuilder {
                     FollowRedirectLayer::with_policy(policy)
                 })
                 .layer(RetryLayer::new(RetryPolicy::new(self.config.retry_policy)))
-                .service(service);
+                .service(client);
 
             #[cfg(any(
                 feature = "gzip",
@@ -997,15 +977,14 @@ impl ClientBuilder {
     /// [`version`](RequestBuilder::version) overrides this client setting.
     #[inline]
     pub fn http1_only(mut self) -> ClientBuilder {
-        self.config.svc.protocol = Protocol::Http1;
+        self.config.svc.version = Some(Version::HTTP_11);
         self
     }
 
     /// Uses HTTP/2 without falling back to HTTP/1.
     ///
     /// Cleartext connections use prior knowledge, without an HTTP/1 Upgrade.
-    /// TLS connections offer only `h2` through ALPN; if the peer omits ALPN,
-    /// the client still attempts H2 and fails if the peer cannot speak it.
+    /// TLS connections offer only `h2` through ALPN and fail if the peer does not select it.
     /// An explicit HTTP/1 [`version`](RequestBuilder::version) on a request
     /// overrides this setting, as does HTTP/3 with the `http3` feature, which
     /// connects over QUIC. A WebSocket handshake without an explicit version
@@ -1014,7 +993,7 @@ impl ClientBuilder {
     #[cfg(feature = "http2")]
     #[cfg_attr(docsrs, doc(cfg(feature = "http2")))]
     pub fn http2_only(mut self) -> ClientBuilder {
-        self.config.svc.protocol = Protocol::Http2;
+        self.config.svc.version = Some(Version::HTTP_2);
         self
     }
 
@@ -1028,10 +1007,11 @@ impl ClientBuilder {
     /// [`version`](RequestBuilder::version) overrides this setting. A WebSocket handshake without
     /// an explicit version uses an established HTTP/3 connection whose peer enabled extended
     /// CONNECT, otherwise a dedicated HTTP/1.1 connection.
+    #[inline]
     #[cfg(feature = "http3")]
     #[cfg_attr(docsrs, doc(cfg(feature = "http3")))]
     pub fn http3_only(mut self) -> ClientBuilder {
-        self.config.svc.protocol = Protocol::Http3;
+        self.config.svc.version = Some(Version::HTTP_3);
         self
     }
 
@@ -1532,6 +1512,8 @@ impl ClientBuilder {
         A: IntoIterator<Item = SocketAddr>,
     {
         self.config
+            .svc
+            .conn_config
             .dns_overrides
             .insert(domain.into(), addrs.into_iter().collect());
         self
@@ -1544,7 +1526,7 @@ impl ClientBuilder {
     /// still be applied on top of this resolver.
     #[inline]
     pub fn dns_resolver<R: IntoResolve>(mut self, resolver: R) -> ClientBuilder {
-        self.config.dns_resolver = Some(resolver.into_shared());
+        self.config.svc.conn_config.dns_resolver = Some(resolver.into_shared());
         self
     }
 
