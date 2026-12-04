@@ -17,6 +17,35 @@ use self::future::ResponseFuture;
 pub use self::policy::{Action, Attempt};
 use crate::{client::body::Body, redirect::FollowRedirectPolicy};
 
+cfg_select! {
+    any(
+        feature = "gzip",
+        feature = "zstd",
+        feature = "brotli",
+        feature = "deflate"
+    ) => {
+        use tower_http::set_header::{SetRequestHeader, SetRequestHeaderLayer};
+
+        use crate::client::layer::decoder::NegotiatedEncoding;
+
+        type HopService<S> = SetRequestHeader<S, NegotiatedEncoding>;
+
+        fn hop_layer(req: &mut Request<Body>) -> SetRequestHeaderLayer<NegotiatedEncoding> {
+            SetRequestHeaderLayer::if_not_present(
+                http::header::ACCEPT_ENCODING,
+                NegotiatedEncoding::for_request(req),
+            )
+        }
+    }
+    _ => {
+        type HopService<S> = S;
+
+        fn hop_layer(_: &mut Request<Body>) -> tower::layer::util::Identity {
+            tower::layer::util::Identity::new()
+        }
+    }
+}
+
 enum BodyRepr<B> {
     Some(B),
     Empty,
@@ -97,7 +126,7 @@ where
 {
     type Response = Response<ResBody>;
     type Error = S::Error;
-    type Future = ResponseFuture<S>;
+    type Future = ResponseFuture<HopService<S>>;
 
     #[inline(always)]
     fn poll_ready(&mut self, cx: &mut Context<'_>) -> Poll<Result<(), Self::Error>> {
@@ -105,9 +134,10 @@ where
     }
 
     fn call(&mut self, mut req: Request<Body>) -> Self::Future {
+        let layer = hop_layer(&mut req);
         let Some(mut policy) = self.policy.for_request(&mut req) else {
             return ResponseFuture::Direct {
-                future: self.inner.call(req),
+                future: layer.layer(&mut self.inner).call(req),
             };
         };
 
@@ -116,7 +146,7 @@ where
         policy.on_request(&mut request);
 
         let service = self.inner.clone();
-        let mut service = mem::replace(&mut self.inner, service);
+        let mut service = layer.layer(mem::replace(&mut self.inner, service));
         let mut body_repr = BodyRepr::None;
         if policy.follows_redirects() {
             body_repr.try_clone_from(&body);

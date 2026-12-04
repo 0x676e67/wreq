@@ -84,89 +84,201 @@ async fn test_accept_encoding_header_is_not_changed_if_set() {
 }
 
 #[tokio::test]
-async fn test_range_requests_use_identity_encoding() {
+async fn test_range_requests_preserve_encoding_and_partial_bytes() {
+    let encoded = || bytes::Bytes::from(gzip_compress(RESPONSE_CONTENT.as_bytes()));
     let server = server::http(move |req| async move {
+        let encoded = encoded();
+        assert_eq!(req.headers()[header::RANGE], "bytes=0-3");
+        let response = http::Response::builder().header(header::CONTENT_ENCODING, "gzip");
         match req.uri().path() {
-            "/start" => {
-                return http::Response::builder()
-                    .status(302)
-                    .header(header::LOCATION, "/range-redirect")
-                    .body(Default::default())
-                    .unwrap();
+            "/identity" | "/partial" => {
+                let codings: Vec<_> = req
+                    .headers()
+                    .get_all(header::ACCEPT_ENCODING)
+                    .iter()
+                    .collect();
+                let (response, encoded) = if req.uri().path() == "/identity" {
+                    assert_eq!(codings, ["identity"]);
+                    (response, encoded)
+                } else {
+                    assert_eq!(codings, ["gzip", "x-gzip;q=0.5"]);
+                    // x-gzip is an alias for gzip, so both codings can use the same fixture.
+                    (
+                        response.header(header::CONTENT_ENCODING, "x-gzip"),
+                        gzip_compress(&encoded).into(),
+                    )
+                };
+                response
+                    .status(http::StatusCode::PARTIAL_CONTENT)
+                    .header(
+                        header::CONTENT_RANGE,
+                        format!("bytes 0-3/{}", encoded.len()),
+                    )
+                    .header(header::CONTENT_LENGTH, "4")
+                    .body(encoded.slice(..4).into())
+                    .unwrap()
             }
-            "/range" | "/range-redirect" => {
-                assert_eq!(req.headers()[header::RANGE], "bytes=0-3");
-                assert_eq!(req.headers()[header::ACCEPT_ENCODING], "identity");
-                if req.uri().path() == "/range-redirect" {
-                    return http::Response::builder()
-                        .status(302)
-                        .header(header::LOCATION, "/regular")
-                        .body(Default::default())
-                        .unwrap();
-                }
-            }
-            "/regular" => {
-                assert!(!req.headers().contains_key(header::RANGE));
-                assert!(
-                    req.headers()[header::ACCEPT_ENCODING]
-                        .to_str()
-                        .unwrap()
-                        .contains("gzip")
-                );
-            }
-            "/disabled" => {
+            "/full" => {
                 assert_eq!(req.headers()[header::ACCEPT_ENCODING], "gzip");
+                response
+                    .header(header::CONTENT_LENGTH, encoded.len())
+                    .body(encoded.into())
+                    .unwrap()
             }
             path => panic!("unexpected path: {path}"),
         }
-
-        http::Response::default()
     });
-    let base = format!("http://{}", server.addr());
 
     let client = wreq::Client::new();
-    client
-        .get(format!("{base}/range"))
-        .header(header::RANGE, "bytes=0-3")
+    let range = |path| {
+        client
+            .get(format!("http://{}/{path}", server.addr()))
+            .header(header::RANGE, "bytes=0-3")
+    };
+    let encoded = encoded();
+    for (request, expected_codings, representation) in [
+        (range("identity"), &["gzip"][..], encoded.clone()),
+        (
+            range("partial")
+                .header(header::ACCEPT_ENCODING, "gzip")
+                .header(header::ACCEPT_ENCODING, "x-gzip;q=0.5"),
+            &["gzip", "x-gzip"][..],
+            gzip_compress(&encoded).into(),
+        ),
+    ] {
+        let response = request.send().await.unwrap();
+        assert_eq!(response.status(), http::StatusCode::PARTIAL_CONTENT);
+        let codings: Vec<_> = response
+            .headers()
+            .get_all(header::CONTENT_ENCODING)
+            .iter()
+            .collect();
+        assert_eq!(codings, expected_codings);
+        assert_eq!(
+            response.headers()[header::CONTENT_RANGE],
+            format!("bytes 0-3/{}", representation.len())
+        );
+        assert_eq!(response.headers()[header::CONTENT_LENGTH], "4");
+        assert_eq!(response.bytes().await.unwrap(), representation.slice(..4));
+    }
+
+    let response = range("full")
         .header(header::ACCEPT_ENCODING, "gzip")
         .send()
         .await
         .unwrap();
-    client.get(format!("{base}/regular")).send().await.unwrap();
+    assert_eq!(response.status(), http::StatusCode::OK);
+    assert!(!response.headers().contains_key(header::CONTENT_ENCODING));
+    assert!(!response.headers().contains_key(header::CONTENT_LENGTH));
+    assert_eq!(
+        response.bytes().await.unwrap().as_ref(),
+        RESPONSE_CONTENT.as_bytes()
+    );
+}
 
-    let client = wreq::Client::builder()
-        .no_gzip()
-        .no_brotli()
-        .no_zstd()
-        .no_deflate()
-        .build()
-        .unwrap();
-    client
-        .get(format!("{base}/disabled"))
-        .header(header::RANGE, "bytes=0-3")
-        .header(header::ACCEPT_ENCODING, "gzip")
-        .send()
-        .await
-        .unwrap();
+#[tokio::test]
+async fn test_range_negotiation_after_redirect_callbacks() {
+    for request_gzip in [true, false] {
+        let server = server::http(move |req| async move {
+            let location = match req.uri().path() {
+                "/manual" => {
+                    assert_eq!(req.headers()[header::RANGE], "bytes=0-3");
+                    assert_eq!(req.headers()[header::ACCEPT_ENCODING], "gzip;q=0.5");
+                    "/range"
+                }
+                "/range" => {
+                    assert_eq!(req.headers()[header::RANGE], "bytes=0-3");
+                    let encoding = req.headers().get(header::ACCEPT_ENCODING);
+                    if request_gzip {
+                        assert_eq!(encoding.unwrap(), "identity");
+                    } else {
+                        assert!(encoding.is_none());
+                    }
+                    "/regular"
+                }
+                "/regular" => {
+                    assert!(!req.headers().contains_key(header::RANGE));
+                    let encoding = req.headers().get(header::ACCEPT_ENCODING);
+                    if request_gzip {
+                        assert!(encoding.unwrap().to_str().unwrap().contains("gzip"));
+                    } else {
+                        assert!(encoding.is_none());
+                    }
 
-    let policy = wreq::redirect::Policy::default().on_request(|mut request| {
-        if request.uri().path() == "/range-redirect" {
+                    let encoded = gzip_compress(RESPONSE_CONTENT.as_bytes());
+                    return http::Response::builder()
+                        .header(header::CONTENT_ENCODING, "gzip")
+                        .header(header::CONTENT_LENGTH, encoded.len())
+                        .body(encoded.into())
+                        .unwrap();
+                }
+                path => panic!("unexpected path: {path}"),
+            };
+            http::Response::builder()
+                .status(http::StatusCode::FOUND)
+                .header(header::LOCATION, location)
+                .body(Default::default())
+                .unwrap()
+        });
+
+        let policy = wreq::redirect::Policy::default().on_request(|mut request| {
+            match request.uri().path() {
+                "/manual" => {
+                    assert!(!request.headers().contains_key(header::ACCEPT_ENCODING));
+                    request.headers_mut().insert(
+                        header::ACCEPT_ENCODING,
+                        header::HeaderValue::from_static("gzip;q=0.5"),
+                    );
+                }
+                "/range" => {
+                    if request.headers().contains_key(header::RANGE) {
+                        assert_eq!(request.headers()[header::ACCEPT_ENCODING], "gzip;q=0.5");
+                    } else {
+                        assert!(!request.headers().contains_key(header::ACCEPT_ENCODING));
+                    }
+                    request.extensions_mut().clear();
+                    request.headers_mut().remove(header::ACCEPT_ENCODING);
+                }
+                "/regular" => {
+                    assert!(!request.headers().contains_key(header::ACCEPT_ENCODING));
+                    request.headers_mut().remove(header::RANGE);
+                    return;
+                }
+                path => panic!("unexpected path: {path}"),
+            }
             request
                 .headers_mut()
                 .insert(header::RANGE, header::HeaderValue::from_static("bytes=0-3"));
-        } else {
-            request.headers_mut().remove(header::RANGE);
+        });
+        let mut client = wreq::Client::builder().redirect(policy);
+        if request_gzip {
+            client = client.no_gzip().no_brotli().no_zstd().no_deflate();
         }
-    });
-    for path in ["/range-redirect", "/start"] {
-        let response = client
-            .get(format!("{base}{path}"))
-            .gzip(true)
-            .redirect(policy.clone())
-            .send()
-            .await
-            .unwrap();
-        assert_eq!(response.uri().path(), "/regular");
+        let client = client.build().unwrap();
+        for path in ["range", "manual"] {
+            let request = client
+                .get(format!("http://{}/{path}", server.addr()))
+                .gzip(request_gzip);
+            #[cfg(feature = "brotli")]
+            let request = request.brotli(false);
+            #[cfg(feature = "zstd")]
+            let request = request.zstd(false);
+            #[cfg(feature = "deflate")]
+            let request = request.deflate(false);
+
+            let response = request.send().await.unwrap();
+            assert_eq!(response.uri().path(), "/regular");
+            if request_gzip {
+                assert!(!response.headers().contains_key(header::CONTENT_ENCODING));
+                assert_eq!(response.text().await.unwrap(), RESPONSE_CONTENT);
+            } else {
+                assert_eq!(response.headers()[header::CONTENT_ENCODING], "gzip");
+                assert_eq!(
+                    response.bytes().await.unwrap(),
+                    gzip_compress(RESPONSE_CONTENT.as_bytes())
+                );
+            }
+        }
     }
 }
 
