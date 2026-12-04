@@ -98,7 +98,6 @@ impl AcceptEncoding {
     }
 
     fn as_str(self) -> Option<&'static str> {
-        // Chromium advertises the enabled codings in this order.
         Some(match (self.gzip, self.deflate, self.brotli, self.zstd) {
             (false, false, false, false) => return None,
             (false, false, false, true) => "zstd",
