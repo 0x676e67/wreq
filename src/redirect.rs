@@ -114,7 +114,6 @@ struct TooManyRedirects;
 #[derive(Clone)]
 pub(crate) struct FollowRedirectPolicy {
     policy: RequestConfig<Policy>,
-    call_request_callback: fn(&RequestCallback, &mut http::Request<()>),
     referrer: Option<Referrer>,
     uris: Vec<Uri>,
     https_only: bool,
@@ -200,10 +199,10 @@ impl Policy {
     /// On redirects, automatic `Referer` management applies the current policy to the value left
     /// by the callback. Use [`ClientBuilder::referer(false)`](crate::ClientBuilder::referer) to
     /// send the callback's value unchanged.
-    /// With automatic decompression enabled, each hop that lacks `Accept-Encoding` after the
-    /// callback advertises the enabled encodings, or `identity` if it has a `Range` header.
-    /// The client selects the decoder before the first callback. It uses that selection for the
-    /// entire request, including when a callback clears the request extensions.
+    /// If the request extensions enable automatic decompression, a hop that lacks
+    /// `Accept-Encoding` after the callback advertises the enabled encodings, or `identity`
+    /// for a hop with `Range`.
+    /// The client selects the response decoder before the first callback.
     ///
     /// # Example
     ///
@@ -488,7 +487,6 @@ impl FollowRedirectPolicy {
     pub fn new(policy: Policy) -> Self {
         FollowRedirectPolicy {
             policy: RequestConfig::new(Some(policy)),
-            call_request_callback: |callback, req| callback(Request(req)),
             referrer: None,
             uris: Vec::new(),
             https_only: false,
@@ -507,24 +505,6 @@ impl FollowRedirectPolicy {
     #[inline]
     pub fn with_https_only(mut self, https_only: bool) -> Self {
         self.https_only = https_only;
-        self
-    }
-
-    /// Keeps a resolved transport setting across edits to user request extensions.
-    #[cfg(any(
-        feature = "gzip",
-        feature = "zstd",
-        feature = "brotli",
-        feature = "deflate"
-    ))]
-    pub(crate) fn preserve_extension<T: Clone + Send + Sync + 'static>(mut self) -> Self {
-        self.call_request_callback = |callback, req| {
-            let setting = req.extensions_mut().remove::<T>();
-            callback(Request(req));
-            if let Some(setting) = setting {
-                req.extensions_mut().insert(setting);
-            }
-        };
         self
     }
 }
@@ -576,7 +556,6 @@ impl FollowRedirectPolicy {
 
         Some(Self {
             policy: RequestConfig::new(Some(policy)),
-            call_request_callback: self.call_request_callback,
             referrer: self
                 .referrer
                 .as_ref()
@@ -603,7 +582,7 @@ impl FollowRedirectPolicy {
             .and_then(|policy| policy.on_request.as_ref())
         {
             let referer = req.headers().get(REFERER).cloned();
-            (self.call_request_callback)(callback.as_ref(), req);
+            callback(Request(req));
 
             if let Some(referrer) = &mut self.referrer
                 && req.headers().get(REFERER) != referer.as_ref()

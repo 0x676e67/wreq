@@ -2,20 +2,21 @@
 
 use std::{
     future::{self, Future},
+    mem,
     pin::{Pin, pin},
     task::{Context, Poll, ready},
 };
 
-use http::{
-    HeaderValue, Request, Response, StatusCode,
-    header::{ACCEPT_ENCODING, RANGE},
-};
+use http::{HeaderValue, Request, Response, StatusCode, header::RANGE};
 use http_body::Body;
 use pin_project_lite::pin_project;
-use tower::{Service, service_fn};
-use tower_http::decompression::{self, DecompressionBody};
+use tower::{Layer, Service, service_fn};
+use tower_http::{
+    decompression::{self, DecompressionBody},
+    set_header::MakeHeaderValue,
+};
 
-use crate::{Body as RequestBody, config::RequestConfig};
+use crate::config::RequestConfig;
 
 /// The content codings enabled for a request and its response.
 #[derive(Clone, Copy)]
@@ -26,32 +27,17 @@ pub(crate) struct AcceptEncoding {
     pub(crate) zstd: bool,
 }
 
+/// Builds the response decoder with the client's encoding settings.
+#[derive(Clone)]
+pub struct DecompressionLayer {
+    accept: AcceptEncoding,
+}
+
 /// Decodes the final response using the request's encoding settings.
 #[derive(Clone)]
 pub struct Decompression<S> {
     inner: S,
     accept: AcceptEncoding,
-}
-
-/// The encoding offer selected for this logical request.
-#[derive(Clone, Copy)]
-pub(in crate::client) struct EncodingOffer(Option<&'static str>);
-
-impl EncodingOffer {
-    pub(in crate::client) fn apply(mut req: Request<RequestBody>) -> Request<RequestBody> {
-        if let Some(Self(Some(offer))) = req.extensions_mut().remove::<Self>() {
-            let headers = req.headers_mut();
-            let value = if headers.contains_key(RANGE) {
-                "identity"
-            } else {
-                offer
-            };
-            headers
-                .entry(ACCEPT_ENCODING)
-                .or_insert_with(|| HeaderValue::from_static(value));
-        }
-        req
-    }
 }
 
 pin_project! {
@@ -77,11 +63,10 @@ impl Default for AcceptEncoding {
 }
 
 impl AcceptEncoding {
-    fn decoder<S>(self, service: S, status: StatusCode) -> decompression::Decompression<S> {
+    fn decoder<S>(self, service: S, partial: bool) -> decompression::Decompression<S> {
         let mut decoder = decompression::Decompression::new(service);
         // Byte ranges are offsets into the encoded representation.
         // https://www.rfc-editor.org/rfc/rfc9110.html#section-14.1.2
-        let partial = status == StatusCode::PARTIAL_CONTENT;
         if partial || !self.gzip {
             decoder = decoder.no_gzip();
         }
@@ -121,13 +106,38 @@ impl AcceptEncoding {
 
 impl_request_config_value!(AcceptEncoding);
 
-// ===== impl Decompression =====
-
-impl<S> Decompression<S> {
-    pub(in crate::client) fn new(inner: S, accept: AcceptEncoding) -> Self {
-        Self { inner, accept }
+impl<B> MakeHeaderValue<Request<B>> for AcceptEncoding {
+    fn make_header_value(&mut self, req: &Request<B>) -> Option<HeaderValue> {
+        let offer = RequestConfig::<Self>::get(req.extensions())?.as_str()?;
+        let value = if req.headers().contains_key(RANGE) {
+            "identity"
+        } else {
+            offer
+        };
+        Some(HeaderValue::from_static(value))
     }
 }
+
+// ===== impl DecompressionLayer =====
+
+impl DecompressionLayer {
+    pub fn new(accept: AcceptEncoding) -> Self {
+        Self { accept }
+    }
+}
+
+impl<S> Layer<S> for DecompressionLayer {
+    type Service = Decompression<S>;
+
+    fn layer(&self, inner: S) -> Self::Service {
+        Decompression {
+            inner,
+            accept: self.accept,
+        }
+    }
+}
+
+// ===== impl Decompression =====
 
 impl<S, ReqBody, ResBody> Service<Request<ReqBody>> for Decompression<S>
 where
@@ -143,9 +153,8 @@ where
     }
 
     fn call(&mut self, mut req: Request<ReqBody>) -> Self::Future {
-        let accept =
-            RequestConfig::<AcceptEncoding>::remove(req.extensions_mut()).unwrap_or(self.accept);
-        req.extensions_mut().insert(EncodingOffer(accept.as_str()));
+        let accept = *RequestConfig::<AcceptEncoding>::get_mut(req.extensions_mut())
+            .get_or_insert(self.accept);
         ResponseFuture {
             inner: self.inner.call(req),
             accept,
@@ -165,9 +174,23 @@ where
     fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
         let this = self.project();
         let response = ready!(this.inner.poll(cx))?;
-        let service = service_fn(|req: Request<Response<B>>| future::ready(Ok(req.into_body())));
-        let mut decoder = this.accept.decoder(service, response.status());
-        pin!(decoder.call(Request::new(response))).poll(cx)
+        if response.status() != StatusCode::PARTIAL_CONTENT {
+            let service =
+                service_fn(|req: Request<Response<B>>| future::ready(Ok(req.into_body())));
+            let mut decoder = this.accept.decoder(service, false);
+            return pin!(decoder.call(Request::new(response))).poll(cx);
+        }
+
+        // With all codecs disabled, tower-http looks up Accept-Encoding without inserting it.
+        let mut req = Request::new(response);
+        *req.headers_mut() = mem::take(req.body_mut().headers_mut());
+        let service = service_fn(|req: Request<Response<B>>| {
+            let (parts, mut response) = req.into_parts();
+            *response.headers_mut() = parts.headers;
+            future::ready(Ok(response))
+        });
+        let mut decoder = this.accept.decoder(service, true);
+        pin!(decoder.call(req)).poll(cx)
     }
 }
 

@@ -27,18 +27,28 @@ use tower::{
     retry::RetryLayer,
     util::{BoxCloneSyncService, BoxCloneSyncServiceLayer, Either, Oneshot},
 };
+#[cfg(any(
+    feature = "gzip",
+    feature = "zstd",
+    feature = "brotli",
+    feature = "deflate",
+))]
+use {
+    self::layer::decoder::{AcceptEncoding, DecompressionLayer},
+    tower_http::set_header::SetRequestHeader,
+};
 
 use self::{
     body::Body,
     emulate::IntoEmulation,
     future::Pending,
     layer::{
-        MaybeDecompression, MaybeDecompressionBody,
+        ClientService, MaybeDecompressionBody,
         client::HttpClient,
-        config::{ConfigService, ConfigServiceLayer},
+        config::ConfigServiceLayer,
         redirect::FollowRedirectLayer,
         retry::RetryPolicy,
-        timeout::{Timeout, TimeoutLayer, TimeoutOptions, body::TimeoutBody},
+        timeout::{TimeoutLayer, TimeoutOptions, body::TimeoutBody},
     },
     request::{Request, RequestBuilder},
     response::Response,
@@ -53,9 +63,7 @@ use crate::{
     IntoUri, Method, Proxy,
     conn::{
         BoxedConnectorLayer, BoxedTransportConnector, Conn, Unnameable,
-        connector::{Connector, ConnectorBuilder},
-        http::HttpConnect,
-        net::SocketBindOptions,
+        connector::ConnectorBuilder, http::HttpConnect, net::SocketBindOptions,
     },
     dns::{DnsResolverWithOverrides, DynResolver, GaiResolver, IntoResolve, Resolve},
     error::{self, Error},
@@ -72,8 +80,6 @@ use crate::{
         trust::{CertStore, Identity},
     },
 };
-
-type ClientService = Timeout<ConfigService<MaybeDecompression<HttpClient<Connector, Body>>>>;
 
 type BoxedClientService = BoxCloneSyncService<
     http::Request<Body>,
@@ -133,7 +139,7 @@ struct Config {
         feature = "brotli",
         feature = "deflate",
     ))]
-    accept_encoding: layer::decoder::AcceptEncoding,
+    accept_encoding: AcceptEncoding,
     connect_timeout: Option<Duration>,
     connection_verbose: bool,
     pool_idle_timeout: Option<Duration>,
@@ -221,7 +227,7 @@ impl Client {
                     feature = "brotli",
                     feature = "deflate",
                 ))]
-                accept_encoding: Default::default(),
+                accept_encoding: AcceptEncoding::default(),
                 connect_timeout: None,
                 connection_verbose: false,
                 pool_idle_timeout: Some(Duration::from_secs(90)),
@@ -541,33 +547,37 @@ impl ClientBuilder {
 
         // Configured client service with layers
         let client = {
-            let policy = FollowRedirectPolicy::new(config.redirect_policy)
-                .with_referer(config.referer)
-                .with_https_only(config.https_only);
-            let retry = RetryLayer::new(RetryPolicy::new(config.retry_policy));
-            cfg_select! {
-                any(
-                    feature = "gzip",
-                    feature = "zstd",
-                    feature = "brotli",
-                    feature = "deflate"
-                ) => {
-                    use self::layer::decoder::{Decompression, EncodingOffer};
+            #[cfg(any(
+                feature = "gzip",
+                feature = "zstd",
+                feature = "brotli",
+                feature = "deflate",
+            ))]
+            let service = SetRequestHeader::if_not_present(
+                service,
+                http::header::ACCEPT_ENCODING,
+                config.accept_encoding,
+            );
 
-                    let service =
-                        tower::util::MapRequest::new(service, EncodingOffer::apply as fn(_) -> _);
-                    let redirect = FollowRedirectLayer::with_policy(
-                        policy.preserve_extension::<EncodingOffer>(),
-                    );
-                    let service = Decompression::new(
-                        (retry, redirect).layer(service),
-                        config.accept_encoding,
-                    );
-                }
-                _ => {
-                    let service = (retry, FollowRedirectLayer::with_policy(policy)).layer(service);
-                }
-            }
+            let service = ServiceBuilder::new()
+                .layer(RetryLayer::new(RetryPolicy::new(config.retry_policy)))
+                .layer({
+                    let policy = FollowRedirectPolicy::new(config.redirect_policy)
+                        .with_referer(config.referer)
+                        .with_https_only(config.https_only);
+                    FollowRedirectLayer::with_policy(policy)
+                })
+                .service(service);
+
+            #[cfg(any(
+                feature = "gzip",
+                feature = "zstd",
+                feature = "brotli",
+                feature = "deflate",
+            ))]
+            let service = ServiceBuilder::new()
+                .layer(DecompressionLayer::new(config.accept_encoding))
+                .service(service);
 
             let service = ServiceBuilder::new()
                 .layer(ConfigServiceLayer::new(

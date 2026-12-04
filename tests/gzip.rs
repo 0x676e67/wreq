@@ -102,7 +102,10 @@ async fn test_range_requests_preserve_encoding_and_partial_bytes() {
                 assert_eq!(codings, ["gzip", "x-gzip;q=0.5"]);
                 // x-gzip is an alias for gzip, so both codings can use the same fixture.
                 (
-                    response.header(header::CONTENT_ENCODING, "x-gzip"),
+                    response
+                        .header(header::CONTENT_ENCODING, "x-gzip")
+                        .header(header::ACCEPT_ENCODING, "gzip")
+                        .header(header::ACCEPT_ENCODING, "identity"),
                     gzip_compress(&encoded).into(),
                 )
             }
@@ -133,13 +136,14 @@ async fn test_range_requests_preserve_encoding_and_partial_bytes() {
             .header(header::RANGE, "bytes=0-3")
     };
     let encoded = encoded();
-    for (request, expected_codings, representation) in [
-        (range("identity"), &["gzip"][..], encoded.clone()),
+    for (request, expected_codings, response_offer, representation) in [
+        (range("identity"), &["gzip"][..], &[][..], encoded.clone()),
         (
             range("partial")
                 .header(header::ACCEPT_ENCODING, "gzip")
                 .header(header::ACCEPT_ENCODING, "x-gzip;q=0.5"),
             &["gzip", "x-gzip"][..],
+            &["gzip", "identity"][..],
             gzip_compress(&encoded).into(),
         ),
     ] {
@@ -148,6 +152,10 @@ async fn test_range_requests_preserve_encoding_and_partial_bytes() {
         assert_eq!(
             header_values(response.headers(), header::CONTENT_ENCODING),
             expected_codings
+        );
+        assert_eq!(
+            header_values(response.headers(), header::ACCEPT_ENCODING),
+            response_offer
         );
         assert_eq!(
             response.headers()[header::CONTENT_RANGE],
@@ -215,6 +223,9 @@ async fn test_range_negotiation_after_redirect_callbacks() {
                 .unwrap()
         });
 
+        #[derive(Clone)]
+        struct RangeHop;
+
         let policy = wreq::redirect::Policy::default().on_request(|mut request| {
             match request.uri().path() {
                 "/manual" => {
@@ -230,11 +241,12 @@ async fn test_range_negotiation_after_redirect_callbacks() {
                     } else {
                         assert!(!request.headers().contains_key(header::ACCEPT_ENCODING));
                     }
-                    request.extensions_mut().clear();
+                    request.extensions_mut().insert(RangeHop);
                     request.headers_mut().remove(header::ACCEPT_ENCODING);
                 }
                 "/regular" => {
                     assert!(!request.headers().contains_key(header::ACCEPT_ENCODING));
+                    assert!(request.extensions_mut().remove::<RangeHop>().is_some());
                     request.headers_mut().remove(header::RANGE);
                     return;
                 }
@@ -285,6 +297,7 @@ async fn test_range_negotiation_after_redirect_callbacks() {
             );
             let middleware_headers = headers_rx.try_recv().unwrap();
             assert_eq!(&middleware_headers, response.headers());
+            assert!(!middleware_headers.contains_key(header::ACCEPT_ENCODING));
             if request_gzip {
                 assert!(!response.headers().contains_key(header::CONTENT_ENCODING));
                 assert!(!response.headers().contains_key(header::CONTENT_LENGTH));
@@ -360,55 +373,6 @@ async fn concurrent_requests_keep_their_gzip_settings_on_retry() {
         raw.bytes().await.unwrap(),
         gzip_compress(RESPONSE_CONTENT.as_bytes())
     );
-}
-
-#[tokio::test]
-async fn copying_callback_extensions_preserves_the_new_requests_encoding() {
-    let server = server::http(|req| async move {
-        let offered = req
-            .headers()
-            .get(header::ACCEPT_ENCODING)
-            .map_or("", |value| value.to_str().unwrap());
-        http::Response::new(offered.to_owned().into())
-    });
-    let (tx, rx) = mpsc::channel();
-    let client = wreq::Client::builder()
-        .no_gzip()
-        .no_brotli()
-        .no_deflate()
-        .no_zstd()
-        .build()
-        .unwrap();
-    let url = format!("http://{}", server.addr());
-    let capture = wreq::redirect::Policy::none().on_response(move |request, _| {
-        tx.send(request.extensions().clone()).unwrap();
-        ControlFlow::Continue(())
-    });
-    let offered = client
-        .get(&url)
-        .gzip(true)
-        .redirect(capture)
-        .send()
-        .await
-        .unwrap()
-        .text()
-        .await
-        .unwrap();
-    assert!(offered.split(", ").any(|name| name == "gzip"));
-
-    let snapshot = rx.try_recv().unwrap();
-    let mut copied = client.get(&url).build().unwrap();
-    *copied.extensions_mut() = snapshot.clone();
-    let replace = wreq::redirect::Policy::none().on_request(move |mut request| {
-        *request.extensions_mut() = snapshot.clone();
-    });
-    let (from_callback, from_builder) = tokio::try_join!(
-        client.get(&url).redirect(replace).send(),
-        client.execute(copied)
-    )
-    .unwrap();
-    assert_eq!(from_callback.text().await.unwrap(), "");
-    assert_eq!(from_builder.text().await.unwrap(), "");
 }
 
 async fn gzip_case(response_size: usize, chunk_size: usize) {

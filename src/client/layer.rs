@@ -8,7 +8,11 @@ pub mod timeout;
 
 use tower::retry::Retry;
 
-use self::{redirect::FollowRedirect, retry::RetryPolicy};
+use self::{
+    client::HttpClient, config::ConfigService, redirect::FollowRedirect, retry::RetryPolicy,
+    timeout::Timeout,
+};
+use crate::{Body, conn::connector::Connector};
 
 cfg_select! {
     any(
@@ -19,18 +23,27 @@ cfg_select! {
     ) => {
         pub mod decoder;
 
-        use http::Request;
-        use tower::util::MapRequest;
-        pub(super) use tower_http::decompression::DecompressionBody as MaybeDecompressionBody;
+        use tower_http::set_header::SetRequestHeader;
 
-        use crate::Body;
+        use self::decoder::{AcceptEncoding, Decompression};
 
-        pub(super) type MaybeDecompression<S> = decoder::Decompression<
-            Retry<RetryPolicy, FollowRedirect<MapRequest<S, fn(Request<Body>) -> Request<Body>>>>,
+        pub(super) type MaybeDecompressionBody<T> = tower_http::decompression::DecompressionBody<T>;
+        pub(super) type ClientService = Timeout<
+            ConfigService<
+                Decompression<
+                    Retry<
+                        RetryPolicy,
+                        FollowRedirect<
+                            SetRequestHeader<HttpClient<Connector, Body>, AcceptEncoding>,
+                        >,
+                    >,
+                >,
+            >,
         >;
     }
     _ => {
-        pub(super) type MaybeDecompression<S> = Retry<RetryPolicy, FollowRedirect<S>>;
-        pub(super) type MaybeDecompressionBody<B> = B;
+        pub(super) type MaybeDecompressionBody<T> = T;
+        pub(super) type ClientService =
+            Timeout<ConfigService<Retry<RetryPolicy, FollowRedirect<HttpClient<Connector, Body>>>>>;
     }
 }
