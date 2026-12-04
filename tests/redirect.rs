@@ -275,6 +275,56 @@ async fn test_redirect_referrer_policy() {
     }
 }
 
+#[tokio::test]
+async fn test_redirect_callback_referrer_policy() {
+    const CALLBACK_REFERER: &str = "http://source.example/private?q=1";
+
+    let server = server::http(|req| async move {
+        match req.uri().path() {
+            "/start" => http::Response::builder()
+                .status(StatusCode::FOUND)
+                .header(header::LOCATION, "/end")
+                .header(header::REFERRER_POLICY, "origin")
+                .body(Body::default())
+                .unwrap(),
+            "/end" => http::Response::new(Body::from(
+                req.headers()[header::REFERER].to_str().unwrap().to_owned(),
+            )),
+            path => panic!("unexpected redirect path: {path}"),
+        }
+    });
+    let policy = Policy::default().on_request(|mut req| {
+        if req.uri().path() == "/end" {
+            req.headers_mut().insert(
+                header::REFERER,
+                header::HeaderValue::from_static(CALLBACK_REFERER),
+            );
+        }
+    });
+
+    for (automatic, expected) in [(true, "http://source.example/"), (false, CALLBACK_REFERER)] {
+        let client = Client::builder()
+            .redirect(policy.clone())
+            .referer(automatic)
+            .no_proxy()
+            .build()
+            .unwrap();
+        for initial in [CALLBACK_REFERER, "http://other.example/path"] {
+            let response = client
+                .get(format!("http://{}/start", server.addr()))
+                .header(header::REFERER, initial)
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(
+                response.text().await.unwrap(),
+                expected,
+                "{automatic}, {initial}"
+            );
+        }
+    }
+}
+
 type Events = Arc<Mutex<Vec<String>>>;
 
 /// Records each hop as `> METHOD PATH` and `< STATUS METHOD PATH`.
