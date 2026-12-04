@@ -1396,9 +1396,8 @@ impl ClientBuilder {
     /// Requires the TLS peer's certificate to pass verification. Defaults to `true`.
     ///
     /// Applies to targets and to `https://` and `quic://` proxies. Setting this to `false`
-    /// lets the handshake continue after certificate verification failures, including a name
-    /// mismatch even when [`tls_verify_hostname`](Self::tls_verify_hostname) is enabled.
-    /// TLS still checks handshake signatures and integrity.
+    /// skips certificate chain and hostname verification. TLS still checks handshake signatures
+    /// and integrity.
     ///
     /// # Warning
     ///

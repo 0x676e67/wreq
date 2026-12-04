@@ -1249,7 +1249,7 @@ async fn https_proxy_tunnel_follows_client_hostname_verification() {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
     let server = tokio::spawn(async move {
-        loop {
+        for _ in 0..3 {
             let (socket, _) = listener.accept().await.unwrap();
             let ssl = Ssl::new(acceptor.context()).unwrap();
             let mut stream = tokio_btls::SslStream::new(ssl, socket).unwrap();
@@ -1275,16 +1275,16 @@ async fn https_proxy_tunnel_follows_client_hostname_verification() {
             })
             .await
             .unwrap();
-            break;
         }
     });
 
-    let client = |verify_hostname| {
+    let client = |verify, verify_hostname| {
         let ca = include_bytes!("support/localhost-ca.cert").as_slice();
         Client::builder_tokio()
             .resolve("proxy.test", addr)
             .proxy(Proxy::all(format!("https://proxy.test:{}", addr.port())).unwrap())
             .tls_cert_store(CertStore::from_der_certs([ca]).unwrap())
+            .tls_verify(verify)
             .tls_verify_hostname(verify_hostname)
             .timeout(Duration::from_secs(5))
             .build()
@@ -1292,7 +1292,7 @@ async fn https_proxy_tunnel_follows_client_hostname_verification() {
     };
 
     // Only the proxy hop can fail: its certificate does not cover proxy.test.
-    let error = client(true)
+    let error = client(true, true)
         .get("https://localhost/")
         .send()
         .await
@@ -1303,13 +1303,15 @@ async fn https_proxy_tunnel_follows_client_hostname_verification() {
         "{error:?}"
     );
 
-    // Disabling hostname verification covers the proxy hop as well as the target.
-    let response = client(false)
-        .get("https://localhost/")
-        .send()
-        .await
-        .unwrap();
-    assert_eq!(response.text().await.unwrap(), "ok");
+    // Either opt-out allows the request to complete through the wrong-name proxy.
+    for (verify, verify_hostname) in [(true, false), (false, true)] {
+        let response = client(verify, verify_hostname)
+            .get("https://localhost/")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.text().await.unwrap(), "ok");
+    }
     tokio::time::timeout(Duration::from_secs(5), server)
         .await
         .unwrap()

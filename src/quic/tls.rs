@@ -218,7 +218,7 @@ fn compile(config: &tls::Config, options: Option<&QuicOptions>) -> Result<QuicCl
         .map_err(Error::tls)?;
     let mut tls = QuicClientConfig::try_from(builder).map_err(Error::tls)?;
     tls.set_server_name_indication(config.sni);
-    tls.set_verify_hostname(config.verify_hostname);
+    tls.set_verify_hostname(config.verify && config.verify_hostname);
     // A connection-scoped adapter is installed only when resumption is enabled.
     tls.set_session_cache(Arc::new(NoSessionCache));
     Ok(tls)

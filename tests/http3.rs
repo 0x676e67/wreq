@@ -186,6 +186,43 @@ async fn http3_requests_share_one_connection() {
 }
 
 #[tokio::test]
+async fn http3_can_skip_certificate_verification() {
+    use wreq::quic::QuicOptions;
+
+    let certificate = h3::Certificate::new("other.test");
+    let server = ok_server(&certificate);
+    let url = url(&server);
+    let error = client(&server, &certificate)
+        .build()
+        .unwrap()
+        .get(&url)
+        .send()
+        .await
+        .unwrap_err();
+    assert!(error.is_connect(), "{error:?}");
+
+    for pre_shared_key in [false, true] {
+        let response = client(&server, &certificate)
+            .tls_verify(false)
+            .tls_info(true)
+            .quic_options(
+                QuicOptions::builder()
+                    .pre_shared_key(pre_shared_key)
+                    .build(),
+            )
+            .build()
+            .unwrap()
+            .get(&url)
+            .send()
+            .await
+            .unwrap();
+        let info = response.extensions().get::<TlsInfo>().unwrap();
+        assert_eq!(info.peer_certificate(), Some(certificate.der()));
+        assert_eq!(response.text().await.unwrap(), "ok");
+    }
+}
+
+#[tokio::test]
 async fn http3_redials_after_the_idle_timeout() {
     let certificate = h3::Certificate::new("localhost");
     let server = ok_server(&certificate);
