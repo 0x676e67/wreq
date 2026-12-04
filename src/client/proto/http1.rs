@@ -12,10 +12,7 @@ use std::{
 };
 
 use futures_util::future::BoxFuture;
-use http::{
-    HeaderValue, Method, Request, Uri,
-    header::{HOST, PROXY_AUTHORIZATION},
-};
+use http::{HeaderValue, Method, Request, Uri, header::HOST};
 use http_body::Body;
 use netty::{conn, http1::Http1Options};
 use tokio::sync::oneshot;
@@ -197,14 +194,7 @@ impl<B> Connection<B> {
         if req.method() == Method::CONNECT {
             authority_form(req.uri_mut())?;
         } else if self.connected.is_proxied() {
-            if let Some(auth) = self.connected.proxy_auth() {
-                req.headers_mut()
-                    .entry(PROXY_AUTHORIZATION)
-                    .or_insert_with(|| auth.clone());
-            }
-            if let Some(headers) = self.connected.proxy_headers() {
-                crate::util::replace_headers(req.headers_mut(), headers.clone());
-            }
+            self.connected.apply_proxy_headers(req.headers_mut());
         } else {
             origin_form(req.uri_mut())?;
         }

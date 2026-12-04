@@ -12,7 +12,7 @@ use std::{
     },
 };
 
-use ::http::{Extensions, HeaderMap, HeaderValue};
+use ::http::{Extensions, HeaderMap, HeaderValue, header::PROXY_AUTHORIZATION};
 use btls::x509::X509Ref;
 use bytes::Bytes;
 
@@ -153,6 +153,18 @@ impl Connected {
     #[inline]
     pub fn proxy_headers(&self) -> Option<&HeaderMap> {
         self.proxy.headers.as_ref()
+    }
+
+    /// Applies the forward proxy's authorization and custom headers to an outgoing request.
+    pub(crate) fn apply_proxy_headers(&self, headers: &mut HeaderMap) {
+        if let Some(auth) = self.proxy_auth() {
+            headers
+                .entry(PROXY_AUTHORIZATION)
+                .or_insert_with(|| auth.clone());
+        }
+        if let Some(custom) = self.proxy_headers() {
+            crate::util::replace_headers(headers, custom.clone());
+        }
     }
 
     /// Set that the connected transport negotiated HTTP/2 as its next protocol.
