@@ -943,9 +943,9 @@ impl ClientBuilder {
 
     /// Enable or disable automatic `Referer` management during redirects.
     ///
-    /// When enabled, redirect responses can control how an existing `Referer`
-    /// is forwarded through `Referrer-Policy`. No header is added when the
-    /// request has none.
+    /// When enabled, each redirect applies `Referrer-Policy` to the `Referer` left by
+    /// [`redirect::Policy::on_request`]. An absent header stays absent.
+    /// When disabled, the caller controls the header on every hop.
     ///
     /// Default is `true`.
     #[inline]

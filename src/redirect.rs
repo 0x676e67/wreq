@@ -196,7 +196,9 @@ impl Policy {
     /// Runs after redirect method changes and credential stripping, also with [`Policy::none`].
     /// Edits to request headers and extensions carry over to later hops.
     /// Cookies and protocol headers are added afterward.
-    /// On redirects, the client computes `Referer` after the callback unless the callback edits it.
+    /// On redirects, automatic `Referer` management applies the current policy to the value left
+    /// by the callback. Use [`ClientBuilder::referer(false)`](crate::ClientBuilder::referer) to
+    /// send the callback's value unchanged.
     /// With automatic decompression enabled, a hop with `Range` is sent with `Accept-Encoding:
     /// identity`.
     ///
@@ -582,7 +584,6 @@ impl FollowRedirectPolicy {
                 && req.headers().get(REFERER) != referer.as_ref()
             {
                 referrer.set_source(req.headers());
-                return;
             }
         }
 
@@ -705,7 +706,7 @@ mod referrer {
             }
         }
 
-        /// Carries callback edits into later hops without resetting the response policy.
+        /// Updates the source for the current hop while preserving the response policy.
         pub(super) fn set_source(&mut self, headers: &HeaderMap) {
             self.source = headers.get(REFERER).and_then(parse_referrer);
         }
