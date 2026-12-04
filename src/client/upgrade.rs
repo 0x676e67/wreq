@@ -543,7 +543,7 @@ impl State {
         // https://www.rfc-editor.org/rfc/rfc9114#section-4.2
         let strip_ws_key = *protocol == Protocol::WEBSOCKET;
         let extended = request.headers_mut();
-        extended.reserve(headers.len());
+        extended.reserve(headers.keys_len());
         for (name, value) in &headers {
             if name != UPGRADE
                 && name != CONNECTION
