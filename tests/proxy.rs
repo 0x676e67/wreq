@@ -352,6 +352,69 @@ async fn http_proxy() {
     assert_eq!(res.status(), wreq::StatusCode::OK);
 }
 
+#[cfg(feature = "http2")]
+#[tokio::test]
+async fn https_forward_proxy_negotiates_required_http2() {
+    use std::time::Duration;
+
+    const TARGET: &str = "http://origin.invalid/resource";
+
+    for client_h2 in [true, false] {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let mut headers = http::HeaderMap::new();
+        headers.insert("x-proxy-header", "proxy-only".parse().unwrap());
+        let proxy = wreq::Proxy::http(format!("https://{}", listener.local_addr().unwrap()))
+            .unwrap()
+            .basic_auth("Aladdin", "open sesame")
+            .custom_http_headers(headers);
+        let server = tokio::spawn(async move {
+            let (socket, _) = listener.accept().await.unwrap();
+            let acceptor = server::tls_acceptor(b"\x08http/1.1\x02h2");
+            let stream = server::tls_accept(&acceptor, socket).await;
+            assert_eq!(
+                stream.ssl().selected_alpn_protocol(),
+                Some(b"h2".as_slice())
+            );
+            server::serve_connection(stream, http::Version::HTTP_2, |req| async move {
+                assert_eq!(req.method(), http::Method::GET);
+                assert_eq!(req.uri(), TARGET);
+                assert_eq!(
+                    req.headers()[http::header::PROXY_AUTHORIZATION],
+                    "Basic QWxhZGRpbjpvcGVuIHNlc2FtZQ=="
+                );
+                assert_eq!(req.headers()["x-proxy-header"], "proxy-only");
+                http::Response::new(wreq::Body::from("proxied"))
+            })
+            .await
+            .unwrap();
+        });
+
+        let builder = Client::builder_tokio()
+            .proxy(proxy)
+            .tls_cert_verification(false)
+            .timeout(Duration::from_secs(5));
+        let client = if client_h2 {
+            builder.http2_only()
+        } else {
+            builder
+        }
+        .build()
+        .unwrap();
+        let mut request = client.get(TARGET);
+        if !client_h2 {
+            request = request.version(wreq::Version::HTTP_2);
+        }
+        let response = request.send().await.unwrap();
+        assert_eq!(response.version(), wreq::Version::HTTP_2);
+        assert_eq!(response.bytes().await.unwrap(), "proxied");
+        drop(client);
+        tokio::time::timeout(Duration::from_secs(5), server)
+            .await
+            .unwrap()
+            .unwrap();
+    }
+}
+
 #[tokio::test]
 async fn http_proxy_basic_auth() {
     let url = "http://hyper.rs.local/prox";

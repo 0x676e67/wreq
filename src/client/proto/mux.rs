@@ -192,8 +192,11 @@ impl Connection {
     /// Dispatches `req` over the shared HTTP/2 or HTTP/3 sender.
     pub(in crate::client) fn send_request(
         &mut self,
-        req: Request<Body>,
+        mut req: Request<Body>,
     ) -> conn::ResponseFuture<Body> {
+        if self.connected().is_proxied() {
+            self.connected().apply_proxy_headers(req.headers_mut());
+        }
         match &mut self.tx {
             #[cfg(feature = "http2")]
             Sender::Http2(sender) => sender.try_send_request(req),
