@@ -20,7 +20,11 @@ use netty::upgrade;
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 
 use super::error::{self, ErrorKind};
-use crate::{Error, Version, config::impl_request_config_value, reuse};
+use crate::{
+    Error, Version,
+    config::{RequestConfig, impl_request_config_value},
+    reuse,
+};
 
 /// A bidirectional stream from an HTTP upgrade or CONNECT tunnel.
 /// An HTTP/2 or HTTP/3 tunnel owns one stream on a shared connection and shares its flow
@@ -270,6 +274,7 @@ impl Upgrade {
     ///
     /// Requires `Method::CONNECT` with an empty body and fails before sending if the connection
     /// uses HTTP/1, cannot encode `protocol`, or the peer did not enable Extended CONNECT.
+    /// Following a 303 redirect sends an ordinary GET to the new location.
     #[inline]
     #[must_use]
     pub fn extended_connect<P: Into<Protocol>>(protocol: P) -> Self {
@@ -324,6 +329,17 @@ impl Upgrade {
             Kind::Http1 => None,
             Kind::ExtendedConnect(protocol) | Kind::Adaptive(protocol) => Some(protocol),
         }
+    }
+
+    /// Clears the tunnel configuration and wire protocol when a redirect rewrites CONNECT to GET.
+    pub(super) fn clear_extended_connect<B>(request: &mut http::Request<B>) {
+        if matches!(
+            RequestConfig::<Self>::get(request.extensions()),
+            Some(Self(Kind::ExtendedConnect(_)))
+        ) {
+            request.extensions_mut().remove::<RequestConfig<Self>>();
+        }
+        Protocol::clear_from(request);
     }
 
     /// Validates method and version, returning `true` for a dedicated HTTP/1 path.
