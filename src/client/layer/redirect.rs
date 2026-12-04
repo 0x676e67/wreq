@@ -26,14 +26,16 @@ cfg_select! {
     ) => {
         use tower_http::set_header::{SetRequestHeader, SetRequestHeaderLayer};
 
-        use crate::client::layer::decoder::NegotiatedEncoding;
+        use crate::client::layer::decoder::AcceptEncoding;
 
-        type HopService<S> = SetRequestHeader<S, NegotiatedEncoding>;
+        type HopService<S> = SetRequestHeader<S, AcceptEncoding>;
 
-        fn hop_layer(req: &mut Request<Body>) -> SetRequestHeaderLayer<NegotiatedEncoding> {
+        fn hop_layer(req: &mut Request<Body>) -> SetRequestHeaderLayer<AcceptEncoding> {
             SetRequestHeaderLayer::if_not_present(
                 http::header::ACCEPT_ENCODING,
-                NegotiatedEncoding::for_request(req),
+                req.extensions_mut()
+                    .remove()
+                    .unwrap_or(AcceptEncoding::NONE),
             )
         }
     }

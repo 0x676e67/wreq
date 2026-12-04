@@ -79,7 +79,7 @@ cfg_select! {
         feature = "brotli",
         feature = "deflate"
     ) => {
-        use self::layer::decoder::{AcceptEncoding, DecompressionLayer};
+        use self::layer::decoder::AcceptEncoding;
 
         type MaybeDecompression<T> = self::layer::decoder::Decompression<T>;
         type MaybeDecompressionBody<T> = tower_http::decompression::DecompressionBody<T>;
@@ -578,9 +578,7 @@ impl ClientBuilder {
                 feature = "brotli",
                 feature = "deflate",
             ))]
-            let service = ServiceBuilder::new()
-                .layer(DecompressionLayer::new(config.accept_encoding))
-                .service(service);
+            let service = config.accept_encoding.layer(service);
 
             let service = ServiceBuilder::new()
                 .layer(ConfigServiceLayer::new(
