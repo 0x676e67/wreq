@@ -285,13 +285,13 @@ fn record(policy: Policy, events: &Events) -> Policy {
             let event = format!("> {} {}", req.method(), req.uri().path());
             requests.lock().unwrap().push(event);
         })
-        .on_response(move |res| {
+        .on_response(move |req, res| {
             assert_eq!(res.version(), http::Version::HTTP_11);
             let event = format!(
                 "< {} {} {}",
                 res.status().as_u16(),
-                res.method(),
-                res.uri().path()
+                req.method(),
+                req.uri().path()
             );
             responses.lock().unwrap().push(event);
             ControlFlow::Continue(())
@@ -354,12 +354,12 @@ async fn test_redirect_callbacks_observe_each_hop() {
         assert_eq!(attempt.uri.path(), "/challenge");
         attempt.follow()
     })
-    .on_response(move |res| {
+    .on_response(move |req, res| {
         let event = format!(
             "< {} {} {}",
             res.status().as_u16(),
-            res.method(),
-            res.uri().path()
+            req.method(),
+            req.uri().path()
         );
         responses.lock().unwrap().push(event);
         if res
@@ -413,6 +413,9 @@ async fn test_redirect_callbacks_observe_each_hop() {
 
 #[tokio::test]
 async fn test_redirect_callback_sets_per_origin_headers() {
+    #[derive(Clone)]
+    struct Origin(&'static str);
+
     let destination = server::http(|req| async move {
         assert_eq!(req.headers()[header::AUTHORIZATION], "destination");
         http::Response::default()
@@ -427,28 +430,45 @@ async fn test_redirect_callback_sets_per_origin_headers() {
             .unwrap()
     });
 
-    let policy = Policy::default().on_request(move |mut req| {
-        assert!(!req.headers().contains_key(header::AUTHORIZATION));
-        let credential = if req.uri().port_u16() == Some(destination_addr.port()) {
-            "destination"
-        } else {
-            "source"
-        };
-        req.headers_mut().insert(
-            header::AUTHORIZATION,
-            header::HeaderValue::from_static(credential),
-        );
-    });
-    let res = Client::builder()
+    let policy = Policy::default()
+        .on_request(move |mut req| {
+            assert!(!req.headers().contains_key(header::AUTHORIZATION));
+            let origin = if req.uri().port_u16() == Some(destination_addr.port()) {
+                assert_eq!(req.extensions_mut().remove::<Origin>().unwrap().0, "source");
+                "destination"
+            } else {
+                assert_eq!(req.extensions().get::<Origin>().unwrap().0, "caller");
+                "source"
+            };
+            req.extensions_mut().insert(Origin(origin));
+            req.headers_mut().insert(
+                header::AUTHORIZATION,
+                header::HeaderValue::from_static(origin),
+            );
+        })
+        .on_response(|req, res| {
+            let origin = req.extensions().get::<Origin>().unwrap().0;
+            assert_eq!(req.headers()[header::AUTHORIZATION], origin);
+            assert_eq!(req.headers()["sec-ch-ua-mobile"], "?0");
+            assert_eq!(
+                res.headers().contains_key(header::LOCATION),
+                origin == "source"
+            );
+            ControlFlow::Continue(())
+        });
+    let client = Client::builder()
         .redirect(policy)
         .no_proxy()
         .build()
-        .unwrap()
-        .get(format!("http://{}/start", source.addr()))
-        .send()
-        .await
         .unwrap();
+    let mut req = client
+        .get(format!("http://{}/start", source.addr()))
+        .header("sec-ch-ua-mobile", "?0")
+        .build()
+        .unwrap();
+    req.extensions_mut().insert(Origin("caller"));
 
+    let res = client.execute(req).await.unwrap();
     assert_eq!(res.status(), StatusCode::OK);
 }
 

@@ -7,7 +7,7 @@
 use std::{borrow::Cow, error::Error as StdError, fmt, ops::ControlFlow, sync::Arc};
 
 use futures_util::FutureExt;
-use http::{HeaderMap, HeaderName, Method, StatusCode, Uri, Version};
+use http::{Extensions, HeaderMap, HeaderName, Method, StatusCode, Uri, Version};
 
 use self::referrer::Referrer;
 use crate::{
@@ -19,7 +19,7 @@ use crate::{
 };
 
 type RequestCallback = dyn Fn(Request<'_>) + Send + Sync;
-type ResponseCallback = dyn Fn(Response<'_>) -> ControlFlow<()> + Send + Sync;
+type ResponseCallback = dyn Fn(&Request<'_>, &Response<'_>) -> ControlFlow<()> + Send + Sync;
 
 /// A type that controls the policy on how to handle the following of redirects.
 ///
@@ -40,14 +40,13 @@ pub struct Policy {
     on_response: Option<Arc<ResponseCallback>>,
 }
 
-/// The outgoing hop passed to [`Policy::on_request`].
+/// One hop's request, editable in [`Policy::on_request`] and read-only in [`Policy::on_response`].
+#[derive(Debug)]
 pub struct Request<'a>(&'a mut http::Request<()>);
 
-/// The response for one hop, together with the method and URI that produced it.
-pub struct Response<'a> {
-    request: &'a http::Request<()>,
-    response: &'a http::Response<()>,
-}
+/// One hop's response, passed to [`Policy::on_response`].
+#[derive(Debug)]
+pub struct Response<'a>(&'a http::Response<()>);
 
 /// A type that holds information on the next request and previous requests
 /// in redirect chain.
@@ -195,7 +194,8 @@ impl Policy {
     /// Sets a callback for the initial request and each followed redirect.
     ///
     /// Runs after redirect method changes and credential stripping, also with [`Policy::none`].
-    /// Header edits carry over to later hops. Cookies and protocol headers are added afterward.
+    /// Edits to request headers and extensions carry over to later hops.
+    /// Cookies and protocol headers are added afterward.
     /// On redirects, the client computes `Referer` after the callback unless the callback edits it.
     /// With automatic decompression enabled, a hop with `Range` is sent with `Accept-Encoding:
     /// identity`.
@@ -210,8 +210,8 @@ impl Policy {
     ///     .on_request(|mut request| {
     ///         request.headers_mut().insert("x-client", HeaderValue::from_static("wreq"));
     ///     })
-    ///     .on_response(|response| {
-    ///         eprintln!("{} {}", response.uri(), response.status());
+    ///     .on_response(|request, response| {
+    ///         eprintln!("{} {}", request.uri(), response.status());
     ///         ControlFlow::Continue(())
     ///     });
     /// ```
@@ -225,12 +225,13 @@ impl Policy {
 
     /// Sets a callback for every hop's response, including responses that are not followed.
     ///
-    /// Runs before the client decides whether to follow a redirect.
+    /// Receives the request and response before the redirect decision. The request includes
+    /// edits made by [`Policy::on_request`] and omits headers added later by the transport.
     /// Return [`ControlFlow::Break`] to stop and return the current response, including its body.
     /// [`ControlFlow::Continue`] leaves the redirect decision to this policy.
     pub fn on_response<F>(mut self, callback: F) -> Self
     where
-        F: Fn(Response<'_>) -> ControlFlow<()> + Send + Sync + 'static,
+        F: Fn(&Request<'_>, &Response<'_>) -> ControlFlow<()> + Send + Sync + 'static,
     {
         self.on_response = Some(Arc::new(callback));
         self
@@ -332,56 +333,34 @@ impl Request<'_> {
     pub fn headers_mut(&mut self) -> &mut HeaderMap {
         self.0.headers_mut()
     }
-}
 
-impl fmt::Debug for Request<'_> {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("Request")
-            .field("method", self.method())
-            .field("uri", self.uri())
-            .field("headers", self.headers())
-            .finish()
+    /// Returns this request's extensions, including state supplied by middleware.
+    pub fn extensions(&self) -> &Extensions {
+        self.0.extensions()
+    }
+
+    /// Returns a mutable reference to this request's extensions.
+    pub fn extensions_mut(&mut self) -> &mut Extensions {
+        self.0.extensions_mut()
     }
 }
 
 // ===== impl Response =====
 
 impl Response<'_> {
-    /// Returns the request method that produced this response.
-    pub fn method(&self) -> &Method {
-        self.request.method()
-    }
-
-    /// Returns the URI that produced this response.
-    pub fn uri(&self) -> &Uri {
-        self.request.uri()
-    }
-
     /// Returns the response status.
     pub fn status(&self) -> StatusCode {
-        self.response.status()
+        self.0.status()
     }
 
     /// Returns the HTTP version of this response.
     pub fn version(&self) -> Version {
-        self.response.version()
+        self.0.version()
     }
 
     /// Returns the response headers.
     pub fn headers(&self) -> &HeaderMap {
-        self.response.headers()
-    }
-}
-
-impl fmt::Debug for Response<'_> {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("Response")
-            .field("method", self.method())
-            .field("uri", self.uri())
-            .field("status", &self.status())
-            .field("version", &self.version())
-            .field("headers", self.headers())
-            .finish()
+        self.0.headers()
     }
 }
 
@@ -616,7 +595,7 @@ impl FollowRedirectPolicy {
 
     pub(crate) fn on_response<B>(
         &self,
-        request: &http::Request<()>,
+        request: &mut http::Request<()>,
         mut response: http::Response<B>,
     ) -> ControlFlow<http::Response<B>, http::Response<B>> {
         if let Some(callback) = self
@@ -626,10 +605,7 @@ impl FollowRedirectPolicy {
         {
             let (parts, body) = response.into_parts();
             let head = http::Response::from_parts(parts, ());
-            let flow = callback(Response {
-                request,
-                response: &head,
-            });
+            let flow = callback(&Request(request), &Response(&head));
             response = head.map(|()| body);
             if flow.is_break() {
                 return ControlFlow::Break(response);

@@ -14,12 +14,12 @@ async fn main() -> wreq::Result<()> {
             println!("--> {} {}", request.method(), request.uri());
             println!("{:#?}", request.headers());
         })
-        .on_response(|response| {
+        .on_response(|request, response| {
             println!(
                 "<-- {} {:?} {}",
                 response.status(),
                 response.version(),
-                response.uri(),
+                request.uri(),
             );
             println!("{:#?}", response.headers());
             ControlFlow::Continue(())
