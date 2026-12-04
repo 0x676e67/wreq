@@ -33,6 +33,7 @@ use self::{
     emulate::IntoEmulation,
     future::Pending,
     layer::{
+        MaybeDecompression, MaybeDecompressionBody,
         client::HttpClient,
         config::{ConfigService, ConfigServiceLayer},
         redirect::{FollowRedirect, FollowRedirectLayer},
@@ -71,24 +72,6 @@ use crate::{
         trust::{CertStore, Identity},
     },
 };
-
-cfg_select! {
-    any(
-        feature = "gzip",
-        feature = "zstd",
-        feature = "brotli",
-        feature = "deflate"
-    ) => {
-        use self::layer::decoder::AcceptEncoding;
-
-        type MaybeDecompression<T> = self::layer::decoder::Decompression<T>;
-        type MaybeDecompressionBody<T> = tower_http::decompression::DecompressionBody<T>;
-    }
-    _ => {
-        type MaybeDecompression<T> = T;
-        type MaybeDecompressionBody<T> = T;
-    }
-}
 
 type ClientService = Timeout<
     ConfigService<
@@ -154,7 +137,7 @@ struct Config {
         feature = "brotli",
         feature = "deflate",
     ))]
-    accept_encoding: AcceptEncoding,
+    accept_encoding: layer::decoder::AcceptEncoding,
     connect_timeout: Option<Duration>,
     connection_verbose: bool,
     pool_idle_timeout: Option<Duration>,
@@ -242,7 +225,7 @@ impl Client {
                     feature = "brotli",
                     feature = "deflate",
                 ))]
-                accept_encoding: AcceptEncoding::default(),
+                accept_encoding: Default::default(),
                 connect_timeout: None,
                 connection_verbose: false,
                 pool_idle_timeout: Some(Duration::from_secs(90)),

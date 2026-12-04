@@ -1,9 +1,10 @@
 mod support;
-use std::io::Write;
+use std::{io::Write, ops::ControlFlow, sync::mpsc};
 
 use flate2::{Compression, write::GzEncoder};
 use support::server;
 use tokio::io::AsyncWriteExt;
+use tower::util::MapResponseLayer;
 use wreq::header;
 
 #[tokio::test]
@@ -44,7 +45,7 @@ async fn test_accept_header_is_not_changed_if_set() {
         let offer = &req.headers()[header::ACCEPT_ENCODING];
         assert!(offer.to_str().unwrap().contains("gzip"));
         #[cfg(all(feature = "zstd", feature = "deflate", feature = "brotli"))]
-        assert_eq!(offer, "zstd, gzip, deflate, br");
+        assert_eq!(offer, "gzip, deflate, br, zstd");
         http::Response::default()
     });
 
@@ -179,6 +180,7 @@ fn header_values(
 
 #[tokio::test]
 async fn test_range_negotiation_after_redirect_callbacks() {
+    let encoded = gzip_compress(RESPONSE_CONTENT.as_bytes());
     for request_gzip in [true, false] {
         let server = server::http(move |req| async move {
             let encodings = header_values(req.headers(), header::ACCEPT_ENCODING);
@@ -242,12 +244,24 @@ async fn test_range_negotiation_after_redirect_callbacks() {
                 .headers_mut()
                 .insert(header::RANGE, header::HeaderValue::from_static("bytes=0-3"));
         });
+        let (headers_tx, headers_rx) = mpsc::channel();
+        let raw_headers_tx = headers_tx.clone();
+        let policy = policy.on_response(move |request, response| {
+            if request.uri().path() == "/regular" {
+                raw_headers_tx.send(response.headers().clone()).unwrap();
+            }
+            ControlFlow::Continue(())
+        });
         let client = wreq::Client::builder()
             .redirect(policy)
             .gzip(!request_gzip)
             .no_brotli()
             .no_zstd()
             .no_deflate()
+            .layer(MapResponseLayer::new(move |response: http::Response<_>| {
+                headers_tx.send(response.headers().clone()).unwrap();
+                response
+            }))
             .build()
             .unwrap();
         for path in ["range", "manual"] {
@@ -263,15 +277,21 @@ async fn test_range_negotiation_after_redirect_callbacks() {
 
             let response = request.send().await.unwrap();
             assert_eq!(response.uri().path(), "/regular");
+            let raw_headers = headers_rx.try_recv().unwrap();
+            assert_eq!(raw_headers[header::CONTENT_ENCODING], "gzip");
+            assert_eq!(
+                raw_headers[header::CONTENT_LENGTH],
+                encoded.len().to_string()
+            );
+            let middleware_headers = headers_rx.try_recv().unwrap();
+            assert_eq!(&middleware_headers, response.headers());
             if request_gzip {
                 assert!(!response.headers().contains_key(header::CONTENT_ENCODING));
+                assert!(!response.headers().contains_key(header::CONTENT_LENGTH));
                 assert_eq!(response.text().await.unwrap(), RESPONSE_CONTENT);
             } else {
-                assert_eq!(response.headers()[header::CONTENT_ENCODING], "gzip");
-                assert_eq!(
-                    response.bytes().await.unwrap(),
-                    gzip_compress(RESPONSE_CONTENT.as_bytes())
-                );
+                assert_eq!(response.headers(), &raw_headers);
+                assert_eq!(response.bytes().await.unwrap(), encoded);
             }
         }
     }

@@ -15,38 +15,8 @@ use tower::{BoxError, Layer, Service};
 
 use self::future::ResponseFuture;
 pub use self::policy::{Action, Attempt};
+use super::{HopService, hop_layer};
 use crate::{client::body::Body, redirect::FollowRedirectPolicy};
-
-cfg_select! {
-    any(
-        feature = "gzip",
-        feature = "zstd",
-        feature = "brotli",
-        feature = "deflate"
-    ) => {
-        use tower_http::set_header::{SetRequestHeader, SetRequestHeaderLayer};
-
-        use crate::client::layer::decoder::AcceptEncoding;
-
-        type HopService<S> = SetRequestHeader<S, AcceptEncoding>;
-
-        fn hop_layer(req: &mut Request<Body>) -> SetRequestHeaderLayer<AcceptEncoding> {
-            SetRequestHeaderLayer::if_not_present(
-                http::header::ACCEPT_ENCODING,
-                req.extensions_mut()
-                    .remove()
-                    .unwrap_or(AcceptEncoding::NONE),
-            )
-        }
-    }
-    _ => {
-        type HopService<S> = S;
-
-        fn hop_layer(_: &mut Request<Body>) -> tower::layer::util::Identity {
-            tower::layer::util::Identity::new()
-        }
-    }
-}
 
 enum BodyRepr<B> {
     Some(B),
