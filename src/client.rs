@@ -24,8 +24,18 @@ use http::header::{HeaderMap, HeaderValue, USER_AGENT};
 use netty::body::Incoming;
 use tower::{
     BoxError, Layer, Service, ServiceBuilder, ServiceExt,
-    retry::{Retry, RetryLayer},
+    retry::RetryLayer,
     util::{BoxCloneSyncService, BoxCloneSyncServiceLayer, Either, Oneshot},
+};
+#[cfg(any(
+    feature = "gzip",
+    feature = "zstd",
+    feature = "brotli",
+    feature = "deflate",
+))]
+use {
+    self::layer::decoder::{AcceptEncoding, DecompressionLayer},
+    tower_http::set_header::SetRequestHeader,
 };
 
 use self::{
@@ -33,11 +43,12 @@ use self::{
     emulate::IntoEmulation,
     future::Pending,
     layer::{
+        ClientService, MaybeDecompressionBody,
         client::HttpClient,
-        config::{ConfigService, ConfigServiceLayer},
-        redirect::{FollowRedirect, FollowRedirectLayer},
+        config::ConfigServiceLayer,
+        redirect::FollowRedirectLayer,
         retry::RetryPolicy,
-        timeout::{Timeout, TimeoutLayer, TimeoutOptions, body::TimeoutBody},
+        timeout::{TimeoutLayer, TimeoutOptions, body::TimeoutBody},
     },
     request::{Request, RequestBuilder},
     response::Response,
@@ -52,9 +63,7 @@ use crate::{
     IntoUri, Method, Proxy,
     conn::{
         BoxedConnectorLayer, BoxedTransportConnector, Conn, Unnameable,
-        connector::{Connector, ConnectorBuilder},
-        http::HttpConnect,
-        net::SocketBindOptions,
+        connector::ConnectorBuilder, http::HttpConnect, net::SocketBindOptions,
     },
     dns::{DnsResolverWithOverrides, DynResolver, GaiResolver, IntoResolve, Resolve},
     error::{self, Error},
@@ -71,43 +80,6 @@ use crate::{
         trust::{CertStore, Identity},
     },
 };
-
-cfg_select! {
-    any(
-        feature = "gzip",
-        feature = "zstd",
-        feature = "brotli",
-        feature = "deflate"
-    ) => {
-        use tower_http::set_header::SetRequestHeader;
-
-        use self::layer::decoder::{AcceptEncoding, DecompressionLayer};
-
-        type MaybeDecompression<T> = self::layer::decoder::Decompression<T>;
-        type MaybeDecompressionBody<T> = tower_http::decompression::DecompressionBody<T>;
-        type ClientService = Timeout<
-            ConfigService<
-                MaybeDecompression<
-                    Retry<
-                        RetryPolicy,
-                        FollowRedirect<
-                            SetRequestHeader<HttpClient<Connector, Body>, AcceptEncoding>,
-                        >,
-                    >,
-                >,
-            >,
-        >;
-    }
-    _ => {
-        type MaybeDecompression<T> = T;
-        type MaybeDecompressionBody<T> = T;
-        type ClientService = Timeout<
-            ConfigService<
-                MaybeDecompression<Retry<RetryPolicy, FollowRedirect<HttpClient<Connector, Body>>>>,
-            >,
-        >;
-    }
-}
 
 type BoxedClientService = BoxCloneSyncService<
     http::Request<Body>,
@@ -581,10 +553,10 @@ impl ClientBuilder {
                 feature = "brotli",
                 feature = "deflate",
             ))]
-            let service = SetRequestHeader::overriding(
+            let service = SetRequestHeader::if_not_present(
                 service,
                 http::header::ACCEPT_ENCODING,
-                config.accept_encoding.clone(),
+                config.accept_encoding,
             );
 
             let service = ServiceBuilder::new()
@@ -770,11 +742,11 @@ impl ClientBuilder {
     ///
     /// If auto gzip decompression is turned on:
     ///
-    /// - Requests without `Accept-Encoding` advertise `gzip`. Range requests use `Accept-Encoding:
-    ///   identity` instead. The request body is **not** automatically compressed.
-    /// - When receiving a response, if its headers contain a `Content-Encoding` value of `gzip`,
-    ///   both `Content-Encoding` and `Content-Length` are removed from the headers' set. The
-    ///   response body is automatically decompressed.
+    /// - Requests without `Accept-Encoding` advertise `gzip`, or `identity` for a range request.
+    ///   The request body is sent as supplied.
+    /// - Full responses with `Content-Encoding: gzip` are decompressed and lose their
+    ///   `Content-Encoding` and `Content-Length` headers. `206 Partial Content` responses retain
+    ///   their encoded bytes and headers.
     ///
     /// If the `gzip` feature is turned on, the default option is enabled.
     ///
@@ -793,11 +765,11 @@ impl ClientBuilder {
     ///
     /// If auto brotli decompression is turned on:
     ///
-    /// - Requests without `Accept-Encoding` advertise `br`. Range requests use `Accept-Encoding:
-    ///   identity` instead. The request body is **not** automatically compressed.
-    /// - When receiving a response, if its headers contain a `Content-Encoding` value of `br`, both
-    ///   `Content-Encoding` and `Content-Length` are removed from the headers' set. The response
-    ///   body is automatically decompressed.
+    /// - Requests without `Accept-Encoding` advertise `br`, or `identity` for a range request. The
+    ///   request body is sent as supplied.
+    /// - Full responses with `Content-Encoding: br` are decompressed and lose their
+    ///   `Content-Encoding` and `Content-Length` headers. `206 Partial Content` responses retain
+    ///   their encoded bytes and headers.
     ///
     /// If the `brotli` feature is turned on, the default option is enabled.
     ///
@@ -816,11 +788,11 @@ impl ClientBuilder {
     ///
     /// If auto zstd decompression is turned on:
     ///
-    /// - Requests without `Accept-Encoding` advertise `zstd`. Range requests use `Accept-Encoding:
-    ///   identity` instead. The request body is **not** automatically compressed.
-    /// - When receiving a response, if its headers contain a `Content-Encoding` value of `zstd`,
-    ///   both `Content-Encoding` and `Content-Length` are removed from the headers' set. The
-    ///   response body is automatically decompressed.
+    /// - Requests without `Accept-Encoding` advertise `zstd`, or `identity` for a range request.
+    ///   The request body is sent as supplied.
+    /// - Full responses with `Content-Encoding: zstd` are decompressed and lose their
+    ///   `Content-Encoding` and `Content-Length` headers. `206 Partial Content` responses retain
+    ///   their encoded bytes and headers.
     ///
     /// If the `zstd` feature is turned on, the default option is enabled.
     ///
@@ -839,11 +811,11 @@ impl ClientBuilder {
     ///
     /// If auto deflate decompression is turned on:
     ///
-    /// - Requests without `Accept-Encoding` advertise `deflate`. Range requests use
-    ///   `Accept-Encoding: identity` instead. The request body is **not** automatically compressed.
-    /// - When receiving a response, if it's headers contain a `Content-Encoding` value that equals
-    ///   to `deflate`, both values `Content-Encoding` and `Content-Length` are removed from the
-    ///   headers' set. The response body is automatically decompressed.
+    /// - Requests without `Accept-Encoding` advertise `deflate`, or `identity` for a range request.
+    ///   The request body is sent as supplied.
+    /// - Full responses with `Content-Encoding: deflate` are decompressed and lose their
+    ///   `Content-Encoding` and `Content-Length` headers. `206 Partial Content` responses retain
+    ///   their encoded bytes and headers.
     ///
     /// If the `deflate` feature is turned on, the default option is enabled.
     ///

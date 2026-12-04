@@ -1,92 +1,106 @@
-//! Middleware for decoding
+//! Response decoding and per-hop encoding negotiation.
 
-use std::task::{Context, Poll};
+use std::{
+    future::{self, Future},
+    mem,
+    pin::{Pin, pin},
+    task::{Context, Poll, ready},
+};
 
-use http::{HeaderValue, Request, Response, header::RANGE};
+use http::{HeaderValue, Request, Response, StatusCode, header::RANGE};
 use http_body::Body;
-use tower::{Layer, Service};
+use pin_project_lite::pin_project;
+use tower::{Layer, Service, service_fn};
 use tower_http::{
-    decompression::{self, DecompressionBody, ResponseFuture},
+    decompression::{self, DecompressionBody},
     set_header::MakeHeaderValue,
 };
 
 use crate::config::RequestConfig;
 
-/// Configuration for supported content-encoding algorithms.
-///
-/// `AcceptEncoding` controls which compression formats are enabled for decoding
-/// response bodies. Each field corresponds to a specific algorithm and is only
-/// available if the corresponding feature is enabled.
-#[derive(Clone)]
+/// The content codings enabled for a request and its response.
+#[derive(Clone, Copy)]
 pub(crate) struct AcceptEncoding {
-    #[cfg(feature = "gzip")]
     pub(crate) gzip: bool,
-    #[cfg(feature = "brotli")]
-    pub(crate) brotli: bool,
-    #[cfg(feature = "zstd")]
-    pub(crate) zstd: bool,
-    #[cfg(feature = "deflate")]
     pub(crate) deflate: bool,
+    pub(crate) brotli: bool,
+    pub(crate) zstd: bool,
 }
 
-/// Builds response decompression middleware for a client service.
-///
-/// `DecompressionLayer` stores the client's default [`AcceptEncoding`] configuration
-/// and applies it when constructing a [`Decompression`] service.
+/// Builds the response decoder with the client's encoding settings.
 #[derive(Clone)]
 pub struct DecompressionLayer {
     accept: AcceptEncoding,
 }
 
-/// Negotiates response encodings and transparently decodes response bodies.
-///
-/// Before forwarding a request, `Decompression` applies request-specific
-/// [`AcceptEncoding`] settings.
-/// The wrapped `tower-http` service then advertises enabled encodings and decodes matching
-/// responses.
+/// Decodes the final response using the request's encoding settings.
 #[derive(Clone)]
-pub struct Decompression<S>(Option<decompression::Decompression<S>>);
+pub struct Decompression<S> {
+    inner: S,
+    accept: AcceptEncoding,
+}
 
-// ===== AcceptEncoding =====
+pin_project! {
+    /// Selects the response decoder after the final status is known.
+    pub struct ResponseFuture<F> {
+        #[pin]
+        inner: F,
+        accept: AcceptEncoding,
+    }
+}
+
+// ===== impl AcceptEncoding =====
 
 impl Default for AcceptEncoding {
-    fn default() -> AcceptEncoding {
-        AcceptEncoding {
-            #[cfg(feature = "gzip")]
-            gzip: true,
-            #[cfg(feature = "brotli")]
-            brotli: true,
-            #[cfg(feature = "zstd")]
-            zstd: true,
-            #[cfg(feature = "deflate")]
-            deflate: true,
+    fn default() -> Self {
+        Self {
+            gzip: cfg!(feature = "gzip"),
+            deflate: cfg!(feature = "deflate"),
+            brotli: cfg!(feature = "brotli"),
+            zstd: cfg!(feature = "zstd"),
         }
     }
 }
 
 impl AcceptEncoding {
-    fn is_enabled(&self) -> bool {
-        #[cfg(feature = "gzip")]
-        if self.gzip {
-            return true;
+    fn decoder<S>(self, service: S, partial: bool) -> decompression::Decompression<S> {
+        let mut decoder = decompression::Decompression::new(service);
+        // Byte ranges are offsets into the encoded representation.
+        // https://www.rfc-editor.org/rfc/rfc9110.html#section-14.1.2
+        if partial || !self.gzip {
+            decoder = decoder.no_gzip();
         }
-
-        #[cfg(feature = "deflate")]
-        if self.deflate {
-            return true;
+        if partial || !self.deflate {
+            decoder = decoder.no_deflate();
         }
-
-        #[cfg(feature = "brotli")]
-        if self.brotli {
-            return true;
+        if partial || !self.brotli {
+            decoder = decoder.no_br();
         }
-
-        #[cfg(feature = "zstd")]
-        if self.zstd {
-            return true;
+        if partial || !self.zstd {
+            decoder = decoder.no_zstd();
         }
+        decoder
+    }
 
-        false
+    fn as_str(self) -> Option<&'static str> {
+        Some(match (self.gzip, self.deflate, self.brotli, self.zstd) {
+            (false, false, false, false) => return None,
+            (false, false, false, true) => "zstd",
+            (false, false, true, false) => "br",
+            (false, false, true, true) => "br, zstd",
+            (false, true, false, false) => "deflate",
+            (false, true, false, true) => "deflate, zstd",
+            (false, true, true, false) => "deflate, br",
+            (false, true, true, true) => "deflate, br, zstd",
+            (true, false, false, false) => "gzip",
+            (true, false, false, true) => "gzip, zstd",
+            (true, false, true, false) => "gzip, br",
+            (true, false, true, true) => "gzip, br, zstd",
+            (true, true, false, false) => "gzip, deflate",
+            (true, true, false, true) => "gzip, deflate, zstd",
+            (true, true, true, false) => "gzip, deflate, br",
+            (true, true, true, true) => "gzip, deflate, br, zstd",
+        })
     }
 }
 
@@ -94,24 +108,19 @@ impl_request_config_value!(AcceptEncoding);
 
 impl<B> MakeHeaderValue<Request<B>> for AcceptEncoding {
     fn make_header_value(&mut self, req: &Request<B>) -> Option<HeaderValue> {
-        if !req.headers().contains_key(RANGE) {
-            return None;
-        }
-
-        // Byte ranges apply to the encoded representation, so request identity after the
-        // hop's headers have been edited: https://www.rfc-editor.org/rfc/rfc9110.html#section-14.1.2
-        let accept = RequestConfig::<Self>::get(req.extensions()).unwrap_or(self);
-        accept
-            .is_enabled()
-            .then(|| HeaderValue::from_static("identity"))
+        let offer = RequestConfig::<Self>::get(req.extensions())?.as_str()?;
+        let value = if req.headers().contains_key(RANGE) {
+            "identity"
+        } else {
+            offer
+        };
+        Some(HeaderValue::from_static(value))
     }
 }
 
 // ===== impl DecompressionLayer =====
 
 impl DecompressionLayer {
-    /// Creates a new [`DecompressionLayer`] with the specified [`AcceptEncoding`].
-    #[inline(always)]
     pub fn new(accept: AcceptEncoding) -> Self {
         Self { accept }
     }
@@ -120,73 +129,94 @@ impl DecompressionLayer {
 impl<S> Layer<S> for DecompressionLayer {
     type Service = Decompression<S>;
 
-    #[inline(always)]
-    fn layer(&self, service: S) -> Self::Service {
-        let decoder = decompression::Decompression::new(service)
-            .no_br()
-            .no_deflate()
-            .no_gzip()
-            .no_zstd();
-        Decompression(Some(Decompression::accept_in_place(decoder, &self.accept)))
+    fn layer(&self, inner: S) -> Self::Service {
+        Decompression {
+            inner,
+            accept: self.accept,
+        }
     }
 }
 
 // ===== impl Decompression =====
 
-impl<S> Decompression<S> {
-    const BUG_MSG: &str = "[BUG] Decompression service not initialized; bug in setup";
-
-    fn accept_in_place(
-        mut decoder: decompression::Decompression<S>,
-        accept: &AcceptEncoding,
-    ) -> decompression::Decompression<S> {
-        #[cfg(feature = "gzip")]
-        {
-            decoder = decoder.gzip(accept.gzip);
-        }
-
-        #[cfg(feature = "deflate")]
-        {
-            decoder = decoder.deflate(accept.deflate);
-        }
-
-        #[cfg(feature = "brotli")]
-        {
-            decoder = decoder.br(accept.brotli);
-        }
-
-        #[cfg(feature = "zstd")]
-        {
-            decoder = decoder.zstd(accept.zstd);
-        }
-
-        decoder
-    }
-}
-
 impl<S, ReqBody, ResBody> Service<Request<ReqBody>> for Decompression<S>
 where
     S: Service<Request<ReqBody>, Response = Response<ResBody>>,
-    ReqBody: Body,
     ResBody: Body,
 {
     type Response = Response<DecompressionBody<ResBody>>;
     type Error = S::Error;
     type Future = ResponseFuture<S::Future>;
 
-    #[inline(always)]
     fn poll_ready(&mut self, cx: &mut Context<'_>) -> Poll<Result<(), Self::Error>> {
-        self.0.as_mut().expect(Self::BUG_MSG).poll_ready(cx)
+        self.inner.poll_ready(cx)
     }
 
-    fn call(&mut self, req: Request<ReqBody>) -> Self::Future {
-        if let Some(accept_encoding) = RequestConfig::<AcceptEncoding>::get(req.extensions())
-            && let Some(decoder) = self.0.take()
-        {
-            self.0
-                .replace(Self::accept_in_place(decoder, accept_encoding));
+    fn call(&mut self, mut req: Request<ReqBody>) -> Self::Future {
+        let accept = *RequestConfig::<AcceptEncoding>::get_mut(req.extensions_mut())
+            .get_or_insert(self.accept);
+        ResponseFuture {
+            inner: self.inner.call(req),
+            accept,
+        }
+    }
+}
+
+// ===== impl ResponseFuture =====
+
+impl<F, B, E> Future for ResponseFuture<F>
+where
+    F: Future<Output = Result<Response<B>, E>>,
+    B: Body,
+{
+    type Output = Result<Response<DecompressionBody<B>>, E>;
+
+    fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
+        let this = self.project();
+        let response = ready!(this.inner.poll(cx))?;
+        if response.status() != StatusCode::PARTIAL_CONTENT {
+            let service =
+                service_fn(|req: Request<Response<B>>| future::ready(Ok(req.into_body())));
+            let mut decoder = this.accept.decoder(service, false);
+            return pin!(decoder.call(Request::new(response))).poll(cx);
         }
 
-        self.0.as_mut().expect(Self::BUG_MSG).call(req)
+        // With all codecs disabled, tower-http looks up Accept-Encoding without inserting it.
+        let mut req = Request::new(response);
+        *req.headers_mut() = mem::take(req.body_mut().headers_mut());
+        let service = service_fn(|req: Request<Response<B>>| {
+            let (parts, mut response) = req.into_parts();
+            *response.headers_mut() = parts.headers;
+            future::ready(Ok(response))
+        });
+        let mut decoder = this.accept.decoder(service, true);
+        pin!(decoder.call(req)).poll(cx)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::AcceptEncoding;
+
+    #[test]
+    fn offers_use_chromium_order() {
+        for mask in 0..16 {
+            let accept = AcceptEncoding {
+                gzip: mask & 1 != 0,
+                deflate: mask & 2 != 0,
+                brotli: mask & 4 != 0,
+                zstd: mask & 8 != 0,
+            };
+            let expected = ["gzip", "deflate", "br", "zstd"]
+                .into_iter()
+                .enumerate()
+                .filter_map(|(bit, name)| (mask & (1 << bit) != 0).then_some(name))
+                .collect::<Vec<_>>()
+                .join(", ");
+            assert_eq!(
+                accept.as_str(),
+                (!expected.is_empty()).then_some(expected.as_str())
+            );
+        }
     }
 }

@@ -199,8 +199,10 @@ impl Policy {
     /// On redirects, automatic `Referer` management applies the current policy to the value left
     /// by the callback. Use [`ClientBuilder::referer(false)`](crate::ClientBuilder::referer) to
     /// send the callback's value unchanged.
-    /// With automatic decompression enabled, a hop with `Range` is sent with `Accept-Encoding:
-    /// identity`.
+    /// If the request extensions enable automatic decompression, a hop that lacks
+    /// `Accept-Encoding` after the callback advertises the enabled encodings, or `identity`
+    /// for a hop with `Range`.
+    /// The client selects the response decoder before the first callback.
     ///
     /// # Example
     ///
@@ -228,8 +230,10 @@ impl Policy {
     /// Sets a callback for every hop's response, including responses that are not followed.
     ///
     /// Receives the request and response before the redirect decision. The request includes
-    /// edits made by [`Policy::on_request`] and omits headers added later by the transport.
-    /// Return [`ControlFlow::Break`] to stop and return the current response, including its body.
+    /// edits made by [`Policy::on_request`] and omits headers added afterward. The response
+    /// headers are available before automatic decompression.
+    /// Return [`ControlFlow::Break`] to end this redirect chain with the current response and body.
+    /// A configured retry can start another chain and run the callbacks again.
     /// [`ControlFlow::Continue`] leaves the redirect decision to this policy.
     pub fn on_response<F>(mut self, callback: F) -> Self
     where
