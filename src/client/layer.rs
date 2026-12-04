@@ -6,6 +6,10 @@ pub mod redirect;
 pub mod retry;
 pub mod timeout;
 
+use tower::retry::Retry;
+
+use self::{redirect::FollowRedirect, retry::RetryPolicy};
+
 cfg_select! {
     any(
         feature = "gzip",
@@ -15,18 +19,18 @@ cfg_select! {
     ) => {
         pub mod decoder;
 
+        use http::Request;
+        use tower::util::MapRequest;
         pub(super) use tower_http::decompression::DecompressionBody as MaybeDecompressionBody;
 
-        pub(super) use self::decoder::Decompression as MaybeDecompression;
-        use self::decoder::{HopService, hop_layer};
+        use crate::Body;
+
+        pub(super) type MaybeDecompression<S> = decoder::Decompression<
+            Retry<RetryPolicy, FollowRedirect<MapRequest<S, fn(Request<Body>) -> Request<Body>>>>,
+        >;
     }
     _ => {
-        pub(super) type MaybeDecompression<S> = S;
+        pub(super) type MaybeDecompression<S> = Retry<RetryPolicy, FollowRedirect<S>>;
         pub(super) type MaybeDecompressionBody<B> = B;
-        type HopService<S> = S;
-
-        fn hop_layer<B>(_: &mut http::Request<B>) -> tower::layer::util::Identity {
-            tower::layer::util::Identity::new()
-        }
     }
 }

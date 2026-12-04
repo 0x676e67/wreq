@@ -297,6 +297,120 @@ async fn test_range_negotiation_after_redirect_callbacks() {
     }
 }
 
+#[tokio::test]
+async fn concurrent_requests_keep_their_gzip_settings_on_retry() {
+    use std::sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    };
+
+    use tokio::sync::Barrier;
+
+    let first_attempt = Arc::new(AtomicBool::new(true));
+    let both_started = Arc::new(Barrier::new(2));
+    let server = server::http(move |req| {
+        let decode = req.uri().path() == "/decoded";
+        let retry = decode && first_attempt.swap(false, Ordering::Relaxed);
+        let both_started = both_started.clone();
+        async move {
+            if retry || !decode {
+                both_started.wait().await;
+            }
+            let offers_gzip = req
+                .headers()
+                .get(header::ACCEPT_ENCODING)
+                .is_some_and(|value| value.to_str().unwrap().split(", ").any(|s| s == "gzip"));
+            assert_eq!(offers_gzip, decode);
+            if retry {
+                return http::Response::builder()
+                    .status(http::StatusCode::SERVICE_UNAVAILABLE)
+                    .body(Default::default())
+                    .unwrap();
+            }
+            http::Response::builder()
+                .header(header::CONTENT_ENCODING, "gzip")
+                .body(gzip_compress(RESPONSE_CONTENT.as_bytes()).into())
+                .unwrap()
+        }
+    });
+
+    let host = server.addr().ip().to_string();
+    let policy = wreq::retry::Policy::for_host(host).classify_fn(|pair| {
+        if pair.status() == Some(http::StatusCode::SERVICE_UNAVAILABLE) {
+            pair.retryable()
+        } else {
+            pair.success()
+        }
+    });
+    let client = wreq::Client::builder()
+        .no_gzip()
+        .retry(policy)
+        .timeout(std::time::Duration::from_secs(10))
+        .build()
+        .unwrap();
+    let url = format!("http://{}", server.addr());
+    let (decoded, raw) = tokio::try_join!(
+        client.get(format!("{url}/decoded")).gzip(true).send(),
+        client.get(format!("{url}/raw")).send(),
+    )
+    .unwrap();
+    assert_eq!(decoded.status(), http::StatusCode::OK);
+    assert_eq!(decoded.text().await.unwrap(), RESPONSE_CONTENT);
+    assert_eq!(
+        raw.bytes().await.unwrap(),
+        gzip_compress(RESPONSE_CONTENT.as_bytes())
+    );
+}
+
+#[tokio::test]
+async fn copying_callback_extensions_preserves_the_new_requests_encoding() {
+    let server = server::http(|req| async move {
+        let offered = req
+            .headers()
+            .get(header::ACCEPT_ENCODING)
+            .map_or("", |value| value.to_str().unwrap());
+        http::Response::new(offered.to_owned().into())
+    });
+    let (tx, rx) = mpsc::channel();
+    let client = wreq::Client::builder()
+        .no_gzip()
+        .no_brotli()
+        .no_deflate()
+        .no_zstd()
+        .build()
+        .unwrap();
+    let url = format!("http://{}", server.addr());
+    let capture = wreq::redirect::Policy::none().on_response(move |request, _| {
+        tx.send(request.extensions().clone()).unwrap();
+        ControlFlow::Continue(())
+    });
+    let offered = client
+        .get(&url)
+        .gzip(true)
+        .redirect(capture)
+        .send()
+        .await
+        .unwrap()
+        .text()
+        .await
+        .unwrap();
+    assert!(offered.split(", ").any(|name| name == "gzip"));
+
+    let snapshot = rx.try_recv().unwrap();
+    let mut copied = client.get(&url).build().unwrap();
+    *copied.extensions_mut() = snapshot.clone();
+    let replace = wreq::redirect::Policy::none().on_request(move |mut request| {
+        *request.extensions_mut() = snapshot.clone();
+    });
+    let (from_callback, from_builder) = tokio::try_join!(
+        client.get(&url).redirect(replace).send(),
+        client.execute(copied)
+    )
+    .unwrap();
+    assert_eq!(from_callback.text().await.unwrap(), "");
+    assert_eq!(from_builder.text().await.unwrap(), "");
+}
+
 async fn gzip_case(response_size: usize, chunk_size: usize) {
     use futures_util::stream::StreamExt;
 

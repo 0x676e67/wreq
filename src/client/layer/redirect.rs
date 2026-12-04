@@ -15,7 +15,6 @@ use tower::{BoxError, Layer, Service};
 
 use self::future::ResponseFuture;
 pub use self::policy::{Action, Attempt};
-use super::{HopService, hop_layer};
 use crate::{client::body::Body, redirect::FollowRedirectPolicy};
 
 enum BodyRepr<B> {
@@ -98,7 +97,7 @@ where
 {
     type Response = Response<ResBody>;
     type Error = S::Error;
-    type Future = ResponseFuture<HopService<S>>;
+    type Future = ResponseFuture<S>;
 
     #[inline(always)]
     fn poll_ready(&mut self, cx: &mut Context<'_>) -> Poll<Result<(), Self::Error>> {
@@ -106,10 +105,9 @@ where
     }
 
     fn call(&mut self, mut req: Request<Body>) -> Self::Future {
-        let layer = hop_layer(&mut req);
         let Some(mut policy) = self.policy.for_request(&mut req) else {
             return ResponseFuture::Direct {
-                future: layer.layer(&mut self.inner).call(req),
+                future: self.inner.call(req),
             };
         };
 
@@ -118,7 +116,7 @@ where
         policy.on_request(&mut request);
 
         let service = self.inner.clone();
-        let mut service = layer.layer(mem::replace(&mut self.inner, service));
+        let mut service = mem::replace(&mut self.inner, service);
         let mut body_repr = BodyRepr::None;
         if policy.follows_redirects() {
             body_repr.try_clone_from(&body);

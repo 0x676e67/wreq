@@ -151,7 +151,7 @@ cookie = { version = "0.18", optional = true }
 psl = { version = "2.1", optional = true }
 
 ## tower http
-tower-http = { version = "0.7.1", default-features = false, features = ["set-header"], optional = true }
+tower-http = { version = "0.7.1", default-features = false, optional = true }
 
 ## tokio util
 tokio-util = { version = "0.7.18", default-features = false, optional = true }

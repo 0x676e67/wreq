@@ -24,7 +24,7 @@ use http::header::{HeaderMap, HeaderValue, USER_AGENT};
 use netty::body::Incoming;
 use tower::{
     BoxError, Layer, Service, ServiceBuilder, ServiceExt,
-    retry::{Retry, RetryLayer},
+    retry::RetryLayer,
     util::{BoxCloneSyncService, BoxCloneSyncServiceLayer, Either, Oneshot},
 };
 
@@ -36,7 +36,7 @@ use self::{
         MaybeDecompression, MaybeDecompressionBody,
         client::HttpClient,
         config::{ConfigService, ConfigServiceLayer},
-        redirect::{FollowRedirect, FollowRedirectLayer},
+        redirect::FollowRedirectLayer,
         retry::RetryPolicy,
         timeout::{Timeout, TimeoutLayer, TimeoutOptions, body::TimeoutBody},
     },
@@ -73,11 +73,7 @@ use crate::{
     },
 };
 
-type ClientService = Timeout<
-    ConfigService<
-        MaybeDecompression<Retry<RetryPolicy, FollowRedirect<HttpClient<Connector, Body>>>>,
-    >,
->;
+type ClientService = Timeout<ConfigService<MaybeDecompression<HttpClient<Connector, Body>>>>;
 
 type BoxedClientService = BoxCloneSyncService<
     http::Request<Body>,
@@ -545,23 +541,33 @@ impl ClientBuilder {
 
         // Configured client service with layers
         let client = {
-            let service = ServiceBuilder::new()
-                .layer(RetryLayer::new(RetryPolicy::new(config.retry_policy)))
-                .layer({
-                    let policy = FollowRedirectPolicy::new(config.redirect_policy)
-                        .with_referer(config.referer)
-                        .with_https_only(config.https_only);
-                    FollowRedirectLayer::with_policy(policy)
-                })
-                .service(service);
+            let policy = FollowRedirectPolicy::new(config.redirect_policy)
+                .with_referer(config.referer)
+                .with_https_only(config.https_only);
+            let retry = RetryLayer::new(RetryPolicy::new(config.retry_policy));
+            cfg_select! {
+                any(
+                    feature = "gzip",
+                    feature = "zstd",
+                    feature = "brotli",
+                    feature = "deflate"
+                ) => {
+                    use self::layer::decoder::{Decompression, EncodingOffer};
 
-            #[cfg(any(
-                feature = "gzip",
-                feature = "zstd",
-                feature = "brotli",
-                feature = "deflate",
-            ))]
-            let service = config.accept_encoding.layer(service);
+                    let service =
+                        tower::util::MapRequest::new(service, EncodingOffer::apply as fn(_) -> _);
+                    let redirect = FollowRedirectLayer::with_policy(
+                        policy.preserve_extension::<EncodingOffer>(),
+                    );
+                    let service = Decompression::new(
+                        (retry, redirect).layer(service),
+                        config.accept_encoding,
+                    );
+                }
+                _ => {
+                    let service = (retry, FollowRedirectLayer::with_policy(policy)).layer(service);
+                }
+            }
 
             let service = ServiceBuilder::new()
                 .layer(ConfigServiceLayer::new(
