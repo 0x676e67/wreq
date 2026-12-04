@@ -4,10 +4,10 @@
 //! redirect handling with a maximum redirect chain of 10 hops, use a [`Policy`]
 //! with [`ClientBuilder::redirect()`](crate::ClientBuilder::redirect).
 
-use std::{borrow::Cow, error::Error as StdError, fmt, sync::Arc};
+use std::{borrow::Cow, error::Error as StdError, fmt, ops::ControlFlow, sync::Arc};
 
 use futures_util::FutureExt;
-use http::{HeaderMap, HeaderName, StatusCode, Uri};
+use http::{Extensions, HeaderMap, HeaderName, Method, StatusCode, Uri, Version};
 
 use self::referrer::Referrer;
 use crate::{
@@ -15,8 +15,11 @@ use crate::{
     config::RequestConfig,
     error::{BoxError, Error},
     ext::UriExt,
-    header::{AUTHORIZATION, COOKIE, PROXY_AUTHORIZATION, WWW_AUTHENTICATE},
+    header::{AUTHORIZATION, COOKIE, PROXY_AUTHORIZATION, REFERER, WWW_AUTHENTICATE},
 };
+
+type RequestCallback = dyn Fn(Request<'_>) + Send + Sync;
+type ResponseCallback = dyn Fn(&Request<'_>, &Response<'_>) -> ControlFlow<()> + Send + Sync;
 
 /// A type that controls the policy on how to handle the following of redirects.
 ///
@@ -25,12 +28,25 @@ use crate::{
 ///
 /// - `limited` can be used have the same as the default behavior, but adjust the allowed maximum
 ///   redirect hops in a chain.
-/// - `none` can be used to disable all redirect behavior.
+/// - `none` can be used to disable following redirects.
 /// - `custom` can be used to create a customized policy.
-#[derive(Debug, Clone)]
+///
+/// Request and response callbacks run synchronously and are shared by cloned policies.
+/// Request policies inherit client callbacks they do not replace.
+#[derive(Clone)]
 pub struct Policy {
     inner: PolicyKind,
+    on_request: Option<Arc<RequestCallback>>,
+    on_response: Option<Arc<ResponseCallback>>,
 }
+
+/// One hop's request, editable in [`Policy::on_request`] and read-only in [`Policy::on_response`].
+#[derive(Debug)]
+pub struct Request<'a>(&'a mut http::Request<()>);
+
+/// One hop's response, passed to [`Policy::on_response`].
+#[derive(Debug)]
+pub struct Response<'a>(&'a http::Response<()>);
 
 /// A type that holds information on the next request and previous requests
 /// in redirect chain.
@@ -65,10 +81,10 @@ pub struct HistoryEntry {
     /// The status code of the redirect response.
     pub status: StatusCode,
 
-    /// The URI of the redirect response.
+    /// The destination URI of the followed redirect.
     pub uri: Uri,
 
-    /// The previous URI before the redirect response.
+    /// The URI that produced the redirect response.
     pub previous: Uri,
 
     /// The headers of the redirect response.
@@ -114,6 +130,8 @@ impl Policy {
     pub fn limited(max: usize) -> Self {
         Self {
             inner: PolicyKind::Limit(max),
+            on_request: None,
+            on_response: None,
         }
     }
 
@@ -122,6 +140,8 @@ impl Policy {
     pub fn none() -> Self {
         Self {
             inner: PolicyKind::None,
+            on_request: None,
+            on_response: None,
         }
     }
 
@@ -166,7 +186,57 @@ impl Policy {
     {
         Self {
             inner: PolicyKind::Custom(Arc::new(policy)),
+            on_request: None,
+            on_response: None,
         }
+    }
+
+    /// Sets a callback for the initial request and each followed redirect.
+    ///
+    /// Runs after redirect method changes and credential stripping, also with [`Policy::none`].
+    /// Edits to request headers and extensions carry over to later hops.
+    /// Cookies and protocol headers are added afterward.
+    /// On redirects, automatic `Referer` management applies the current policy to the value left
+    /// by the callback. Use [`ClientBuilder::referer(false)`](crate::ClientBuilder::referer) to
+    /// send the callback's value unchanged.
+    /// With automatic decompression enabled, a hop with `Range` is sent with `Accept-Encoding:
+    /// identity`.
+    ///
+    /// # Example
+    ///
+    /// ```
+    /// use std::ops::ControlFlow;
+    /// use wreq::{header::HeaderValue, redirect::Policy};
+    ///
+    /// let policy = Policy::default()
+    ///     .on_request(|mut request| {
+    ///         request.headers_mut().insert("x-client", HeaderValue::from_static("wreq"));
+    ///     })
+    ///     .on_response(|request, response| {
+    ///         eprintln!("{} {}", request.uri(), response.status());
+    ///         ControlFlow::Continue(())
+    ///     });
+    /// ```
+    pub fn on_request<F>(mut self, callback: F) -> Self
+    where
+        F: Fn(Request<'_>) + Send + Sync + 'static,
+    {
+        self.on_request = Some(Arc::new(callback));
+        self
+    }
+
+    /// Sets a callback for every hop's response, including responses that are not followed.
+    ///
+    /// Receives the request and response before the redirect decision. The request includes
+    /// edits made by [`Policy::on_request`] and omits headers added later by the transport.
+    /// Return [`ControlFlow::Break`] to stop and return the current response, including its body.
+    /// [`ControlFlow::Continue`] leaves the redirect decision to this policy.
+    pub fn on_response<F>(mut self, callback: F) -> Self
+    where
+        F: Fn(&Request<'_>, &Response<'_>) -> ControlFlow<()> + Send + Sync + 'static,
+    {
+        self.on_response = Some(Arc::new(callback));
+        self
     }
 
     /// Apply this policy to a given [`Attempt`] to produce a [`Action`].
@@ -223,6 +293,16 @@ impl Policy {
     }
 }
 
+impl fmt::Debug for Policy {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Policy")
+            .field("inner", &self.inner)
+            .field("on_request", &self.on_request.is_some())
+            .field("on_response", &self.on_response.is_some())
+            .finish()
+    }
+}
+
 impl Default for Policy {
     #[inline]
     fn default() -> Policy {
@@ -232,6 +312,59 @@ impl Default for Policy {
 }
 
 impl_request_config_value!(Policy);
+
+// ===== impl Request =====
+
+impl Request<'_> {
+    /// Returns the method for this hop.
+    pub fn method(&self) -> &Method {
+        self.0.method()
+    }
+
+    /// Returns this hop's destination URI.
+    pub fn uri(&self) -> &Uri {
+        self.0.uri()
+    }
+
+    /// Returns the request headers for this hop.
+    pub fn headers(&self) -> &HeaderMap {
+        self.0.headers()
+    }
+
+    /// Returns a mutable reference to this hop's request headers.
+    pub fn headers_mut(&mut self) -> &mut HeaderMap {
+        self.0.headers_mut()
+    }
+
+    /// Returns this request's extensions, including state supplied by middleware.
+    pub fn extensions(&self) -> &Extensions {
+        self.0.extensions()
+    }
+
+    /// Returns a mutable reference to this request's extensions.
+    pub fn extensions_mut(&mut self) -> &mut Extensions {
+        self.0.extensions_mut()
+    }
+}
+
+// ===== impl Response =====
+
+impl Response<'_> {
+    /// Returns the response status.
+    pub fn status(&self) -> StatusCode {
+        self.0.status()
+    }
+
+    /// Returns the HTTP version of this response.
+    pub fn version(&self) -> Version {
+        self.0.version()
+    }
+
+    /// Returns the response headers.
+    pub fn headers(&self) -> &HeaderMap {
+        self.0.headers()
+    }
+}
 
 // ===== impl Attempt =====
 
@@ -397,49 +530,63 @@ impl FollowRedirectPolicy {
             return Err(Error::redirect(err, previous_uri.clone()).into());
         }
 
-        // Handle follow redirect action
-        if matches!(&action, redirect::Action::Follow) {
-            // Validate the redirect URI scheme
-            if !(next_uri.is_http() || next_uri.is_https()) {
-                return Err(Error::uri_bad_scheme(next_uri.clone()).into());
-            }
-
-            // Check HTTPS-only policy
-            if self.https_only && !next_uri.is_https() {
-                return Err(Error::redirect(
-                    Error::uri_bad_scheme(next_uri.clone()),
-                    next_uri.clone(),
-                )
-                .into());
-            }
-
-            // Record redirect history
-            if !matches!(policy.inner, PolicyKind::None) {
-                self.history.get_or_insert_default().push(HistoryEntry {
-                    status: attempt.status,
-                    uri: attempt.location.clone(),
-                    previous: attempt.previous.clone(),
-                    headers: attempt.headers.clone(),
-                });
-            }
-        }
-
         Ok(action)
     }
 
-    pub(crate) fn for_request<B>(&mut self, request: &mut http::Request<B>) -> Option<Self> {
-        self.policy
-            .load(request.extensions_mut())
-            .is_some_and(|policy| !matches!(policy.inner, PolicyKind::None))
-            .then(|| {
-                let mut policy = self.clone();
-                policy.referrer = policy.referrer.map(|_| Referrer::new(request.headers()));
-                policy
-            })
+    pub(crate) fn for_request<B>(&self, request: &mut http::Request<B>) -> Option<Self> {
+        let mut policy = self.policy.take(request.extensions_mut())?;
+        if let Some(client_policy) = self.policy.as_ref() {
+            policy.on_request = policy
+                .on_request
+                .or_else(|| client_policy.on_request.clone());
+            policy.on_response = policy
+                .on_response
+                .or_else(|| client_policy.on_response.clone());
+        }
+        if matches!(policy.inner, PolicyKind::None)
+            && policy.on_request.is_none()
+            && policy.on_response.is_none()
+        {
+            return None;
+        }
+
+        Some(Self {
+            policy: RequestConfig::new(Some(policy)),
+            referrer: self
+                .referrer
+                .as_ref()
+                .map(|_| Referrer::new(request.headers())),
+            uris: Vec::new(),
+            https_only: self.https_only,
+            history: None,
+        })
     }
 
-    pub(crate) fn on_request<B>(&mut self, req: &mut http::Request<B>) {
+    /// Returns whether the policy may follow a redirect response.
+    pub(crate) fn follows_redirects(&self) -> bool {
+        self.policy
+            .as_ref()
+            .is_some_and(|policy| !matches!(policy.inner, PolicyKind::None))
+    }
+
+    pub(crate) fn on_request(&mut self, req: &mut http::Request<()>) {
         remove_sensitive_headers(req, &self.uris);
+
+        if let Some(callback) = self
+            .policy
+            .as_ref()
+            .and_then(|policy| policy.on_request.as_ref())
+        {
+            let referer = req.headers().get(REFERER).cloned();
+            callback(Request(req));
+
+            if let Some(referrer) = &mut self.referrer
+                && req.headers().get(REFERER) != referer.as_ref()
+            {
+                referrer.set_source(req.headers());
+            }
+        }
+
         if !self.uris.is_empty()
             && let Some(referrer) = &mut self.referrer
         {
@@ -447,10 +594,58 @@ impl FollowRedirectPolicy {
         }
     }
 
-    pub(crate) fn on_response<B>(&mut self, response: &mut http::Response<B>) {
+    pub(crate) fn on_response<B>(
+        &self,
+        request: &mut http::Request<()>,
+        mut response: http::Response<B>,
+    ) -> ControlFlow<http::Response<B>, http::Response<B>> {
+        if let Some(callback) = self
+            .policy
+            .as_ref()
+            .and_then(|policy| policy.on_response.as_ref())
+        {
+            let (parts, body) = response.into_parts();
+            let head = http::Response::from_parts(parts, ());
+            let flow = callback(&Request(request), &Response(&head));
+            response = head.map(|()| body);
+            if flow.is_break() {
+                return ControlFlow::Break(response);
+            }
+        }
+        if self.follows_redirects() {
+            ControlFlow::Continue(response)
+        } else {
+            ControlFlow::Break(response)
+        }
+    }
+
+    pub(crate) fn on_follow<B>(
+        &mut self,
+        response: &http::Response<B>,
+        uri: &Uri,
+    ) -> Result<(), BoxError> {
+        if !(uri.is_http() || uri.is_https()) {
+            return Err(Error::uri_bad_scheme(uri.clone()).into());
+        }
+        if self.https_only && !uri.is_https() {
+            return Err(Error::redirect(Error::uri_bad_scheme(uri.clone()), uri.clone()).into());
+        }
+        if let Some(previous) = self.uris.last() {
+            self.history.get_or_insert_default().push(HistoryEntry {
+                status: response.status(),
+                uri: uri.clone(),
+                previous: previous.clone(),
+                headers: response.headers().clone(),
+            });
+        }
+        Ok(())
+    }
+
+    pub(crate) fn finish<B>(&mut self, mut response: http::Response<B>) -> http::Response<B> {
         if let Some(history) = self.history.take() {
             response.extensions_mut().insert(History(history));
         }
+        response
     }
 }
 
@@ -509,6 +704,11 @@ mod referrer {
                 source: headers.get(REFERER).and_then(parse_referrer),
                 policy: ReferrerPolicy::default(),
             }
+        }
+
+        /// Updates the source for the current hop while preserving the response policy.
+        pub(super) fn set_source(&mut self, headers: &HeaderMap) {
+            self.source = headers.get(REFERER).and_then(parse_referrer);
         }
 
         /// Applies the last recognized policy from a redirect response.
@@ -878,6 +1078,58 @@ mod referrer {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn validates_followed_uri() {
+        let mut policy = FollowRedirectPolicy::new(Policy::default()).with_https_only(true);
+        for (target, redirect_error) in [("ftp://a.test/", false), ("http://a.test/", true)] {
+            let err = policy
+                .on_follow(&http::Response::new(()), &Uri::from_static(target))
+                .unwrap_err();
+            assert_eq!(
+                err.downcast::<Error>().unwrap().is_redirect(),
+                redirect_error
+            );
+        }
+    }
+
+    #[test]
+    fn request_callback_referrer_edits_carry_over() {
+        let policy = Policy::default().on_request(|mut request| match request.uri().path() {
+            "/start" => {
+                let mut value = http::HeaderValue::from_static("https://a.test/private");
+                value.set_sensitive(true);
+                request.headers_mut().insert(REFERER, value);
+            }
+            "/clear" => {
+                request.headers_mut().remove(REFERER);
+            }
+            _ => {}
+        });
+        let mut req = http::Request::builder()
+            .uri("https://a.test/start")
+            .body(())
+            .unwrap();
+        let mut handler = FollowRedirectPolicy::new(policy)
+            .with_referer(true)
+            .for_request(&mut req)
+            .unwrap();
+        handler.on_request(&mut req);
+        for (uri, expected) in [
+            ("https://b.test/next", Some("https://a.test/")),
+            ("https://b.test/clear", None),
+            ("https://b.test/end", None),
+        ] {
+            handler.uris.push(req.uri().clone());
+            *req.uri_mut() = Uri::from_static(uri);
+            handler.on_request(&mut req);
+            let referer = req.headers().get(REFERER);
+            assert_eq!(
+                referer.map(|value| (value.to_str().unwrap(), value.is_sensitive())),
+                expected.map(|value| (value, true))
+            );
+        }
+    }
 
     #[test]
     fn test_redirect_policy_limit() {
