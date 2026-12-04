@@ -365,21 +365,54 @@ mod tests {
             );
         }
 
-        // CONNECT with a config-level HTTP/1.0 override is rejected even for dedicated upgrades.
-        let mut connect_http10 = http::Request::connect("https://localhost/")
-            .extension(RequestConfig::<Version>::new(Version::HTTP_10))
-            .extension(RequestConfig::<upgrade::Upgrade>::new(
+        // A middleware can supply the HTTP/1.0 wire version or a separate version override.
+        let adaptive = upgrade::Upgrade::adaptive("chat");
+        for (method, wire, requested, upgrade, expected) in [
+            (
+                Method::GET,
+                http::Version::HTTP_10,
+                None,
+                adaptive.clone(),
+                "UserUnsupportedVersion",
+            ),
+            (
+                Method::GET,
+                http::Version::HTTP_11,
+                Some(Version::HTTP_10),
+                adaptive.clone(),
+                "UserUnsupportedVersion",
+            ),
+            (
+                Method::CONNECT,
+                http::Version::HTTP_11,
+                Some(Version::HTTP_10),
+                adaptive,
+                "UserUnsupportedRequestMethod",
+            ),
+            (
+                Method::CONNECT,
+                http::Version::HTTP_11,
+                Some(Version::HTTP_10),
                 upgrade::Upgrade::http1(),
-            ))
-            .body(Body::default())
-            .unwrap();
-        assert_eq!(
-            Prepared::prepare(&mut connect_http10, &auto, &connect_config)
-                .err()
-                .unwrap()
-                .to_string(),
-            "client error (UserUnsupportedRequestMethod)"
-        );
+                "UserUnsupportedRequestMethod",
+            ),
+        ] {
+            let mut request = http::Request::builder()
+                .method(method)
+                .uri("https://localhost/")
+                .version(wire)
+                .extension(RequestConfig::<Version>::new(requested))
+                .extension(RequestConfig::<upgrade::Upgrade>::new(Some(upgrade)))
+                .body(Body::default())
+                .unwrap();
+            assert_eq!(
+                Prepared::prepare(&mut request, &auto, &connect_config)
+                    .err()
+                    .unwrap()
+                    .to_string(),
+                format!("client error ({expected})")
+            );
+        }
 
         for (method, request_version, client_version, u, expected) in [
             (
@@ -688,11 +721,10 @@ mod tests {
 
         let connect_config = RequestConfig::new(ConnectConfig::default());
         let auto = RequestConfig::default();
-        for (method, orig_version, client_version, target_version, protocol, expected_headers) in [
+        for (method, client_version, target_version, protocol, expected_headers) in [
             #[cfg(feature = "http2")]
             (
                 Method::GET,
-                http::Version::HTTP_11,
                 Version::AUTO,
                 http::Version::HTTP_2,
                 upgrade::Protocol::WEBSOCKET,
@@ -701,7 +733,6 @@ mod tests {
             #[cfg(feature = "http3")]
             (
                 Method::GET,
-                http::Version::HTTP_11,
                 Version::HTTP_3,
                 http::Version::HTTP_3,
                 upgrade::Protocol::WEBSOCKET,
@@ -710,7 +741,6 @@ mod tests {
             #[cfg(feature = "http2")]
             (
                 Method::POST,
-                http::Version::HTTP_10,
                 Version::HTTP_2,
                 http::Version::HTTP_2,
                 upgrade::Protocol::from_static("custom"),
@@ -720,7 +750,6 @@ mod tests {
             let mut request = http::Request::builder()
                 .method(method.clone())
                 .uri("https://localhost/chat")
-                .version(orig_version)
                 .header(http::header::ORIGIN, "https://localhost")
                 .header(UPGRADE, protocol.as_str())
                 .header(CONNECTION, "upgrade, x-hop")
@@ -780,7 +809,7 @@ mod tests {
 
             state.restore_unsent(&mut request);
             assert_eq!(request.method(), method);
-            assert_eq!(request.version(), orig_version);
+            assert_eq!(request.version(), http::Version::HTTP_11);
             #[cfg(feature = "http2")]
             assert!(request.extensions().get::<http2::ext::Protocol>().is_none());
             #[cfg(feature = "http3")]

@@ -52,6 +52,29 @@ async fn http_upgrade() {
     assert_eq!(buf, b"bar=foo");
 }
 
+#[tokio::test]
+async fn adaptive_upgrade_rejects_http10_before_connecting() {
+    use http::header::{CONNECTION, UPGRADE};
+    use wreq::upgrade::Upgrade;
+
+    let mut server = server::http(|_| async { http::Response::default() });
+    let client = Client::builder_tokio().no_proxy().build().unwrap();
+    let error = client
+        .get(format!("http://{}/chat", server.addr()))
+        .version(http::Version::HTTP_10)
+        .header(CONNECTION, "upgrade")
+        .header(UPGRADE, "chat")
+        .upgrade(Upgrade::adaptive("chat"))
+        .send()
+        .await
+        .unwrap_err();
+    assert!(
+        format!("{error:?}").contains("UserUnsupportedVersion"),
+        "{error:?}"
+    );
+    assert!(server.events().is_empty());
+}
+
 #[cfg(feature = "http2")]
 #[tokio::test]
 async fn adaptive_and_extended_connect_custom_protocol() {

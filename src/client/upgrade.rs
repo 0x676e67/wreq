@@ -283,10 +283,10 @@ impl Upgrade {
 
     /// Reuses an established HTTP/2 or HTTP/3 connection for Extended CONNECT when possible.
     ///
-    /// Prepare the HTTP/1 handshake with `Connection: upgrade`, an `Upgrade` header naming
+    /// Prepare the HTTP/1.1 handshake with `Connection: upgrade`, an `Upgrade` header naming
     /// `protocol`, and any other headers the protocol requires. If no suitable connection is
     /// available or the body is not known to be empty, the client sends that request on a
-    /// dedicated HTTP/1 connection.
+    /// dedicated HTTP/1.1 connection. Requests that specify HTTP/1.0 fail before connecting.
     ///
     /// If the connection supports `protocol` and the peer enabled Extended CONNECT, the client
     /// rewrites the request to `CONNECT` with `:protocol`. It strips `Connection`, the headers
@@ -364,20 +364,16 @@ impl Upgrade {
                 }
                 Ok(true)
             }
-            Kind::Adaptive(_) => {
-                let allowed = request_version.map_or(
-                    matches!(
-                        wire_version,
-                        http::Version::HTTP_10 | http::Version::HTTP_11
-                    ),
-                    |version| version.is_http1() || version == Version::AUTO,
-                );
-                if !allowed {
-                    warn!("HTTP/1 upgrade cannot be combined with a non-HTTP/1 request version");
-                    return Err(error::Error::from_kind(ErrorKind::UserUnsupportedVersion));
+            Kind::Adaptive(_) => match request_version.unwrap_or(wire_version.into()) {
+                Version::AUTO | Version::HTTP_11 => Ok(true),
+                Version::HTTP_10 if *method == Method::CONNECT => Err(error::Error::from_kind(
+                    ErrorKind::UserUnsupportedRequestMethod,
+                )),
+                _ => {
+                    warn!("adaptive upgrade requires automatic version selection or HTTP/1.1");
+                    Err(error::Error::from_kind(ErrorKind::UserUnsupportedVersion))
                 }
-                Ok(true)
-            }
+            },
             Kind::ExtendedConnect(_) => {
                 if *method != Method::CONNECT {
                     warn!("extended CONNECT requires the CONNECT method");
