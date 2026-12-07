@@ -1004,9 +1004,9 @@ impl ClientBuilder {
     /// request routed to an `http://` or `https://` proxy, including one from the environment,
     /// fails; use a `quic://` proxy, a SOCKS5 proxy with the `socks` feature, or
     /// [`no_proxy`](Self::no_proxy). An explicit HTTP/1 or HTTP/2 request
-    /// [`version`](RequestBuilder::version) overrides this setting. A WebSocket handshake without
-    /// an explicit version uses an established HTTP/3 connection whose peer enabled extended
-    /// CONNECT, otherwise a dedicated HTTP/1.1 connection.
+    /// [`version`](RequestBuilder::version) overrides this setting. By default, a WebSocket
+    /// handshake reuses an established HTTP/3 connection if the peer enabled Extended CONNECT.
+    /// Otherwise, or with [`upgrade::Upgrade::http1()`], it opens a dedicated HTTP/1.1 connection.
     #[inline]
     #[cfg(feature = "http3")]
     #[cfg_attr(docsrs, doc(cfg(feature = "http3")))]

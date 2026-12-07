@@ -45,6 +45,9 @@ pub struct WebSocketRequestBuilder {
 
 impl WebSocketRequestBuilder {
     /// Creates a new WebSocket request builder.
+    ///
+    /// If `inner` specifies [`Upgrade::http1()`], the handshake uses a new, unpooled
+    /// HTTP/1.1 connection unless the request explicitly selects HTTP/2 or HTTP/3.
     pub fn new(inner: RequestBuilder) -> Self {
         Self {
             inner,
@@ -71,12 +74,14 @@ impl WebSocketRequestBuilder {
     ///
     /// # Default
     ///
-    /// - Uses the Extended CONNECT Protocol ([RFC 8441], [RFC 9220]) on an established pooled
-    ///   HTTP/2 or HTTP/3 connection opened by requests to the same origin with the same options
-    ///   and no explicit version, if its server enabled it; the WebSocket then holds a stream on
-    ///   that shared connection
-    /// - Otherwise sends the RFC 6455 upgrade on a new HTTP/1.1 connection that is never pooled; no
-    ///   HTTP/2 or HTTP/3 connection is opened for the handshake
+    /// [`Upgrade::http1()`] on the request selects a dedicated HTTP/1.1 connection.
+    /// Otherwise the handshake can reuse a pooled HTTP/2 or HTTP/3 connection opened
+    /// for the same origin with the same options and no explicit version. If the peer
+    /// enabled Extended CONNECT ([RFC 8441], [RFC 9220]), the WebSocket holds a stream
+    /// on that connection.
+    ///
+    /// If no suitable connection exists, the client sends the RFC 6455 upgrade on a new,
+    /// unpooled HTTP/1.1 connection. The handshake never opens a new HTTP/2 or HTTP/3 connection.
     ///
     /// A WebSocket on a shared connection counts toward the server's concurrent stream limit and
     /// shares the connection flow-control window, so many open or unread WebSockets can delay
@@ -87,8 +92,8 @@ impl WebSocketRequestBuilder {
     /// # HTTP/1.1
     ///
     /// - Always uses the standard `Upgrade: websocket` mechanism (RFC 6455) over HTTP/1.1
-    /// - The handshake can reuse an idle connection. A successful upgrade takes that connection out
-    ///   of the pool.
+    /// - The handshake can reuse an idle connection unless [`Upgrade::http1()`] was set on the
+    ///   request. A successful upgrade takes a reused connection out of the pool.
     ///
     /// # HTTP/2 and HTTP/3
     ///
@@ -483,13 +488,14 @@ impl WebSocketRequestBuilder {
                 );
 
                 *request.method_mut() = Method::GET;
-                if version.is_none() {
-                    // The default route reuses an established HTTP/2 or HTTP/3 connection whose
-                    // peer enabled extended CONNECT, otherwise opens a dedicated HTTP/1.1 socket.
-                    *request.upgrade_mut() = Some(Upgrade::adaptive(Protocol::WEBSOCKET));
-                } else {
+                if version.is_some() {
                     *request.version_mut() = Some(Version::HTTP_11);
-                    *request.upgrade_mut() = None;
+                }
+                let upgrade = request.upgrade_mut();
+                if *upgrade != Some(Upgrade::http1()) {
+                    *upgrade = version
+                        .is_none()
+                        .then(|| Upgrade::adaptive(Protocol::WEBSOCKET));
                 }
                 Some(nonce)
             }
