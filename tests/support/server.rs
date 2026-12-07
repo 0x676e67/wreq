@@ -85,10 +85,10 @@ pub fn tls_acceptor_with_alpn(
 
     let mut acceptor = SslAcceptor::mozilla_intermediate_v5(SslMethod::tls()).unwrap();
     acceptor
-        .set_certificate(&X509::from_der(include_bytes!("server.cert")).unwrap())
+        .set_certificate(&X509::from_der(include_bytes!("localhost.cert")).unwrap())
         .unwrap();
     acceptor
-        .set_private_key(&PKey::private_key_from_der(include_bytes!("server.key")).unwrap())
+        .set_private_key(&PKey::private_key_from_der(include_bytes!("localhost.key")).unwrap())
         .unwrap();
     acceptor.check_private_key().unwrap();
     acceptor.set_alpn_select_callback(move |_, offered| {

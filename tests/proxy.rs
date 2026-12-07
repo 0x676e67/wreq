@@ -357,7 +357,10 @@ async fn http_proxy() {
 async fn https_forward_proxy_negotiates_required_http2() {
     use std::time::Duration;
 
+    use wreq::tls::trust::CertStore;
+
     const TARGET: &str = "http://origin.invalid/resource";
+    let ca = include_bytes!("support/localhost-ca.cert").as_slice();
 
     for client_h2 in [true, false] {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -391,7 +394,7 @@ async fn https_forward_proxy_negotiates_required_http2() {
 
         let builder = Client::builder_tokio()
             .proxy(proxy)
-            .tls_cert_verification(false)
+            .tls_cert_store(CertStore::from_der_certs([ca]).unwrap())
             .timeout(Duration::from_secs(5));
         let client = if client_h2 {
             builder.http2_only()
