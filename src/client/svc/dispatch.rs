@@ -227,7 +227,7 @@ where
         cx: &mut Context<'_>,
     ) -> Step<Self::State, Self::Output> {
         let key = match &self.prepared.plan {
-            upgrade::Plan::Pooled { key, .. } => Some(key),
+            upgrade::Plan::Standard { key, .. } => key.as_ref(),
             upgrade::Plan::Dedicated => None,
             upgrade::Plan::Adaptive { key, protocol } => {
                 // RFC 8441 §3 and RFC 9220 §3: only reuse a sender with Extended CONNECT enabled.
@@ -298,7 +298,7 @@ fn reconcile(
     upgrade: &mut upgrade::State,
 ) -> Result<(), error::Error> {
     let version = pooled.version();
-    plan.reconcile(request, upgrade, version, pooled.extended_connect())
+    plan.reconcile(request, upgrade, version, || pooled.extended_connect())
         .map_err(|error| error.with_connect_info(pooled.connected().clone()))?;
 
     let multiplexed = version != Version::HTTP_11;

@@ -80,8 +80,9 @@ impl Client {
     ) -> crate::Result<Self> {
         let connector = conn::Connect::new(runtime.clone(), conn_config, &config)?;
         let proto = proto::Builder::new(runtime.clone(), &config);
+        let pool = pool::Pool::new(connector, runtime, pool_config, proto);
         Ok(Self {
-            pool: pool::Pool::new(connector, runtime, pool_config, proto),
+            pool,
             version: RequestConfig::new(version),
             config: RequestConfig::new(config),
             #[cfg(feature = "cookies")]
@@ -120,7 +121,12 @@ where
     }
 
     fn call(&mut self, mut request: http::Request<Body>) -> Self::Future {
-        let dispatch = match Prepared::prepare(&mut request, &self.version, &self.config) {
+        let dispatch = match Prepared::prepare(
+            &mut request,
+            &self.version,
+            &self.config,
+            self.pool.is_enabled(),
+        ) {
             Ok(prepared) => Dispatch {
                 #[cfg(feature = "cookies")]
                 cookie_store: self.cookie_store.fetch(request.extensions()).cloned(),
@@ -263,11 +269,55 @@ mod tests {
     }
 
     #[test]
+    fn disabled_pool_skips_keys_without_losing_extended_connect() {
+        let config = RequestConfig::new(ConnectConfig::default());
+        let prepare = |method: Method, upgrade: Option<upgrade::Upgrade>, version: Version| {
+            let mut request = http::Request::builder()
+                .method(method)
+                .uri("https://localhost/")
+                .extension(RequestConfig::<upgrade::Upgrade>::new(upgrade))
+                .body(Body::default())
+                .unwrap();
+            Prepared::prepare(&mut request, &RequestConfig::new(version), &config, false)
+                .unwrap()
+                .plan
+        };
+        assert!(matches!(
+            prepare(Method::GET, None, Version::AUTO),
+            Plan::Standard {
+                key: None,
+                protocol: None
+            }
+        ));
+        assert!(matches!(
+            prepare(
+                Method::GET,
+                Some(upgrade::Upgrade::adaptive("chat")),
+                Version::AUTO
+            ),
+            Plan::Dedicated
+        ));
+        #[cfg(any(feature = "http2", feature = "http3"))]
+        for version in [
+            #[cfg(feature = "http2")]
+            Version::HTTP_2,
+            #[cfg(feature = "http3")]
+            Version::HTTP_3,
+        ] {
+            let upgrade = upgrade::Upgrade::extended_connect(upgrade::Protocol::WEBSOCKET);
+            assert!(matches!(
+                prepare(Method::CONNECT, Some(upgrade), version),
+                Plan::Standard { key: None, protocol: Some(protocol) } if protocol == upgrade::Protocol::WEBSOCKET
+            ));
+        }
+    }
+
+    #[test]
     fn entry_checks_reject_requests_and_strip_userinfo_before_keying() {
         let connect_config = RequestConfig::new(ConnectConfig::default());
         let auto = RequestConfig::default();
         let prepare = |mut request: http::Request<Body>| {
-            Prepared::prepare(&mut request, &auto, &connect_config)
+            Prepared::prepare(&mut request, &auto, &connect_config, true)
                 .map(|prepared| (request, prepared))
         };
         for (method, version, uri, kind) in [
@@ -306,8 +356,8 @@ mod tests {
             |uri| prepare(http::Request::get(uri).body(Body::default()).unwrap()).unwrap();
         let (_, plain) = prepare_uri("http://localhost/");
         let (userinfo_req, userinfo) = prepare_uri("http://user:pw@localhost/");
-        let Plan::Pooled {
-            key,
+        let Plan::Standard {
+            key: Some(key),
             protocol: None,
         } = plain.plan
         else {
@@ -315,7 +365,7 @@ mod tests {
         };
         assert_eq!(userinfo_req.uri(), "http://localhost/");
         assert!(
-            matches!(userinfo.plan, Plan::Pooled { key: other, protocol: None } if other == key)
+            matches!(userinfo.plan, Plan::Standard { key: Some(other), protocol: None } if other == key)
         );
 
         let prepare_upgrade = |method: Method,
@@ -336,7 +386,7 @@ mod tests {
                 .body(Body::default())
                 .unwrap();
             let version = RequestConfig::new(client_version);
-            Prepared::prepare(&mut request, &version, &connect_config)
+            Prepared::prepare(&mut request, &version, &connect_config, true)
         };
 
         #[cfg(feature = "http2")]
@@ -356,7 +406,7 @@ mod tests {
         assert!(matches!(adaptive.plan, Plan::Dedicated));
         #[cfg(feature = "http2")]
         {
-            let Plan::Pooled { key, .. } = plain_https.plan else {
+            let Plan::Standard { key: Some(key), .. } = plain_https.plan else {
                 panic!("ordinary HTTPS requests must use the pool");
             };
             assert!(matches!(adaptive.plan, Plan::Adaptive { key: probe, .. } if probe == key));
@@ -425,7 +475,7 @@ mod tests {
                 .body(Body::default())
                 .unwrap();
             assert_eq!(
-                Prepared::prepare(&mut request, &auto, &connect_config)
+                Prepared::prepare(&mut request, &auto, &connect_config, true)
                     .err()
                     .unwrap()
                     .to_string(),
@@ -501,8 +551,8 @@ mod tests {
                 .uri("http://localhost/upload?part=1")
                 .body(Body::from("payload"))
                 .unwrap();
-            let prepared = Prepared::prepare(&mut request, &auto, &connect_config).unwrap();
-            assert!(matches!(prepared.plan, Plan::Pooled { .. }));
+            let prepared = Prepared::prepare(&mut request, &auto, &connect_config, true).unwrap();
+            assert!(matches!(prepared.plan, Plan::Standard { key: Some(_), .. }));
 
             let mut retry = Retry::new(request, |mut request: http::Request<Body>| {
                 calls += 1;
@@ -771,7 +821,8 @@ mod tests {
                 .uri("https://localhost/chat")
                 .header(http::header::ORIGIN, "https://localhost")
                 .header(UPGRADE, protocol.as_str())
-                .header(CONNECTION, "upgrade, x-hop")
+                .header(CONNECTION, "Upgrade")
+                .header(CONNECTION, " X-Hop, coOkie, ")
                 .header("x-hop", "hop-value")
                 .header(SEC_WEBSOCKET_KEY, "nonce")
                 .header("x-keep", "1")
@@ -787,16 +838,25 @@ mod tests {
             }
             let original = request.headers().clone();
             let version = RequestConfig::new(client_version);
-            let prepared = Prepared::prepare(&mut request, &version, &connect_config).unwrap();
+            let prepared =
+                Prepared::prepare(&mut request, &version, &connect_config, true).unwrap();
             let Plan::Adaptive {
                 protocol: probe, ..
-            } = prepared.plan
+            } = &prepared.plan
             else {
                 panic!("empty upgrade requests must probe the multiplexed pool");
             };
-            let state = upgrade::State::adapt(&mut request, target_version, &probe).unwrap();
+            let mut state = upgrade::State::adapt(&mut request, target_version, probe).unwrap();
 
             assert!(state.is_extended_connect());
+            #[cfg(feature = "cookies")]
+            assert!(state.strips_cookie());
+            prepared
+                .plan
+                .reconcile(&mut request, &mut state, target_version, || {
+                    panic!("adaptive checkout already verified the peer's SETTINGS")
+                })
+                .unwrap();
             assert_eq!(request.method(), Method::CONNECT);
             assert_eq!(request.version(), target_version);
             assert!(request.headers().capacity() <= original.capacity());
@@ -859,7 +919,7 @@ mod tests {
                 )))
                 .body(body)
                 .unwrap();
-            let prepared = Prepared::prepare(&mut request, &auto, &connect_config).unwrap();
+            let prepared = Prepared::prepare(&mut request, &auto, &connect_config, true).unwrap();
             assert!(matches!(prepared.plan, Plan::Dedicated));
         }
 
@@ -879,7 +939,7 @@ mod tests {
                 .body(body)
                 .unwrap();
             assert_eq!(
-                Prepared::prepare(&mut request, &auto, &connect_config)
+                Prepared::prepare(&mut request, &auto, &connect_config, true)
                     .err()
                     .unwrap()
                     .to_string(),
@@ -894,12 +954,12 @@ mod tests {
                 .extension(http2::ext::Protocol::from_static("websocket"))
                 .body(Body::default())
                 .unwrap();
-            let prepared = Prepared::prepare(&mut get, &auto, &connect_config).unwrap();
+            let prepared = Prepared::prepare(&mut get, &auto, &connect_config, true).unwrap();
             let mut state = upgrade::State::none();
             assert_eq!(
                 prepared
                     .plan
-                    .reconcile(&mut get, &mut state, http::Version::HTTP_11, Some(false))
+                    .reconcile(&mut get, &mut state, http::Version::HTTP_11, || Some(false))
                     .unwrap_err()
                     .to_string(),
                 "client error (UserUnsupportedVersion): extended CONNECT protocol does not match the connection's HTTP version"
@@ -907,7 +967,7 @@ mod tests {
             assert_eq!(
                 prepared
                     .plan
-                    .reconcile(&mut get, &mut state, http::Version::HTTP_2, Some(false))
+                    .reconcile(&mut get, &mut state, http::Version::HTTP_2, || Some(false))
                     .unwrap_err()
                     .to_string(),
                 "client error (UserUnsupportedRequestMethod)"
@@ -923,7 +983,7 @@ mod tests {
                         &mut connect_with_body,
                         &mut state,
                         http::Version::HTTP_2,
-                        Some(false)
+                        || Some(false)
                     )
                     .unwrap_err()
                     .to_string(),

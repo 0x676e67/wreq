@@ -1,7 +1,6 @@
 //! Request validation, upgrade planning, and pool key freezing before dispatch.
 
 use http::Method;
-use http_body::Body as _;
 
 use super::super::{
     error::{self, ErrorKind},
@@ -28,6 +27,7 @@ impl Prepared {
         request: &mut http::Request<Body>,
         version: &RequestConfig<Version>,
         config: &RequestConfig<ConnectConfig>,
+        pool_enabled: bool,
     ) -> Result<Self, error::Error> {
         // Reject unsupported wire versions and HTTP/1.0 CONNECT (RFC 9110 §9.3.6):
         // https://www.rfc-editor.org/rfc/rfc9110#section-9.3.6
@@ -121,9 +121,6 @@ impl Prepared {
                 .with_context("HTTP/3 requires an https URI"));
         }
 
-        // Snapshot body emptiness before dispatch; Extended CONNECT only accepts empty bodies.
-        let empty_body = request.body().is_end_stream();
-
         // Sync the wire version for explicit HTTP/1 or Auto overrides before dispatch;
         // multiplexed connections overwrite it in `dispatch::reconcile`.
         match requested {
@@ -142,8 +139,17 @@ impl Prepared {
             .remove(request.extensions_mut())
             .unwrap_or_default()
             .with_base(config.as_ref());
-        let request = conn::Request::new(origin, version, config);
-        let plan = upgrade::Plan::new(upgrade, &request, probe, is_https, empty_body)?;
-        Ok(Self { request, plan })
+        let target = conn::Request::new(origin, version, config);
+        let plan = upgrade::Plan::new(
+            upgrade,
+            &target,
+            pool_enabled.then_some(probe),
+            is_https,
+            request.body(),
+        )?;
+        Ok(Self {
+            request: target,
+            plan,
+        })
     }
 }

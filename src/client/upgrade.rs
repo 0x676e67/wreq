@@ -12,7 +12,7 @@ use std::{
 };
 
 use http::{
-    HeaderMap, HeaderName, Method,
+    HeaderMap, Method,
     header::{CONNECTION, SEC_WEBSOCKET_KEY, UPGRADE},
 };
 use http_body::Body as HttpBody;
@@ -57,8 +57,9 @@ enum Kind {
 
 /// Connection selection and upgrade protocol shared by all attempts.
 pub(super) enum Plan {
-    Pooled {
-        key: reuse::Key,
+    /// Normal checkout, with no key when the client disables pooling.
+    Standard {
+        key: Option<reuse::Key>,
         protocol: Option<Protocol>,
     },
     Dedicated,
@@ -420,16 +421,17 @@ impl Plan {
     pub(super) fn new(
         upgrade: Option<Upgrade>,
         request: &conn::Request<ConnectConfig>,
-        probe: Version,
+        pool_version: Option<Version>,
         is_https: bool,
-        empty_body: bool,
+        body: &crate::Body,
     ) -> Result<Self, error::Error> {
         let version = request.version();
         let protocol = match upgrade.map(|upgrade| upgrade.0) {
             None => None,
             Some(Kind::Http1) => return Ok(Self::Dedicated),
             Some(Kind::ExtendedConnect(proto)) => {
-                empty_body.ok_or_else(extended_connect_body_unsupported)?;
+                body.is_end_stream()
+                    .ok_or_else(extended_connect_body_unsupported)?;
                 let supported = match version {
                     #[cfg(feature = "http2")]
                     Version::AUTO | Version::HTTP_2 => true,
@@ -448,17 +450,19 @@ impl Plan {
                 Some(proto)
             }
             Some(Kind::Adaptive(proto)) => {
-                let can_probe = empty_body
-                    && match probe {
-                        #[cfg(feature = "http2")]
-                        Version::AUTO | Version::HTTP_2 => true,
-                        #[cfg(feature = "http3")]
-                        Version::HTTP_3 => is_https && proto.to_http3().is_ok(),
-                        _ => false,
-                    };
+                let Some(probe) = pool_version else {
+                    return Ok(Self::Dedicated);
+                };
+                let can_probe = match probe {
+                    #[cfg(feature = "http2")]
+                    Version::AUTO | Version::HTTP_2 => true,
+                    #[cfg(feature = "http3")]
+                    Version::HTTP_3 => is_https && proto.to_http3().is_ok(),
+                    _ => false,
+                };
                 #[cfg(not(feature = "http3"))]
                 let _ = is_https;
-                return Ok(if can_probe {
+                return Ok(if can_probe && body.is_end_stream() {
                     Self::Adaptive {
                         key: request.reuse_key(probe),
                         protocol: proto,
@@ -468,8 +472,8 @@ impl Plan {
                 });
             }
         };
-        Ok(Self::Pooled {
-            key: request.reuse_key(version),
+        Ok(Self::Standard {
+            key: pool_version.map(|version| request.reuse_key(version)),
             protocol,
         })
     }
@@ -482,12 +486,12 @@ impl Plan {
         request: &mut http::Request<B>,
         state: &mut State,
         version: http::Version,
-        extended_connect: Option<bool>,
+        extended_connect: impl FnOnce() -> Option<bool>,
     ) -> Result<(), error::Error> {
         if matches!(state, State::Adaptive(_)) {
             return Ok(());
         }
-        let next = if let Self::Pooled {
+        let next = if let Self::Standard {
             protocol: Some(protocol),
             ..
         } = self
@@ -499,7 +503,7 @@ impl Plan {
         } else {
             return Ok(());
         };
-        if extended_connect == Some(false) {
+        if extended_connect() == Some(false) {
             return Err(unsupported_version("peer did not enable extended CONNECT"));
         }
         *state = next;
@@ -548,11 +552,12 @@ impl State {
     }
 
     /// Returns whether an adaptive rewrite stripped `Cookie` via a `Connection` option.
-    #[cfg(feature = "cookies")]
     #[inline]
     #[must_use]
+    #[cfg(feature = "cookies")]
     pub(super) fn strips_cookie(&self) -> bool {
-        matches!(self, Self::Adaptive(orig) if is_connection_option(&orig.headers, &http::header::COOKIE))
+        matches!(self, Self::Adaptive(orig) if connection_options(&orig.headers)
+            .any(|token| token.eq_ignore_ascii_case("cookie")))
     }
 
     /// Restores or clears upgrade mutations before retrying an unsent request.
@@ -587,12 +592,18 @@ impl State {
 /// [RFC 8441 §5]: https://www.rfc-editor.org/rfc/rfc8441#section-5
 fn without_upgrade_headers(headers: &HeaderMap, protocol: &Protocol) -> HeaderMap {
     let strip_ws_key = *protocol == Protocol::WEBSOCKET;
+    // Parse once per handshake. The usual `Connection: Upgrade` leaves the vector empty.
+    let options: Vec<_> = connection_options(headers)
+        .filter(|token| !token.is_empty() && !token.eq_ignore_ascii_case("upgrade"))
+        .collect();
     let mut filtered = HeaderMap::with_capacity(headers.keys_len());
     for (name, value) in headers {
         if name != UPGRADE
             && name != CONNECTION
             && !(strip_ws_key && name == SEC_WEBSOCKET_KEY)
-            && !is_connection_option(headers, name)
+            && !options
+                .iter()
+                .any(|token| name.as_str().eq_ignore_ascii_case(token))
         {
             filtered.append(name, value.clone());
         }
@@ -600,16 +611,15 @@ fn without_upgrade_headers(headers: &HeaderMap, protocol: &Protocol) -> HeaderMa
     filtered
 }
 
-/// Returns whether `name` is nominated as a hop-by-hop field in any `Connection` header
+/// Iterates the hop-by-hop field names in all `Connection` headers
 /// ([RFC 9110 §7.6.1](https://www.rfc-editor.org/rfc/rfc9110#section-7.6.1)).
-fn is_connection_option(headers: &HeaderMap, name: &HeaderName) -> bool {
-    headers.get_all(CONNECTION).iter().any(|value| {
-        value.to_str().is_ok_and(|tokens| {
-            tokens
-                .split(',')
-                .any(|token| token.trim().eq_ignore_ascii_case(name.as_str()))
-        })
-    })
+fn connection_options(headers: &HeaderMap) -> impl Iterator<Item = &str> {
+    headers
+        .get_all(CONNECTION)
+        .into_iter()
+        .filter_map(|value| value.to_str().ok())
+        .flat_map(|tokens| tokens.split(','))
+        .map(str::trim)
 }
 
 /// Validates protocol markers provided directly through request extensions.
