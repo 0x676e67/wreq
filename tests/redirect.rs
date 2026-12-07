@@ -84,6 +84,14 @@ async fn test_redirect_307_and_308_tries_to_get_again() {
     }
 }
 
+fn assert_plain_request<B>(req: &http::Request<B>, method: http::Method) {
+    assert_eq!(req.method(), method);
+    assert!(req.extensions().get::<hyper::ext::Protocol>().is_none());
+    assert!(!req.headers().contains_key(header::UPGRADE));
+    assert!(!req.headers().contains_key(header::CONNECTION));
+    assert!(!req.headers().contains_key("x-hop"));
+}
+
 #[tokio::test]
 async fn test_redirect_adaptive_upgrade() {
     use http::{Method, Version};
@@ -95,11 +103,7 @@ async fn test_redirect_adaptive_upgrade() {
             let (code, next) = match req.uri().path() {
                 "/warm" => return response.body(Body::default()),
                 "/dst" => {
-                    assert_eq!(req.method(), Method::GET);
-                    assert!(req.extensions().get::<hyper::ext::Protocol>().is_none());
-                    assert!(!req.headers().contains_key(header::UPGRADE));
-                    assert!(!req.headers().contains_key(header::CONNECTION));
-                    assert!(!req.headers().contains_key("x-hop"));
+                    assert_plain_request(&req, Method::GET);
                     assert_eq!(req.headers()["x-keep"], "1");
                     let body = req.into_body().collect().await.unwrap().to_bytes();
                     assert!(body.is_empty());
@@ -170,8 +174,7 @@ async fn test_redirect_extended_connect() {
     // This origin has no warm connection. The next hop falls back to a real POST.
     let fallback = server::http(|req| async move {
         if req.uri().path() == "/dst" {
-            assert_eq!(req.method(), Method::GET);
-            assert!(!req.headers().contains_key("x-hop"));
+            assert_plain_request(&req, Method::GET);
             return http::Response::default();
         }
         assert_eq!(req.version(), http::Version::HTTP_11);
@@ -202,11 +205,7 @@ async fn test_redirect_extended_connect() {
                 } else {
                     Method::GET
                 };
-                assert_eq!(req.method(), expected);
-                assert!(protocol.is_none());
-                assert!(!req.headers().contains_key(header::UPGRADE));
-                assert!(!req.headers().contains_key(header::CONNECTION));
-                assert!(!req.headers().contains_key("x-hop"));
+                assert_plain_request(&req, expected);
                 http::Response::builder()
             } else {
                 assert_eq!(req.method(), Method::CONNECT, "{path}");

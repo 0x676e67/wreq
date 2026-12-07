@@ -22,12 +22,12 @@ use super::{
         error::{self, ErrorKind},
         pool, upgrade,
     },
-    prepare::Prepared,
     retry::{Attempt, AttemptOutcome, Retryable, Step},
 };
 use crate::{
     Body,
-    conn::{Conn, Unnameable},
+    config::ConnectConfig,
+    conn::{self, Conn, Unnameable},
     ext::UriExt,
     reuse,
     rt::{Executor, Timer},
@@ -38,7 +38,8 @@ pub(in crate::client) struct Dispatch<C, R> {
     pub(super) pool: pool::Pool<reuse::Key, C, R>,
     #[cfg(feature = "cookies")]
     pub(super) cookie_store: Option<Arc<dyn CookieStore>>,
-    pub(super) prepared: Prepared,
+    pub(super) target: conn::Request<ConnectConfig>,
+    pub(super) plan: upgrade::Plan,
 }
 
 /// Per-attempt dispatch state owned by [`super::retry::Retry`] while [`Dispatch`] is in flight.
@@ -90,7 +91,7 @@ where
         uri: &Uri,
         cx: &mut Context<'_>,
     ) -> Step<SendState, Response<Incoming>> {
-        if let Err(error) = reconcile(&mut request, &pooled, &self.prepared.plan, &mut upgrade) {
+        if let Err(error) = reconcile(&mut request, &pooled, &self.plan, &mut upgrade) {
             return Step::Ready(AttemptOutcome::Done(Err(error)));
         }
 
@@ -226,7 +227,7 @@ where
         uri: &Uri,
         cx: &mut Context<'_>,
     ) -> Step<Self::State, Self::Output> {
-        let key = match &self.prepared.plan {
+        let key = match &self.plan {
             upgrade::Plan::Standard { key, .. } => key.as_ref(),
             upgrade::Plan::Dedicated => None,
             upgrade::Plan::Adaptive { key, protocol } => {
@@ -240,7 +241,7 @@ where
                 None
             }
         };
-        let mut future = self.pool.checkout(key, &self.prepared.request);
+        let mut future = self.pool.checkout(key, &self.target);
         match Pin::new(&mut future).poll(cx) {
             Poll::Pending => Step::Pending(SendState::Checkout(Box::new((future, request)))),
             Poll::Ready(result) => {

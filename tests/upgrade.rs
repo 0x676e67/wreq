@@ -5,6 +5,71 @@ use support::server;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use wreq::Client;
 
+async fn reply(upgrade: hyper::upgrade::OnUpgrade, expected: &[u8], reply: &[u8]) {
+    let mut io = hyper_util::rt::TokioIo::new(upgrade.await.unwrap());
+    let mut buf = vec![0; expected.len()];
+    io.read_exact(&mut buf).await.unwrap();
+    assert_eq!(buf, expected);
+    io.write_all(reply).await.unwrap();
+}
+
+async fn assert_exchange(response: wreq::Response, message: &[u8], expected: &[u8]) {
+    let mut io = response.upgrade().await.unwrap();
+    io.write_all(message).await.unwrap();
+    let mut buf = Vec::new();
+    io.read_to_end(&mut buf).await.unwrap();
+    assert_eq!(buf, expected);
+}
+
+#[cfg(any(feature = "http2", feature = "ws"))]
+fn count_connections(server: &mut server::Server) -> impl FnMut() -> usize + '_ {
+    let mut accepted = 0;
+    move || {
+        // events() drains the queue, so keep the total across assertions.
+        accepted += server
+            .events()
+            .into_iter()
+            .filter(|event| matches!(event, server::Event::ConnectionAccepted))
+            .count();
+        accepted
+    }
+}
+
+#[cfg(feature = "ws")]
+fn websocket_handshake(key: &http::HeaderValue) -> http::Response<wreq::Body> {
+    use http::header::{CONNECTION, SEC_WEBSOCKET_ACCEPT, UPGRADE};
+    use tokio_tungstenite::tungstenite::handshake::derive_accept_key;
+
+    http::Response::builder()
+        .status(http::StatusCode::SWITCHING_PROTOCOLS)
+        .header(UPGRADE, "websocket")
+        .header(CONNECTION, "upgrade")
+        .header(SEC_WEBSOCKET_ACCEPT, derive_accept_key(key.as_bytes()))
+        .body(wreq::Body::default())
+        .unwrap()
+}
+
+#[cfg(all(feature = "ws", any(feature = "http2", feature = "http3")))]
+async fn echo_websocket(io: impl tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin) {
+    use futures_util::{SinkExt, StreamExt};
+    use tokio_tungstenite::{WebSocketStream, tungstenite::protocol::Role};
+
+    let mut ws = WebSocketStream::from_raw_socket(io, Role::Server, None).await;
+    while let Some(Ok(message)) = ws.next().await {
+        if message.is_text() && ws.send(message).await.is_err() {
+            break;
+        }
+    }
+}
+
+#[cfg(all(feature = "ws", any(feature = "http2", feature = "http3")))]
+async fn assert_ws_ping(ws: &mut wreq::ws::WebSocket) {
+    use wreq::ws::message::Message;
+
+    ws.send(Message::text("ping")).await.unwrap();
+    assert_eq!(ws.recv().await.unwrap().unwrap(), Message::text("ping"));
+}
+
 #[tokio::test]
 async fn http_upgrade() {
     let server = server::http(move |req| {
@@ -12,15 +77,7 @@ async fn http_upgrade() {
         assert_eq!(req.headers()["connection"], "upgrade");
         assert_eq!(req.headers()["upgrade"], "foobar");
 
-        tokio::spawn(async move {
-            let mut upgraded = hyper_util::rt::TokioIo::new(hyper::upgrade::on(req).await.unwrap());
-
-            let mut buf = vec![0; 7];
-            upgraded.read_exact(&mut buf).await.unwrap();
-            assert_eq!(buf, b"foo=bar");
-
-            upgraded.write_all(b"bar=foo").await.unwrap();
-        });
+        tokio::spawn(reply(hyper::upgrade::on(req), b"foo=bar", b"bar=foo"));
 
         async {
             http::Response::builder()
@@ -43,13 +100,7 @@ async fn http_upgrade() {
         .unwrap();
 
     assert_eq!(res.status(), http::StatusCode::SWITCHING_PROTOCOLS);
-    let mut upgraded = res.upgrade().await.unwrap();
-
-    upgraded.write_all(b"foo=bar").await.unwrap();
-
-    let mut buf = vec![];
-    upgraded.read_to_end(&mut buf).await.unwrap();
-    assert_eq!(buf, b"bar=foo");
+    assert_exchange(res, b"foo=bar", b"bar=foo").await;
 }
 
 #[tokio::test]
@@ -87,10 +138,19 @@ async fn adaptive_and_extended_connect_custom_protocol() {
         header::{CONNECTION, UPGRADE},
     };
     use http_body_util::BodyExt;
-    use support::server::Event;
     use wreq::upgrade::{Protocol, Upgrade};
 
     const PROTO: Protocol = Protocol::from_static("foobar");
+
+    fn stream_body() -> wreq::Body {
+        wreq::Body::wrap(http_body_util::StreamBody::new(futures_util::stream::once(
+            async {
+                Ok::<_, Infallible>(http_body::Frame::data(bytes::Bytes::from_static(
+                    b"stream-body",
+                )))
+            },
+        )))
+    }
 
     for enabled in [true, false] {
         let mut server = server::http_with_config(
@@ -131,12 +191,7 @@ async fn adaptive_and_extended_connect_custom_protocol() {
                     res.headers_mut().insert(UPGRADE, "foobar".parse().unwrap());
                     res.headers_mut()
                         .insert(CONNECTION, "upgrade".parse().unwrap());
-                    tokio::spawn(async move {
-                        let mut io = hyper_util::rt::TokioIo::new(on_upgrade.await.unwrap());
-                        let mut buf = [0; 4];
-                        io.read_exact(&mut buf).await.unwrap();
-                        io.write_all(&buf).await.unwrap();
-                    });
+                    tokio::spawn(reply(on_upgrade, b"ping", b"ping"));
                     return Ok::<_, Infallible>(res);
                 } else {
                     #[cfg(feature = "cookies")]
@@ -145,13 +200,7 @@ async fn adaptive_and_extended_connect_custom_protocol() {
                     return Ok::<_, Infallible>(res);
                 }
                 assert_eq!(req.headers()["x-keep"], "1");
-                tokio::spawn(async move {
-                    let mut io =
-                        hyper_util::rt::TokioIo::new(hyper::upgrade::on(req).await.unwrap());
-                    let mut buf = [0; 4];
-                    io.read_exact(&mut buf).await.unwrap();
-                    io.write_all(&buf).await.unwrap();
-                });
+                tokio::spawn(reply(hyper::upgrade::on(req), b"ping", b"ping"));
                 Ok::<_, Infallible>(res)
             },
             move |b| {
@@ -196,45 +245,25 @@ async fn adaptive_and_extended_connect_custom_protocol() {
                 Version::HTTP_11
             }
         );
-        let accepts = server
-            .events()
-            .into_iter()
-            .filter(|e| matches!(e, Event::ConnectionAccepted))
-            .count();
-        assert_eq!(accepts, if enabled { 1 } else { 2 });
-
-        let mut io = res.upgrade().await.unwrap();
-        io.write_all(b"ping").await.unwrap();
-        let mut buf = Vec::new();
-        io.read_to_end(&mut buf).await.unwrap();
-        assert_eq!(buf, b"ping");
+        let mut accepted = count_connections(&mut server);
+        assert_eq!(accepted(), if enabled { 1 } else { 2 });
+        assert_exchange(res, b"ping", b"ping").await;
 
         // An unknown-length streaming body must stay on HTTP/1 so the body is never dropped.
         if enabled {
-            let stream_body = wreq::Body::wrap(http_body_util::StreamBody::new(
-                futures_util::stream::once(async {
-                    Ok::<_, Infallible>(http_body::Frame::data(bytes::Bytes::from_static(
-                        b"stream-body",
-                    )))
-                }),
-            ));
             let res = client
                 .post(&url)
                 .header(CONNECTION, "upgrade, x-hop")
                 .header(UPGRADE, "foobar")
                 .header("x-hop", "secret")
                 .header("x-keep", "1")
-                .body(stream_body)
+                .body(stream_body())
                 .upgrade(Upgrade::adaptive(PROTO))
                 .send()
                 .await
                 .unwrap();
             assert_eq!(res.version(), Version::HTTP_11);
-            let mut io = res.upgrade().await.unwrap();
-            io.write_all(b"ping").await.unwrap();
-            let mut buf = Vec::new();
-            io.read_to_end(&mut buf).await.unwrap();
-            assert_eq!(buf, b"ping");
+            assert_exchange(res, b"ping", b"ping").await;
         }
 
         let explicit = client
@@ -244,20 +273,16 @@ async fn adaptive_and_extended_connect_custom_protocol() {
             .send()
             .await;
         if enabled {
-            assert_eq!(explicit.unwrap().status(), StatusCode::OK);
+            let response = explicit.unwrap();
+            assert_eq!(response.status(), StatusCode::OK);
+            assert_eq!(response.version(), Version::HTTP_2);
+            assert_exchange(response, b"ping", b"ping").await;
 
             // Explicit HTTP/2 extended CONNECT must reject unknown-length streaming bodies
             // instead of silently dropping them when handing the stream to the tunnel.
-            let stream_body = wreq::Body::wrap(http_body_util::StreamBody::new(
-                futures_util::stream::once(async {
-                    Ok::<_, Infallible>(http_body::Frame::data(bytes::Bytes::from_static(
-                        b"stream-body",
-                    )))
-                }),
-            ));
             let err = client
                 .request(Method::CONNECT, &url)
-                .body(stream_body)
+                .body(stream_body())
                 .upgrade(Upgrade::extended_connect(PROTO))
                 .send()
                 .await
@@ -284,16 +309,7 @@ async fn http2_upgrade() {
             assert_eq!(req.method(), http::Method::CONNECT);
             assert_eq!(req.version(), http::Version::HTTP_2);
 
-            tokio::spawn(async move {
-                let mut upgraded =
-                    hyper_util::rt::TokioIo::new(hyper::upgrade::on(req).await.unwrap());
-
-                let mut buf = vec![0; 7];
-                upgraded.read_exact(&mut buf).await.unwrap();
-                assert_eq!(buf, b"foo=bar");
-
-                upgraded.write_all(b"bar=foo").await.unwrap();
-            });
+            tokio::spawn(reply(hyper::upgrade::on(req), b"foo=bar", b"bar=foo"));
 
             async { Ok::<_, std::convert::Infallible>(http::Response::default()) }
         },
@@ -314,13 +330,7 @@ async fn http2_upgrade() {
 
     assert_eq!(res.status(), http::StatusCode::OK);
     assert_eq!(res.version(), http::Version::HTTP_2);
-    let mut upgraded = res.upgrade().await.unwrap();
-
-    upgraded.write_all(b"foo=bar").await.unwrap();
-
-    let mut buf = vec![];
-    upgraded.read_to_end(&mut buf).await.unwrap();
-    assert_eq!(buf, b"bar=foo");
+    assert_exchange(res, b"foo=bar", b"bar=foo").await;
 }
 
 #[tokio::test]
@@ -382,51 +392,14 @@ async fn connect_target_names_default_port() {
 #[cfg(feature = "ws")]
 #[tokio::test]
 async fn websocket_uses_dedicated_http1_connection() {
-    use std::{
-        convert::Infallible,
-        sync::{
-            Arc,
-            atomic::{AtomicUsize, Ordering},
-        },
-    };
-
-    use http::header::{CONNECTION, SEC_WEBSOCKET_ACCEPT, SEC_WEBSOCKET_KEY, UPGRADE};
-    use tokio_tungstenite::tungstenite::handshake::derive_accept_key;
-
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let addr = listener.local_addr().unwrap();
-    let accepted = Arc::new(AtomicUsize::new(0));
-    tokio::spawn({
-        let accepted = accepted.clone();
-        async move {
-            loop {
-                let (io, _) = listener.accept().await.unwrap();
-                accepted.fetch_add(1, Ordering::SeqCst);
-                tokio::spawn(async move {
-                    let service = hyper::service::service_fn(
-                        |req: http::Request<hyper::body::Incoming>| async move {
-                            let mut res = http::Response::new(wreq::Body::default());
-                            if let Some(key) = req.headers().get(SEC_WEBSOCKET_KEY) {
-                                *res.status_mut() = http::StatusCode::SWITCHING_PROTOCOLS;
-                                let headers = res.headers_mut();
-                                headers.insert(UPGRADE, "websocket".parse().unwrap());
-                                headers.insert(CONNECTION, "upgrade".parse().unwrap());
-                                headers.insert(
-                                    SEC_WEBSOCKET_ACCEPT,
-                                    derive_accept_key(key.as_bytes()).parse().unwrap(),
-                                );
-                            }
-                            Ok::<_, Infallible>(res)
-                        },
-                    );
-                    let _ = hyper::server::conn::http1::Builder::new()
-                        .serve_connection(hyper_util::rt::TokioIo::new(io), service)
-                        .with_upgrades()
-                        .await;
-                });
-            }
+    let mut server = server::http(|req| async move {
+        match req.headers().get(http::header::SEC_WEBSOCKET_KEY) {
+            Some(key) => websocket_handshake(key),
+            None => http::Response::default(),
         }
     });
+    let addr = server.addr();
+    let mut accepted = count_connections(&mut server);
 
     let client = Client::builder_tokio().no_proxy().build().unwrap();
     let get = || {
@@ -436,7 +409,7 @@ async fn websocket_uses_dedicated_http1_connection() {
             .send()
     };
     get().await.unwrap().bytes().await.unwrap();
-    assert_eq!(accepted.load(Ordering::SeqCst), 1);
+    assert_eq!(accepted(), 1);
 
     // The handshake opens its own socket instead of taking the idle keep-alive one.
     let websocket = client
@@ -447,12 +420,12 @@ async fn websocket_uses_dedicated_http1_connection() {
         .into_websocket()
         .await
         .unwrap();
-    assert_eq!(accepted.load(Ordering::SeqCst), 2);
+    assert_eq!(accepted(), 2);
     drop(websocket);
 
     // The idle connection is still pooled, and the WebSocket socket never joined it.
     get().await.unwrap().bytes().await.unwrap();
-    assert_eq!(accepted.load(Ordering::SeqCst), 2);
+    assert_eq!(accepted(), 2);
 
     let request =
         client
@@ -468,12 +441,12 @@ async fn websocket_uses_dedicated_http1_connection() {
         .into_websocket()
         .await
         .unwrap();
-    assert_eq!(accepted.load(Ordering::SeqCst), 2);
+    assert_eq!(accepted(), 2);
     drop(websocket);
 
     // The explicit HTTP/1.1 handshake consumed the idle socket.
     get().await.unwrap().bytes().await.unwrap();
-    assert_eq!(accepted.load(Ordering::SeqCst), 3);
+    assert_eq!(accepted(), 3);
 
     // An explicit dedicated upgrade must leave the idle HTTP/1.1 socket in the pool.
     let request = client
@@ -487,10 +460,10 @@ async fn websocket_uses_dedicated_http1_connection() {
         .into_websocket()
         .await
         .unwrap();
-    assert_eq!(accepted.load(Ordering::SeqCst), 4);
+    assert_eq!(accepted(), 4);
     drop(websocket);
     get().await.unwrap().bytes().await.unwrap();
-    assert_eq!(accepted.load(Ordering::SeqCst), 4);
+    assert_eq!(accepted(), 4);
 }
 
 #[cfg(all(feature = "ws", feature = "http2"))]
@@ -498,26 +471,13 @@ async fn websocket_uses_dedicated_http1_connection() {
 async fn websocket_reuses_established_http2_with_extended_connect() {
     use std::{convert::Infallible, error::Error as _};
 
-    use futures_util::{SinkExt, StreamExt};
     use http::{
         Method,
-        header::{CONNECTION, SEC_WEBSOCKET_ACCEPT, SEC_WEBSOCKET_KEY, UPGRADE},
+        header::{CONNECTION, SEC_WEBSOCKET_KEY, UPGRADE},
     };
-    use support::server::Event;
-    use tokio_tungstenite::{
-        WebSocketStream,
-        tungstenite::{handshake::derive_accept_key, protocol::Role},
-    };
-    use wreq::ws::message::Message;
 
     async fn echo(upgrade: hyper::upgrade::OnUpgrade) {
-        let io = hyper_util::rt::TokioIo::new(upgrade.await.unwrap());
-        let mut ws = WebSocketStream::from_raw_socket(io, Role::Server, None).await;
-        while let Some(Ok(message)) = ws.next().await {
-            if message.is_text() && ws.send(message).await.is_err() {
-                break;
-            }
-        }
+        echo_websocket(hyper_util::rt::TokioIo::new(upgrade.await.unwrap())).await;
     }
 
     for enabled in [true, false] {
@@ -541,12 +501,7 @@ async fn websocket_reuses_established_http2_with_extended_connect() {
                     tokio::spawn(echo(hyper::upgrade::on(&mut req)));
                 } else if let Some(key) = req.headers().get(SEC_WEBSOCKET_KEY) {
                     assert_eq!(req.version(), http::Version::HTTP_11);
-                    *res.status_mut() = http::StatusCode::SWITCHING_PROTOCOLS;
-                    let accept = derive_accept_key(key.as_bytes()).parse().unwrap();
-                    let headers = res.headers_mut();
-                    headers.insert(UPGRADE, "websocket".parse().unwrap());
-                    headers.insert(CONNECTION, "upgrade".parse().unwrap());
-                    headers.insert(SEC_WEBSOCKET_ACCEPT, accept);
+                    res = websocket_handshake(key);
                     tokio::spawn(echo(hyper::upgrade::on(&mut req)));
                 }
                 Ok::<_, Infallible>(res)
@@ -557,15 +512,6 @@ async fn websocket_reuses_established_http2_with_extended_connect() {
                 }
             },
         );
-        let mut accepted = 0;
-        let mut accepted = move |server: &mut server::Server| {
-            accepted += server
-                .events()
-                .into_iter()
-                .filter(|event| matches!(event, Event::ConnectionAccepted))
-                .count();
-            accepted
-        };
         let client = Client::builder_tokio()
             .http2_only()
             .no_proxy()
@@ -574,17 +520,18 @@ async fn websocket_reuses_established_http2_with_extended_connect() {
             .unwrap();
         let ws_url = format!("ws://{}", server.addr());
         let http_url = format!("http://{}", server.addr());
+        let mut accepted = count_connections(&mut server);
 
         // The default WebSocket route does not open an HTTP/2 connection.
         let response = client.websocket(&ws_url).send().await.unwrap();
         assert_eq!(response.version(), http::Version::HTTP_11);
         drop(response);
-        assert_eq!(accepted(&mut server), 1);
+        assert_eq!(accepted(), 1);
 
         let response = client.get(&http_url).send().await.unwrap();
         assert_eq!(response.version(), http::Version::HTTP_2);
         response.bytes().await.unwrap();
-        assert_eq!(accepted(&mut server), 2);
+        assert_eq!(accepted(), 2);
 
         // The default route reuses the connection only if its peer enabled extended CONNECT.
         let response = client.websocket(&ws_url).send().await.unwrap();
@@ -595,19 +542,15 @@ async fn websocket_reuses_established_http2_with_extended_connect() {
         };
         assert_eq!(response.version(), expected);
         let mut websocket = response.into_websocket().await.unwrap();
-        websocket.send(Message::text("ping")).await.unwrap();
-        assert_eq!(
-            websocket.recv().await.unwrap().unwrap(),
-            Message::text("ping")
-        );
-        assert_eq!(accepted(&mut server), if enabled { 2 } else { 3 });
+        assert_ws_ping(&mut websocket).await;
+        assert_eq!(accepted(), if enabled { 2 } else { 3 });
 
         // The shared connection stays reusable while the tunnel is open.
         let response = client.get(&http_url).send().await.unwrap();
         assert_eq!(response.version(), http::Version::HTTP_2);
         response.bytes().await.unwrap();
         let before = if enabled { 2 } else { 3 };
-        assert_eq!(accepted(&mut server), before);
+        assert_eq!(accepted(), before);
         drop(websocket);
 
         // Explicit HTTP/2 shares this client's group, but has its own on an automatic client:
@@ -635,7 +578,7 @@ async fn websocket_reuses_established_http2_with_extended_connect() {
                 assert!(disabled, "{error:?}");
             }
         }
-        assert_eq!(accepted(&mut server), before + 1);
+        assert_eq!(accepted(), before + 1);
 
         // Without a version override, an explicit HTTP/1 upgrade still bypasses warm HTTP/2.
         if enabled {
@@ -646,7 +589,7 @@ async fn websocket_reuses_established_http2_with_extended_connect() {
                 .unwrap();
             assert_eq!(response.version(), http::Version::HTTP_11);
             let websocket = response.into_websocket().await.unwrap();
-            assert_eq!(accepted(&mut server), before + 2);
+            assert_eq!(accepted(), before + 2);
             drop(websocket);
         }
 
@@ -659,11 +602,7 @@ async fn websocket_reuses_established_http2_with_extended_connect() {
         assert_eq!(response.uri().path(), "/");
         assert_eq!(response.version(), expected);
         let mut websocket = response.into_websocket().await.unwrap();
-        websocket.send(Message::text("ping")).await.unwrap();
-        assert_eq!(
-            websocket.recv().await.unwrap().unwrap(),
-            Message::text("ping")
-        );
+        assert_ws_ping(&mut websocket).await;
     }
 }
 
@@ -671,14 +610,12 @@ async fn websocket_reuses_established_http2_with_extended_connect() {
 #[tokio::test]
 async fn websocket_reuses_established_http3_with_extended_connect() {
     use bytes::BytesMut;
-    use futures_util::{SinkExt, StreamExt};
     use http::{
         Method, Response, Version,
         header::{CONNECTION, SEC_WEBSOCKET_KEY, UPGRADE},
     };
     use support::h3;
-    use tokio_tungstenite::{WebSocketStream, tungstenite::protocol::Role};
-    use wreq::ws::{WebSocketResponse, message::Message};
+    use wreq::ws::WebSocketResponse;
 
     /// Echoes text messages on the tunnel of an accepted extended CONNECT. Tungstenite runs on
     /// one end of a pipe whose other end is pumped to and from the request stream.
@@ -703,25 +640,13 @@ async fn websocket_reuses_established_http3_with_extended_connect() {
             }
             let _ = send.finish().await;
         };
-        let websocket = async move {
-            let mut ws = WebSocketStream::from_raw_socket(io, Role::Server, None).await;
-            while let Some(Ok(message)) = ws.next().await {
-                if message.is_text() && ws.send(message).await.is_err() {
-                    break;
-                }
-            }
-        };
-        tokio::join!(inbound, outbound, websocket);
+        tokio::join!(inbound, outbound, echo_websocket(io));
     }
 
     async fn ping(response: WebSocketResponse) {
         assert_eq!(response.version(), Version::HTTP_3);
         let mut websocket = response.into_websocket().await.unwrap();
-        websocket.send(Message::text("ping")).await.unwrap();
-        assert_eq!(
-            websocket.recv().await.unwrap().unwrap(),
-            Message::text("ping")
-        );
+        assert_ws_ping(&mut websocket).await;
     }
 
     for enabled in [true, false] {
