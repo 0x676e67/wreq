@@ -164,14 +164,39 @@ async fn test_redirect_adaptive_upgrade() {
 #[tokio::test]
 async fn test_redirect_extended_connect() {
     use http::Method;
+    use http_body::Body as _;
     use wreq::upgrade::Upgrade;
 
+    // This origin has no warm connection. The next hop falls back to a real POST.
+    let fallback = server::http(|req| async move {
+        if req.uri().path() == "/dst" {
+            assert_eq!(req.method(), Method::GET);
+            assert!(!req.headers().contains_key("x-hop"));
+            return http::Response::default();
+        }
+        assert_eq!(req.version(), http::Version::HTTP_11);
+        assert_eq!(req.method(), Method::POST);
+        assert_eq!(req.headers()[header::UPGRADE], "foobar");
+        assert_eq!(req.headers()["x-hop"], "secret");
+        http::Response::builder()
+            .status(StatusCode::FOUND)
+            .header(header::LOCATION, "/dst")
+            .body(Body::default())
+            .unwrap()
+    });
+    let fallback_addr = fallback.addr();
     let server = server::http_with_config(
-        async |req: http::Request<hyper::body::Incoming>| {
+        move |req: http::Request<hyper::body::Incoming>| async move {
             let path = req.uri().path();
             let protocol = req.extensions().get::<hyper::ext::Protocol>();
             assert_eq!(req.version(), http::Version::HTTP_2);
-            let response = if matches!(path, "/dst" | "/dst-head") {
+            let response = if path == "/post" {
+                assert_eq!(req.method(), Method::POST);
+                assert!(protocol.is_none());
+                http::Response::builder()
+                    .status(StatusCode::FOUND)
+                    .header(header::LOCATION, "/dst")
+            } else if matches!(path, "/dst" | "/dst-head") {
                 let expected = if path == "/dst-head" {
                     Method::HEAD
                 } else {
@@ -191,6 +216,14 @@ async fn test_redirect_extended_connect() {
                     "{path}"
                 );
                 let (status, next) = match path {
+                    "/fallback" => {
+                        return http::Response::builder()
+                            .status(StatusCode::MOVED_PERMANENTLY)
+                            .header(header::LOCATION, format!("http://{fallback_addr}/post"))
+                            .body(Body::default());
+                    }
+                    "/301" => (StatusCode::MOVED_PERMANENTLY, "/302"),
+                    "/302" => (StatusCode::FOUND, "/307"),
                     "/307" => (StatusCode::TEMPORARY_REDIRECT, "/308"),
                     "/308" => (StatusCode::PERMANENT_REDIRECT, "/303"),
                     "/303" => (StatusCode::SEE_OTHER, "/dst"),
@@ -229,10 +262,26 @@ async fn test_redirect_extended_connect() {
         assert_eq!(response.uri().path(), "/dst");
     }
 
-    // The warm connection turns the original GET or HEAD into Extended CONNECT.
-    for (method, path, dst) in [
-        (Method::GET, "/307", "/dst"),
-        (Method::HEAD, "/303-head", "/dst-head"),
+    // A regular HTTP/2 POST still follows a 302 as GET on the same connection.
+    let response = client
+        .post(format!("http://{}/post", server.addr()))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.uri().path(), "/dst");
+
+    // MapFrame forwards end-of-stream but has no exact size hint.
+    let ended = Body::wrap(Body::default().map_frame(std::convert::identity));
+    assert!(ended.is_end_stream());
+    assert_eq!(ended.size_hint().exact(), None);
+
+    // The warm connection turns each original method into Extended CONNECT.
+    for (method, path, dst, body) in [
+        (Method::POST, "/301", "/dst", Body::default()),
+        (Method::POST, "/301", "/dst", ended),
+        (Method::POST, "/fallback", "/dst", Body::default()),
+        (Method::GET, "/307", "/dst", Body::default()),
+        (Method::HEAD, "/303-head", "/dst-head", Body::default()),
     ] {
         let response = client
             .request(method, format!("http://{}{path}", server.addr()))
@@ -240,6 +289,7 @@ async fn test_redirect_extended_connect() {
             .header(header::UPGRADE, "foobar")
             .header("x-hop", "secret")
             .upgrade(Upgrade::adaptive("foobar"))
+            .body(body)
             .send()
             .await
             .unwrap();

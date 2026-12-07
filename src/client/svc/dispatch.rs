@@ -190,6 +190,9 @@ where
 
         pooled.connected().set_extras(response.extensions_mut());
         response.extensions_mut().insert(pooled.connected().clone());
+        if matches!(upgrade, upgrade::State::Adaptive(_)) && response.status().is_redirection() {
+            response.extensions_mut().insert(upgrade::AdaptedConnect);
+        }
 
         // Multiplexed senders are shared; only busy HTTP/1 senders wait for readiness
         // before dropping so they can return to the pool once the response finishes.

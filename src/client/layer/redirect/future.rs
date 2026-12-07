@@ -19,8 +19,11 @@ use super::{
     policy::{Action, Attempt},
 };
 use crate::{
-    Body, ext::RequestUri, into_uri::IntoUriSealed, redirect::FollowRedirectPolicy,
-    upgrade::Upgrade,
+    Body,
+    ext::RequestUri,
+    into_uri::IntoUriSealed,
+    redirect::FollowRedirectPolicy,
+    upgrade::{AdaptedConnect, Upgrade},
 };
 
 /// Pending future state for handling redirects.
@@ -109,7 +112,9 @@ where
 
                 let drop_body = match res.status() {
                     StatusCode::MOVED_PERMANENTLY | StatusCode::FOUND => {
+                        // Only a POST sent on this hop can be rewritten to GET.
                         request.method() == Method::POST
+                            && res.extensions().get::<AdaptedConnect>().is_none()
                     }
                     // A 303 points to a resource to retrieve with GET or HEAD.
                     // https://www.rfc-editor.org/rfc/rfc9110#section-15.4.4
@@ -123,7 +128,6 @@ where
                 };
 
                 if drop_body {
-                    // The saved GET or HEAD may have been sent as Extended CONNECT.
                     Upgrade::clear_for_redirect(request);
                     if request.method() != Method::HEAD {
                         *request.method_mut() = Method::GET;

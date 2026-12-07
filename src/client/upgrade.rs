@@ -74,6 +74,10 @@ pub(super) enum State {
     Adaptive(Box<Http1Request>),
 }
 
+/// Marks a redirect response to an HTTP/1 upgrade sent as Extended CONNECT.
+#[derive(Clone, Copy)]
+pub(super) struct AdaptedConnect;
+
 /// Original HTTP/1 upgrade fields saved for rollback if an adaptive Extended CONNECT is unsent.
 pub(super) struct Http1Request {
     method: Method,
@@ -292,9 +296,11 @@ impl Upgrade {
     /// rewrites the request to `CONNECT` with `:protocol`. It strips `Connection`, the headers
     /// named by `Connection`, and `Upgrade`. For [`Protocol::WEBSOCKET`], it also strips
     /// `Sec-WebSocket-Key`. It restores the original request before retrying an unsent attempt.
-    /// Redirects that change the method to GET also strip these headers and cancel the upgrade.
-    /// A 303 does the same for GET and HEAD unless the protocol is [`Protocol::WEBSOCKET`],
-    /// which keeps the WebSocket handshake across redirects.
+    ///
+    /// A 301 or 302 changes POST to GET only if the client sent POST on that hop. An adapted
+    /// CONNECT keeps the upgrade for the next hop, as it does on 307 and 308.
+    /// Switching to GET or following a 303 cancels the upgrade and strips the same headers.
+    /// For [`Protocol::WEBSOCKET`], a 303 preserves the handshake on GET and HEAD.
     ///
     /// # Examples
     ///
