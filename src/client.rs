@@ -1467,7 +1467,8 @@ impl ClientBuilder {
 
     /// Sets the TLS options for TCP and Unix streams, including `https://` proxy hops.
     ///
-    /// ALPN is not offered on proxy hops. For HTTP/3 connections, use `quic_options` instead.
+    /// An HTTPS proxy is offered `h2` when forwarding an HTTP request that requires HTTP/2.
+    /// Other HTTPS proxy connections omit ALPN. For HTTP/3 connections, use `quic_options`.
     #[inline]
     pub fn tls_options<T>(mut self, options: T) -> ClientBuilder
     where

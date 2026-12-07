@@ -172,7 +172,9 @@ impl State {
                     .clone()
                     .for_config(request.body())
                     .map_err(|error| ProxyConnect::Source(error.into()))?;
-                tls.no_alpn();
+                if request.version() != Version::HTTP_2 {
+                    tls.no_alpn();
+                }
                 let io = self
                     .dialer
                     .clone()
