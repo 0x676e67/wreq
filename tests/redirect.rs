@@ -171,9 +171,17 @@ async fn test_redirect_extended_connect() {
             let path = req.uri().path();
             let protocol = req.extensions().get::<hyper::ext::Protocol>();
             assert_eq!(req.version(), http::Version::HTTP_2);
-            let response = if path == "/dst" {
-                assert_eq!(req.method(), Method::GET);
+            let response = if matches!(path, "/dst" | "/dst-head") {
+                let expected = if path == "/dst-head" {
+                    Method::HEAD
+                } else {
+                    Method::GET
+                };
+                assert_eq!(req.method(), expected);
                 assert!(protocol.is_none());
+                assert!(!req.headers().contains_key(header::UPGRADE));
+                assert!(!req.headers().contains_key(header::CONNECTION));
+                assert!(!req.headers().contains_key("x-hop"));
                 http::Response::builder()
             } else {
                 assert_eq!(req.method(), Method::CONNECT, "{path}");
@@ -186,6 +194,7 @@ async fn test_redirect_extended_connect() {
                     "/307" => (StatusCode::TEMPORARY_REDIRECT, "/308"),
                     "/308" => (StatusCode::PERMANENT_REDIRECT, "/303"),
                     "/303" => (StatusCode::SEE_OTHER, "/dst"),
+                    "/303-head" => (StatusCode::SEE_OTHER, "/dst-head"),
                     _ => panic!("unexpected redirect path: {path}"),
                 };
                 http::Response::builder()
@@ -218,6 +227,23 @@ async fn test_redirect_extended_connect() {
         let response = client.execute(request).await.unwrap();
         assert_eq!(response.status(), StatusCode::OK);
         assert_eq!(response.uri().path(), "/dst");
+    }
+
+    // The warm connection turns the original GET or HEAD into Extended CONNECT.
+    for (method, path, dst) in [
+        (Method::GET, "/307", "/dst"),
+        (Method::HEAD, "/303-head", "/dst-head"),
+    ] {
+        let response = client
+            .request(method, format!("http://{}{path}", server.addr()))
+            .header(header::CONNECTION, "upgrade, x-hop")
+            .header(header::UPGRADE, "foobar")
+            .header("x-hop", "secret")
+            .upgrade(Upgrade::adaptive("foobar"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.uri().path(), dst);
     }
 }
 

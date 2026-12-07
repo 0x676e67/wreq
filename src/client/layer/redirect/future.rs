@@ -123,8 +123,9 @@ where
                 };
 
                 if drop_body {
-                    if !matches!(*request.method(), Method::GET | Method::HEAD) {
-                        Upgrade::clear_for_redirect(request);
+                    // The saved GET or HEAD may have been sent as Extended CONNECT.
+                    Upgrade::clear_for_redirect(request);
+                    if request.method() != Method::HEAD {
                         *request.method_mut() = Method::GET;
                     }
                     *body_repr = BodyRepr::Empty;

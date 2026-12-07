@@ -292,8 +292,9 @@ impl Upgrade {
     /// rewrites the request to `CONNECT` with `:protocol`. It strips `Connection`, the headers
     /// named by `Connection`, and `Upgrade`. For [`Protocol::WEBSOCKET`], it also strips
     /// `Sec-WebSocket-Key`. It restores the original request before retrying an unsent attempt.
-    /// If a redirect changes the request method to GET, the client removes the same headers
-    /// and follows the redirect without attempting an upgrade.
+    /// Redirects that change the method to GET also strip these headers and cancel the upgrade.
+    /// A 303 does the same for GET and HEAD unless the protocol is [`Protocol::WEBSOCKET`],
+    /// which keeps the WebSocket handshake across redirects.
     ///
     /// # Examples
     ///
@@ -333,13 +334,18 @@ impl Upgrade {
         }
     }
 
-    /// Cancels the handshake when a redirect changes the method to GET.
+    /// Cancels the handshake when a redirect discards the request body.
     pub(super) fn clear_for_redirect<B>(request: &mut http::Request<B>) {
         if request.method() == Method::CONNECT {
             Protocol::clear_from(request);
         }
         match RequestConfig::<Self>::get(request.extensions()) {
             Some(Self(Kind::Adaptive(protocol))) => {
+                if *protocol == Protocol::WEBSOCKET
+                    && matches!(*request.method(), Method::GET | Method::HEAD)
+                {
+                    return;
+                }
                 *request.headers_mut() = without_upgrade_headers(request.headers(), protocol);
             }
             Some(Self(Kind::ExtendedConnect(_))) => {}
