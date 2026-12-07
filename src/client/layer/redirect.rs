@@ -39,7 +39,7 @@ impl BodyRepr<Body> {
         match self {
             BodyRepr::Some(_) | BodyRepr::Empty => {}
             BodyRepr::None => {
-                if body.size_hint().exact() == Some(0) {
+                if body.is_end_stream() || body.size_hint().exact() == Some(0) {
                     *self = BodyRepr::Some(Body::default());
                 } else if let Some(cloned) = body.try_clone() {
                     *self = BodyRepr::Some(cloned);

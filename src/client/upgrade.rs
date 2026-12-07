@@ -74,6 +74,10 @@ pub(super) enum State {
     Adaptive(Box<Http1Request>),
 }
 
+/// Marks a redirect response to an HTTP/1 upgrade sent as Extended CONNECT.
+#[derive(Clone, Copy)]
+pub(super) struct AdaptedConnect;
+
 /// Original HTTP/1 upgrade fields saved for rollback if an adaptive Extended CONNECT is unsent.
 pub(super) struct Http1Request {
     method: Method,
@@ -292,8 +296,11 @@ impl Upgrade {
     /// rewrites the request to `CONNECT` with `:protocol`. It strips `Connection`, the headers
     /// named by `Connection`, and `Upgrade`. For [`Protocol::WEBSOCKET`], it also strips
     /// `Sec-WebSocket-Key`. It restores the original request before retrying an unsent attempt.
-    /// If a redirect changes the request method to GET, the client removes the same headers
-    /// and follows the redirect without attempting an upgrade.
+    ///
+    /// A 301 or 302 changes POST to GET only if the client sent POST on that hop. An adapted
+    /// CONNECT keeps the upgrade for the next hop, as it does on 307 and 308.
+    /// Switching to GET or following a 303 cancels the upgrade and strips the same headers.
+    /// For [`Protocol::WEBSOCKET`], a 303 preserves the handshake on GET and HEAD.
     ///
     /// # Examples
     ///
@@ -333,13 +340,18 @@ impl Upgrade {
         }
     }
 
-    /// Cancels the handshake when a redirect changes the method to GET.
+    /// Cancels the handshake when a redirect discards the request body.
     pub(super) fn clear_for_redirect<B>(request: &mut http::Request<B>) {
         if request.method() == Method::CONNECT {
             Protocol::clear_from(request);
         }
         match RequestConfig::<Self>::get(request.extensions()) {
             Some(Self(Kind::Adaptive(protocol))) => {
+                if *protocol == Protocol::WEBSOCKET
+                    && matches!(*request.method(), Method::GET | Method::HEAD)
+                {
+                    return;
+                }
                 *request.headers_mut() = without_upgrade_headers(request.headers(), protocol);
             }
             Some(Self(Kind::ExtendedConnect(_))) => {}

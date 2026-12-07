@@ -474,6 +474,23 @@ async fn websocket_uses_dedicated_http1_connection() {
     // The explicit HTTP/1.1 handshake consumed the idle socket.
     get().await.unwrap().bytes().await.unwrap();
     assert_eq!(accepted.load(Ordering::SeqCst), 3);
+
+    // An explicit dedicated upgrade must leave the idle HTTP/1.1 socket in the pool.
+    let request = client
+        .get(format!("ws://{addr}"))
+        .upgrade(wreq::upgrade::Upgrade::http1());
+    let websocket = wreq::ws::WebSocketRequestBuilder::new(request)
+        .version(http::Version::HTTP_11)
+        .send()
+        .await
+        .unwrap()
+        .into_websocket()
+        .await
+        .unwrap();
+    assert_eq!(accepted.load(Ordering::SeqCst), 4);
+    drop(websocket);
+    get().await.unwrap().bytes().await.unwrap();
+    assert_eq!(accepted.load(Ordering::SeqCst), 4);
 }
 
 #[cfg(all(feature = "ws", feature = "http2"))]
@@ -507,6 +524,12 @@ async fn websocket_reuses_established_http2_with_extended_connect() {
         let mut server = server::http_with_config(
             |mut req: http::Request<hyper::body::Incoming>| async move {
                 let mut res = http::Response::new(wreq::Body::default());
+                if req.uri().path() == "/redirect" {
+                    *res.status_mut() = http::StatusCode::SEE_OTHER;
+                    res.headers_mut()
+                        .insert(http::header::LOCATION, "/".parse().unwrap());
+                    return Ok::<_, Infallible>(res);
+                }
                 if req.method() == Method::CONNECT {
                     // RFC 8441 §5: no RFC 6455 key or connection-specific fields.
                     assert_eq!(req.version(), http::Version::HTTP_2);
@@ -546,6 +569,7 @@ async fn websocket_reuses_established_http2_with_extended_connect() {
         let client = Client::builder_tokio()
             .http2_only()
             .no_proxy()
+            .redirect(wreq::redirect::Policy::default())
             .build()
             .unwrap();
         let ws_url = format!("ws://{}", server.addr());
@@ -612,6 +636,34 @@ async fn websocket_reuses_established_http2_with_extended_connect() {
             }
         }
         assert_eq!(accepted(&mut server), before + 1);
+
+        // Without a version override, an explicit HTTP/1 upgrade still bypasses warm HTTP/2.
+        if enabled {
+            let request = client.get(&ws_url).upgrade(wreq::upgrade::Upgrade::http1());
+            let response = wreq::ws::WebSocketRequestBuilder::new(request)
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(response.version(), http::Version::HTTP_11);
+            let websocket = response.into_websocket().await.unwrap();
+            assert_eq!(accepted(&mut server), before + 2);
+            drop(websocket);
+        }
+
+        // A 303 keeps the default WebSocket handshake on both HTTP/1.1 and HTTP/2.
+        let response = client
+            .websocket(format!("{ws_url}/redirect"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.uri().path(), "/");
+        assert_eq!(response.version(), expected);
+        let mut websocket = response.into_websocket().await.unwrap();
+        websocket.send(Message::text("ping")).await.unwrap();
+        assert_eq!(
+            websocket.recv().await.unwrap().unwrap(),
+            Message::text("ping")
+        );
     }
 }
 
@@ -717,6 +769,14 @@ async fn websocket_reuses_established_http3_with_extended_connect() {
         let result = client.websocket(&ws_url).send().await;
         if enabled {
             ping(result.unwrap()).await;
+
+            // A dedicated HTTP/1 handshake must still try TCP, even with HTTP/3 available.
+            let request = client.get(&ws_url).upgrade(wreq::upgrade::Upgrade::http1());
+            let error = wreq::ws::WebSocketRequestBuilder::new(request)
+                .send()
+                .await
+                .unwrap_err();
+            assert!(error.is_connect(), "{error:?}");
         } else {
             let error = result.unwrap_err();
             assert!(error.is_connect(), "{error:?}");
