@@ -137,17 +137,19 @@ fn disabled_pool_skips_keys_without_losing_extended_connect() {
         Plan::Dedicated
     ));
     #[cfg(any(feature = "http2", feature = "http3"))]
-    for version in [
+    {
+        let mut assert_extended_connect = |version| {
+            let upgrade = Upgrade::extended_connect(Protocol::WEBSOCKET);
+            assert!(matches!(
+                prepare(Method::CONNECT, Some(upgrade), version),
+                Plan::Standard { key: None, protocol: Some(protocol) } if protocol == Protocol::WEBSOCKET
+            ));
+        };
+
         #[cfg(feature = "http2")]
-        Version::HTTP_2,
+        assert_extended_connect(Version::HTTP_2);
         #[cfg(feature = "http3")]
-        Version::HTTP_3,
-    ] {
-        let upgrade = Upgrade::extended_connect(Protocol::WEBSOCKET);
-        assert!(matches!(
-            prepare(Method::CONNECT, Some(upgrade), version),
-            Plan::Standard { key: None, protocol: Some(protocol) } if protocol == Protocol::WEBSOCKET
-        ));
+        assert_extended_connect(Version::HTTP_3);
     }
 }
 
