@@ -84,6 +84,82 @@ async fn test_redirect_307_and_308_tries_to_get_again() {
     }
 }
 
+#[tokio::test]
+async fn test_redirect_adaptive_upgrade() {
+    use http::{Method, Version};
+    use wreq::upgrade::Upgrade;
+
+    let server = server::http_with_config(
+        async |req: http::Request<hyper::body::Incoming>| {
+            let response = http::Response::builder();
+            let (code, next) = match req.uri().path() {
+                "/warm" => return response.body(Body::default()),
+                "/dst" => {
+                    assert_eq!(req.method(), Method::GET);
+                    assert!(req.extensions().get::<hyper::ext::Protocol>().is_none());
+                    assert!(!req.headers().contains_key(header::UPGRADE));
+                    assert!(!req.headers().contains_key(header::CONNECTION));
+                    assert!(!req.headers().contains_key("x-hop"));
+                    assert_eq!(req.headers()["x-keep"], "1");
+                    let body = req.into_body().collect().await.unwrap().to_bytes();
+                    assert!(body.is_empty());
+                    return response.body(Body::default());
+                }
+                "/307" => (307, "/308"),
+                "/308" => (308, "/303"),
+                "/303" => (303, "/dst"),
+                "/302" => (302, "/dst"),
+                "/301" => (301, "/dst"),
+                path => panic!("unexpected path: {path}"),
+            };
+            // A nonempty body forces HTTP/1.1 even with a warm HTTP/2 connection.
+            assert_eq!(req.version(), Version::HTTP_11);
+            assert_eq!(req.method(), Method::POST);
+            assert_eq!(req.headers()[header::UPGRADE], "chat");
+            assert_eq!(req.headers()["x-hop"], "secret");
+            let body = req.into_body().collect().await.unwrap().to_bytes();
+            assert_eq!(body, "payload");
+            response
+                .status(code)
+                .header(header::LOCATION, next)
+                .body(Body::default())
+        },
+        |builder| {
+            builder.http2().enable_connect_protocol();
+        },
+    );
+    let url = format!("http://{}", server.addr());
+    for builder in [
+        #[cfg(feature = "http2")]
+        Client::builder_tokio().http2_only(),
+        Client::builder_tokio().http1_only(),
+    ] {
+        let client = builder
+            .no_proxy()
+            .redirect(Policy::default())
+            .build()
+            .unwrap();
+        let warm = client.get(format!("{url}/warm")).send().await.unwrap();
+        let version = warm.version();
+        warm.bytes().await.unwrap();
+        for code in [307, 301, 302] {
+            let response = client
+                .post(format!("{url}/{code}"))
+                .header(header::CONNECTION, "upgrade, X-Hop")
+                .header(header::UPGRADE, "chat")
+                .header("x-hop", "secret")
+                .header("x-keep", "1")
+                .upgrade(Upgrade::adaptive("chat"))
+                .body("payload")
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(response.uri().path(), "/dst");
+            assert_eq!(response.version(), version);
+        }
+    }
+}
+
 #[cfg(feature = "http2")]
 #[tokio::test]
 async fn test_redirect_extended_connect() {

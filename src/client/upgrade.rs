@@ -292,6 +292,8 @@ impl Upgrade {
     /// rewrites the request to `CONNECT` with `:protocol`. It strips `Connection`, the headers
     /// named by `Connection`, and `Upgrade`. For [`Protocol::WEBSOCKET`], it also strips
     /// `Sec-WebSocket-Key`. It restores the original request before retrying an unsent attempt.
+    /// If a redirect changes the request method to GET, the client removes the same headers
+    /// and follows the redirect without attempting an upgrade.
     ///
     /// # Examples
     ///
@@ -331,15 +333,19 @@ impl Upgrade {
         }
     }
 
-    /// Clears the tunnel configuration and wire protocol when a redirect rewrites CONNECT to GET.
-    pub(super) fn clear_extended_connect<B>(request: &mut http::Request<B>) {
-        if matches!(
-            RequestConfig::<Self>::get(request.extensions()),
-            Some(Self(Kind::ExtendedConnect(_)))
-        ) {
-            request.extensions_mut().remove::<RequestConfig<Self>>();
+    /// Cancels the handshake when a redirect changes the method to GET.
+    pub(super) fn clear_for_redirect<B>(request: &mut http::Request<B>) {
+        if request.method() == Method::CONNECT {
+            Protocol::clear_from(request);
         }
-        Protocol::clear_from(request);
+        match RequestConfig::<Self>::get(request.extensions()) {
+            Some(Self(Kind::Adaptive(protocol))) => {
+                *request.headers_mut() = without_upgrade_headers(request.headers(), protocol);
+            }
+            Some(Self(Kind::ExtendedConnect(_))) => {}
+            Some(Self(Kind::Http1)) | None => return,
+        }
+        request.extensions_mut().remove::<RequestConfig<Self>>();
     }
 
     /// Validates method and version, returning `true` for a dedicated HTTP/1 path.
@@ -531,24 +537,8 @@ impl State {
         protocol.insert_into(request, version).ok()?;
         let method = mem::replace(request.method_mut(), Method::CONNECT);
         let orig_version = mem::replace(request.version_mut(), version);
-        let headers = mem::take(request.headers_mut());
-        // Connection-specific fields (including headers nominated by `Connection` per
-        // RFC 9110 §7.6.1) are malformed in HTTP/2 and HTTP/3, and RFC 8441 §5 /
-        // RFC 9220 §3 omit Sec-WebSocket-Key; the remaining headers keep their order:
-        // https://www.rfc-editor.org/rfc/rfc9113#section-8.2.2
-        // https://www.rfc-editor.org/rfc/rfc9114#section-4.2
-        let strip_ws_key = *protocol == Protocol::WEBSOCKET;
-        let extended = request.headers_mut();
-        extended.reserve(headers.keys_len());
-        for (name, value) in &headers {
-            if name != UPGRADE
-                && name != CONNECTION
-                && !(strip_ws_key && name == SEC_WEBSOCKET_KEY)
-                && !is_connection_option(&headers, name)
-            {
-                extended.append(name, value.clone());
-            }
-        }
+        let extended = without_upgrade_headers(request.headers(), protocol);
+        let headers = mem::replace(request.headers_mut(), extended);
         Some(Self::Adaptive(Box::new(Http1Request {
             method,
             version: orig_version,
@@ -593,6 +583,27 @@ impl State {
         (self.is_extended_connect() && extended_connect == Some(false))
             .then(|| unsupported_version("peer did not enable extended CONNECT"))
     }
+}
+
+/// Keeps header order while omitting HTTP/1 connection-specific fields and the
+/// WebSocket handshake key ([RFC 9113 §8.2.2], [RFC 9114 §4.2], [RFC 8441 §5]).
+///
+/// [RFC 9113 §8.2.2]: https://www.rfc-editor.org/rfc/rfc9113#section-8.2.2
+/// [RFC 9114 §4.2]: https://www.rfc-editor.org/rfc/rfc9114#section-4.2
+/// [RFC 8441 §5]: https://www.rfc-editor.org/rfc/rfc8441#section-5
+fn without_upgrade_headers(headers: &HeaderMap, protocol: &Protocol) -> HeaderMap {
+    let strip_ws_key = *protocol == Protocol::WEBSOCKET;
+    let mut filtered = HeaderMap::with_capacity(headers.keys_len());
+    for (name, value) in headers {
+        if name != UPGRADE
+            && name != CONNECTION
+            && !(strip_ws_key && name == SEC_WEBSOCKET_KEY)
+            && !is_connection_option(headers, name)
+        {
+            filtered.append(name, value.clone());
+        }
+    }
+    filtered
 }
 
 /// Returns whether `name` is nominated as a hop-by-hop field in any `Connection` header
