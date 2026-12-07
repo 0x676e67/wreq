@@ -90,7 +90,7 @@ where
         uri: &Uri,
         cx: &mut Context<'_>,
     ) -> Step<SendState, Response<Incoming>> {
-        if let Err(error) = reconcile(&mut request, &pooled, &self.prepared.upgrade, &mut upgrade) {
+        if let Err(error) = reconcile(&mut request, &pooled, &self.prepared.plan, &mut upgrade) {
             return Step::Ready(AttemptOutcome::Done(Err(error)));
         }
 
@@ -226,19 +226,21 @@ where
         uri: &Uri,
         cx: &mut Context<'_>,
     ) -> Step<Self::State, Self::Output> {
-        // RFC 8441 §3 and RFC 9220 §3: extended CONNECT only after the peer enabled it.
-        // A miss keeps the dedicated HTTP/1.1 upgrade without opening H2/H3.
-        if let Some((pooled, upgrade)) = self.prepared.upgrade.try_adaptive(
-            &mut request,
-            |key| self.pool.checkout_extended_connect(key),
-            pool::Pooled::version,
-        ) {
-            return self.poll_send(request, pooled, upgrade, uri, cx);
-        }
-
-        let mut future = self
-            .pool
-            .checkout(self.prepared.key.as_ref(), &self.prepared.request);
+        let key = match &self.prepared.plan {
+            upgrade::Plan::Pooled { key, .. } => Some(key),
+            upgrade::Plan::Dedicated => None,
+            upgrade::Plan::Adaptive { key, protocol } => {
+                // RFC 8441 §3 and RFC 9220 §3: only reuse a sender with Extended CONNECT enabled.
+                if let Some(pooled) = self.pool.checkout_extended_connect(key)
+                    && let Some(state) =
+                        upgrade::State::adapt(&mut request, pooled.version(), protocol)
+                {
+                    return self.poll_send(request, pooled, state, uri, cx);
+                }
+                None
+            }
+        };
+        let mut future = self.pool.checkout(key, &self.prepared.request);
         match Pin::new(&mut future).poll(cx) {
             Poll::Pending => Step::Pending(SendState::Checkout(Box::new((future, request)))),
             Poll::Ready(result) => {

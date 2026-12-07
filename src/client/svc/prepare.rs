@@ -12,14 +12,12 @@ use crate::{
     config::{ConnectConfig, RequestConfig},
     conn,
     ext::UriExt,
-    reuse,
 };
 
-/// Validated connection request and pool keys extracted once before dispatch.
+/// Validated connection request and checkout plan shared by all attempts.
 pub(super) struct Prepared {
     pub(super) request: conn::Request<ConnectConfig>,
-    pub(super) upgrade: upgrade::Plan,
-    pub(super) key: Option<reuse::Key>,
+    pub(super) plan: upgrade::Plan,
 }
 
 impl Prepared {
@@ -145,17 +143,7 @@ impl Prepared {
             .unwrap_or_default()
             .with_base(config.as_ref());
         let request = conn::Request::new(origin, version, config);
-        let key = (!dedicated).then(|| request.reuse_key(version));
-
-        let upgrade =
-            upgrade::Plan::new(upgrade, version, probe, is_https, empty_body, |version| {
-                request.reuse_key(version)
-            })?;
-
-        Ok(Self {
-            request,
-            upgrade,
-            key,
-        })
+        let plan = upgrade::Plan::new(upgrade, &request, probe, is_https, empty_body)?;
+        Ok(Self { request, plan })
     }
 }

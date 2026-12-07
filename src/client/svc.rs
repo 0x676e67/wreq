@@ -18,14 +18,9 @@ use std::{
 
 use http::Response;
 use netty::body::Incoming;
-use pin_project_lite::pin_project;
 use tower::{BoxError, Service};
 
-use self::{
-    dispatch::Dispatch,
-    prepare::Prepared,
-    retry::{Attempt, Retry},
-};
+use self::{dispatch::Dispatch, prepare::Prepared, retry::Retry};
 use super::{error, pool, proto};
 #[cfg(feature = "cookies")]
 use crate::cookie::CookieStore;
@@ -61,28 +56,11 @@ pub(super) struct Client<C = conn::ConnectService, R = DynRuntime> {
     cookie_store: RequestConfig<Arc<dyn CookieStore>>,
 }
 
-pin_project! {
-    /// Named response future returned by [`Client`].
-    ///
-    /// Stored inline inside `Client`'s outer `Pending` box; boxing `Pending` would add a
-    /// second per-request allocation.
-    #[project = ResponseFutureProj]
-    #[must_use = "futures do nothing unless you `.await` or poll them"]
-    #[allow(clippy::large_enum_variant)]
-    pub(super) enum ResponseFuture<C, R>
-    where
-        Dispatch<C, R>: Attempt,
-    {
-        /// Request dispatch and retry state machine.
-        Pending {
-            #[pin]
-            retry: Retry<Dispatch<C, R>>,
-        },
-        /// Request preparation failure deferred until the first poll.
-        Error {
-            error: Option<error::Error>,
-        },
-    }
+/// Keeps dispatch inline in the outer `Pending` box and defers preparation errors to first poll.
+#[must_use = "futures do nothing unless you `.await` or poll them"]
+pub(super) enum ResponseFuture<F> {
+    Pending(F),
+    Error(Option<error::Error>),
 }
 
 // ===== impl Client =====
@@ -135,7 +113,7 @@ where
 {
     type Response = Response<Incoming>;
     type Error = BoxError;
-    type Future = ResponseFuture<C, R>;
+    type Future = ResponseFuture<Retry<Dispatch<C, R>>>;
 
     fn poll_ready(&mut self, _cx: &mut Context<'_>) -> Poll<Result<(), Self::Error>> {
         Poll::Ready(Ok(()))
@@ -149,27 +127,25 @@ where
                 prepared,
                 pool: self.pool.clone(),
             },
-            Err(error) => return ResponseFuture::Error { error: Some(error) },
+            Err(error) => return ResponseFuture::Error(Some(error)),
         };
 
-        ResponseFuture::Pending {
-            retry: Retry::new(request, dispatch),
-        }
+        ResponseFuture::Pending(Retry::new(request, dispatch))
     }
 }
 
 // ===== impl ResponseFuture =====
 
-impl<C, R> Future for ResponseFuture<C, R>
+impl<F, T> Future for ResponseFuture<F>
 where
-    Dispatch<C, R>: Attempt<Output = Response<Incoming>, State: Unpin>,
+    F: Future<Output = Result<T, BoxError>> + Unpin,
 {
-    type Output = Result<Response<Incoming>, BoxError>;
+    type Output = Result<T, BoxError>;
 
     fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
-        match self.project() {
-            ResponseFutureProj::Pending { retry } => retry.poll(cx),
-            ResponseFutureProj::Error { error } => match error.take() {
+        match self.get_mut() {
+            Self::Pending(future) => Pin::new(future).poll(cx),
+            Self::Error(error) => match error.take() {
                 Some(error) => Poll::Ready(Err(error.into())),
                 None => Poll::Pending,
             },
@@ -202,7 +178,8 @@ mod tests {
         Body, Version,
         client::{
             error::{self, ErrorKind},
-            pool, proto, upgrade,
+            pool, proto,
+            upgrade::{self, Plan},
         },
         config::{ConnectConfig, RequestConfig},
         conn::{Conn, Unnameable},
@@ -255,6 +232,37 @@ mod tests {
     }
 
     #[test]
+    fn preparation_errors_are_reported_once_in_validation_order() {
+        let mut client = client(Config::default(), |_| {
+            panic!("invalid request reached dial")
+        });
+        for (method, expected) in [
+            (Method::GET, "client error (UserUnsupportedRequestMethod)"),
+            (
+                Method::CONNECT,
+                "client error (SendRequest): extended CONNECT does not support a request body",
+            ),
+        ] {
+            // Both the body and the selected HTTP version are invalid for Extended CONNECT.
+            let request = http::Request::builder()
+                .method(method)
+                .uri("https://localhost/")
+                .extension(RequestConfig::<Version>::new(Version::HTTP_11))
+                .extension(RequestConfig::<upgrade::Upgrade>::new(Some(
+                    upgrade::Upgrade::extended_connect("chat"),
+                )))
+                .body(Body::from("payload"))
+                .unwrap();
+            let mut task = tokio_test::task::spawn(client.call(request));
+            let Poll::Ready(Err(error)) = task.poll() else {
+                panic!("preparation must fail on the first poll");
+            };
+            assert_eq!(error.to_string(), expected);
+            assert!(task.poll().is_pending());
+        }
+    }
+
+    #[test]
     fn entry_checks_reject_requests_and_strip_userinfo_before_keying() {
         let connect_config = RequestConfig::new(ConnectConfig::default());
         let auto = RequestConfig::default();
@@ -298,9 +306,17 @@ mod tests {
             |uri| prepare(http::Request::get(uri).body(Body::default()).unwrap()).unwrap();
         let (_, plain) = prepare_uri("http://localhost/");
         let (userinfo_req, userinfo) = prepare_uri("http://user:pw@localhost/");
-        assert!(plain.key.is_some());
+        let Plan::Pooled {
+            key,
+            protocol: None,
+        } = plain.plan
+        else {
+            panic!("ordinary requests must use the pool");
+        };
         assert_eq!(userinfo_req.uri(), "http://localhost/");
-        assert_eq!(userinfo.key, plain.key);
+        assert!(
+            matches!(userinfo.plan, Plan::Pooled { key: other, protocol: None } if other == key)
+        );
 
         let prepare_upgrade = |method: Method,
                                request_version: Option<Version>,
@@ -327,7 +343,7 @@ mod tests {
         let (_, plain_https) = prepare_uri("https://localhost/");
         let http1 =
             prepare_upgrade(Method::GET, None, Version::AUTO, upgrade::Upgrade::http1()).unwrap();
-        assert!(http1.key.is_none() && http1.upgrade.is_none());
+        assert!(matches!(http1.plan, Plan::Dedicated));
 
         let adaptive = prepare_upgrade(
             Method::GET,
@@ -336,10 +352,14 @@ mod tests {
             upgrade::Upgrade::adaptive(upgrade::Protocol::WEBSOCKET),
         )
         .unwrap();
-        assert!(adaptive.key.is_none());
+        #[cfg(not(feature = "http2"))]
+        assert!(matches!(adaptive.plan, Plan::Dedicated));
         #[cfg(feature = "http2")]
         {
-            assert_eq!(adaptive.upgrade.adaptive_key(), plain_https.key.as_ref());
+            let Plan::Pooled { key, .. } = plain_https.plan else {
+                panic!("ordinary HTTPS requests must use the pool");
+            };
+            assert!(matches!(adaptive.plan, Plan::Adaptive { key: probe, .. } if probe == key));
 
             // Explicit HTTP/1.1 suppresses H2 probing even on an HTTP/2-only client.
             let adaptive_h1 = prepare_upgrade(
@@ -349,7 +369,7 @@ mod tests {
                 upgrade::Upgrade::adaptive(upgrade::Protocol::WEBSOCKET),
             )
             .unwrap();
-            assert!(adaptive_h1.key.is_none() && adaptive_h1.upgrade.is_none());
+            assert!(matches!(adaptive_h1.plan, Plan::Dedicated));
 
             // Explicit Auto probes the Auto pool group even on an HTTP/1-only client.
             let adaptive_auto = prepare_upgrade(
@@ -359,9 +379,8 @@ mod tests {
                 upgrade::Upgrade::adaptive(upgrade::Protocol::WEBSOCKET),
             )
             .unwrap();
-            assert_eq!(
-                adaptive_auto.upgrade.adaptive_key(),
-                plain_https.key.as_ref()
+            assert!(
+                matches!(adaptive_auto.plan, Plan::Adaptive { key: probe, .. } if probe == key)
             );
         }
 
@@ -465,7 +484,7 @@ mod tests {
                 upgrade::Upgrade::adaptive(upgrade::Protocol::from_static("custom")),
             )
             .unwrap();
-            assert!(adaptive_h3.key.is_none() && adaptive_h3.upgrade.is_none());
+            assert!(matches!(adaptive_h3.plan, Plan::Dedicated));
         }
     }
 
@@ -483,7 +502,7 @@ mod tests {
                 .body(Body::from("payload"))
                 .unwrap();
             let prepared = Prepared::prepare(&mut request, &auto, &connect_config).unwrap();
-            assert!(prepared.key.is_some());
+            assert!(matches!(prepared.plan, Plan::Pooled { .. }));
 
             let mut retry = Retry::new(request, |mut request: http::Request<Body>| {
                 calls += 1;
@@ -769,10 +788,13 @@ mod tests {
             let original = request.headers().clone();
             let version = RequestConfig::new(client_version);
             let prepared = Prepared::prepare(&mut request, &version, &connect_config).unwrap();
-            let ((), state) = prepared
-                .upgrade
-                .try_adaptive(&mut request, |_| Some(()), |_| target_version)
-                .unwrap();
+            let Plan::Adaptive {
+                protocol: probe, ..
+            } = prepared.plan
+            else {
+                panic!("empty upgrade requests must probe the multiplexed pool");
+            };
+            let state = upgrade::State::adapt(&mut request, target_version, &probe).unwrap();
 
             assert!(state.is_extended_connect());
             assert_eq!(request.method(), Method::CONNECT);
@@ -838,7 +860,7 @@ mod tests {
                 .body(body)
                 .unwrap();
             let prepared = Prepared::prepare(&mut request, &auto, &connect_config).unwrap();
-            assert!(prepared.key.is_none() && prepared.upgrade.is_none());
+            assert!(matches!(prepared.plan, Plan::Dedicated));
         }
 
         // Explicit extended CONNECT rejects non-empty or unknown-length bodies before sending.
@@ -876,7 +898,7 @@ mod tests {
             let mut state = upgrade::State::none();
             assert_eq!(
                 prepared
-                    .upgrade
+                    .plan
                     .reconcile(&mut get, &mut state, http::Version::HTTP_11, Some(false))
                     .unwrap_err()
                     .to_string(),
@@ -884,8 +906,8 @@ mod tests {
             );
             assert_eq!(
                 prepared
-                    .upgrade
-                    .reconcile(&mut get, &mut state, http::Version::HTTP_2, Some(true))
+                    .plan
+                    .reconcile(&mut get, &mut state, http::Version::HTTP_2, Some(false))
                     .unwrap_err()
                     .to_string(),
                 "client error (UserUnsupportedRequestMethod)"
@@ -896,12 +918,12 @@ mod tests {
                 .unwrap();
             assert_eq!(
                 prepared
-                    .upgrade
+                    .plan
                     .reconcile(
                         &mut connect_with_body,
                         &mut state,
                         http::Version::HTTP_2,
-                        Some(true)
+                        Some(false)
                     )
                     .unwrap_err()
                     .to_string(),

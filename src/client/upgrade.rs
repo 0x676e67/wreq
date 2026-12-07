@@ -22,8 +22,8 @@ use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use super::error::{self, ErrorKind};
 use crate::{
     Error, Version,
-    config::{RequestConfig, impl_request_config_value},
-    reuse,
+    config::{ConnectConfig, RequestConfig, impl_request_config_value},
+    conn, reuse,
 };
 
 /// A bidirectional stream from an HTTP upgrade or CONNECT tunnel.
@@ -55,11 +55,18 @@ enum Kind {
     Adaptive(Protocol),
 }
 
-/// Prepared upgrade plan consumed by `svc` across connection checkouts and retries.
+/// Connection selection and upgrade protocol shared by all attempts.
 pub(super) enum Plan {
-    None,
-    ExtendedConnect(Protocol),
-    Adaptive { key: reuse::Key, protocol: Protocol },
+    Pooled {
+        key: reuse::Key,
+        protocol: Option<Protocol>,
+    },
+    Dedicated,
+    /// Probe this key only for an established sender, otherwise dial dedicated HTTP/1.
+    Adaptive {
+        key: reuse::Key,
+        protocol: Protocol,
+    },
 }
 
 /// Per-attempt upgrade state carried while a request is in flight.
@@ -412,14 +419,15 @@ impl Plan {
     #[inline]
     pub(super) fn new(
         upgrade: Option<Upgrade>,
-        version: Version,
+        request: &conn::Request<ConnectConfig>,
         probe: Version,
         is_https: bool,
         empty_body: bool,
-        reuse_key: impl FnOnce(Version) -> reuse::Key,
     ) -> Result<Self, error::Error> {
-        let plan = match upgrade.map(|upgrade| upgrade.0) {
-            None | Some(Kind::Http1) => Self::None,
+        let version = request.version();
+        let protocol = match upgrade.map(|upgrade| upgrade.0) {
+            None => None,
+            Some(Kind::Http1) => return Ok(Self::Dedicated),
             Some(Kind::ExtendedConnect(proto)) => {
                 empty_body.ok_or_else(extended_connect_body_unsupported)?;
                 let supported = match version {
@@ -437,7 +445,7 @@ impl Plan {
                         "extended CONNECT requires HTTP/2 or HTTP/3",
                     ));
                 }
-                Self::ExtendedConnect(proto)
+                Some(proto)
             }
             Some(Kind::Adaptive(proto)) => {
                 let can_probe = empty_body
@@ -450,35 +458,20 @@ impl Plan {
                     };
                 #[cfg(not(feature = "http3"))]
                 let _ = is_https;
-                if can_probe {
+                return Ok(if can_probe {
                     Self::Adaptive {
-                        key: reuse_key(probe),
+                        key: request.reuse_key(probe),
                         protocol: proto,
                     }
                 } else {
-                    Self::None
-                }
+                    Self::Dedicated
+                });
             }
         };
-        Ok(plan)
-    }
-
-    /// Probes an established H2/H3 connection for an adaptive upgrade and rewrites `request`.
-    ///
-    /// Returns `None` untouched on a miss or if the checked-out version cannot encode `:protocol`.
-    #[inline]
-    pub(super) fn try_adaptive<B, C>(
-        &self,
-        request: &mut http::Request<B>,
-        checkout: impl FnOnce(&reuse::Key) -> Option<C>,
-        version: impl FnOnce(&C) -> http::Version,
-    ) -> Option<(C, State)> {
-        let Self::Adaptive { key, protocol } = self else {
-            return None;
-        };
-        let conn = checkout(key)?;
-        let state = State::adapt(request, version(&conn), protocol)?;
-        Some((conn, state))
+        Ok(Self::Pooled {
+            key: request.reuse_key(version),
+            protocol,
+        })
     }
 
     /// Attaches or validates Extended CONNECT `:protocol` extensions for `version` and records
@@ -494,7 +487,11 @@ impl Plan {
         if matches!(state, State::Adaptive(_)) {
             return Ok(());
         }
-        let next = if let Self::ExtendedConnect(protocol) = self {
+        let next = if let Self::Pooled {
+            protocol: Some(protocol),
+            ..
+        } = self
+        {
             protocol.insert_into(request, version)?;
             State::ExtendedConnect
         } else if matched_extended_connect(request, version)? {
@@ -507,21 +504,6 @@ impl Plan {
         }
         *state = next;
         Ok(())
-    }
-
-    #[cfg(test)]
-    #[must_use]
-    pub(super) fn is_none(&self) -> bool {
-        matches!(self, Self::None)
-    }
-
-    #[must_use]
-    #[cfg(all(test, feature = "http2"))]
-    pub(super) fn adaptive_key(&self) -> Option<&reuse::Key> {
-        match self {
-            Self::Adaptive { key, .. } => Some(key),
-            _ => None,
-        }
     }
 }
 
@@ -541,7 +523,7 @@ impl State {
     /// [RFC 8441 §5]: https://www.rfc-editor.org/rfc/rfc8441#section-5
     /// [RFC 9220 §3]: https://www.rfc-editor.org/rfc/rfc9220#section-3
     #[must_use]
-    fn adapt<B>(
+    pub(super) fn adapt<B>(
         request: &mut http::Request<B>,
         version: http::Version,
         protocol: &Protocol,
