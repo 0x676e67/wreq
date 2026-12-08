@@ -31,7 +31,7 @@ use crate::cookie::CookieStore;
 use crate::{
     Body, Version,
     config::{ConnectConfig, RequestConfig},
-    conn::{self, Conn, Unnameable},
+    conn::{self, Conn, Mode, Unnameable},
     ext::UriExt,
     reuse,
     rt::{DynRuntime, Executor, Timer},
@@ -66,6 +66,22 @@ pub(super) struct Client<C = conn::ConnectService, R = DynRuntime> {
 pub(super) enum ResponseFuture<F> {
     Pending(F),
     Error(Option<error::Error>),
+}
+
+/// Resolves the effective version after request overrides and client defaults.
+fn connection_mode(version: Option<Version>) -> Result<Mode, error::Error> {
+    match version {
+        None => Ok(Mode::Auto),
+        Some(Version::HTTP_10 | Version::HTTP_11) => Ok(Mode::Http1),
+        #[cfg(feature = "http2")]
+        Some(Version::HTTP_2) => Ok(Mode::Http2),
+        #[cfg(feature = "http3")]
+        Some(Version::HTTP_3) => Ok(Mode::Http3),
+        Some(_unsupported) => {
+            warn!("Request has unsupported version: {:?}", _unsupported);
+            Err(error::Error::from_kind(ErrorKind::UserUnsupportedVersion))
+        }
+    }
 }
 
 // ===== impl Client =====
@@ -103,23 +119,13 @@ impl<C, R> Client<C, R> {
     fn prepare(&self, request: &mut http::Request<Body>) -> Result<Dispatch<C, R>, error::Error> {
         // Reject unsupported wire versions and HTTP/1.0 CONNECT (RFC 9110 §9.3.6):
         // https://www.rfc-editor.org/rfc/rfc9110#section-9.3.6
-        match request.version() {
-            http::Version::HTTP_10 if request.method() == Method::CONNECT => {
-                warn!("CONNECT is not allowed for HTTP/1.0");
-                return Err(error::Error::from_kind(
-                    ErrorKind::UserUnsupportedRequestMethod,
-                ));
-            }
-            http::Version::HTTP_10 | http::Version::HTTP_11 => {}
-            #[cfg(feature = "http2")]
-            http::Version::HTTP_2 => {}
-            #[cfg(feature = "http3")]
-            http::Version::HTTP_3 => {}
-            _unsupported => {
-                warn!("Request has unsupported version: {:?}", _unsupported);
-                return Err(error::Error::from_kind(ErrorKind::UserUnsupportedVersion));
-            }
+        if request.version() == http::Version::HTTP_10 && request.method() == Method::CONNECT {
+            warn!("CONNECT is not allowed for HTTP/1.0");
+            return Err(error::Error::from_kind(
+                ErrorKind::UserUnsupportedRequestMethod,
+            ));
         }
+        connection_mode(Some(request.version().into()))?;
 
         // Strip URI userinfo before taking the origin (RFC 9110 §4.2.4):
         // https://www.rfc-editor.org/rfc/rfc9110#section-4.2.4
@@ -145,33 +151,24 @@ impl<C, R> Client<C, R> {
 
         // Resolve the request override or client default for adaptive probing and dispatch.
         let is_https = request.uri().is_https();
-        #[cfg(feature = "http2")]
-        let requested = match requested {
+        let selected = requested.or(self.version.as_ref().copied());
+        let probe = match requested {
             // A request-level HTTPS preference negotiates unless the client requires HTTP/2.
+            #[cfg(feature = "http2")]
             Some(Version::HTTP_2)
                 if is_https && self.version.as_ref() != Some(&Version::HTTP_2) =>
             {
-                Some(Version::AUTO)
+                Mode::Auto
             }
-            other => other,
+            _ => connection_mode(selected)?,
         };
-        let probe = requested
-            .or_else(|| self.version.as_ref().copied())
-            .unwrap_or(Version::AUTO);
 
-        // Adaptive handshakes only dial HTTP/1.1. Keep the original version for pool lookup.
-        let version = if adaptive { Version::HTTP_11 } else { probe };
-
-        // Reject versions disabled at compile time or unsupported on the wire (e.g. HTTP/0.9).
-        if !version.is_supported() {
-            warn!("Request has unsupported version: {:?}", version);
-            return Err(error::Error::from_kind(ErrorKind::UserUnsupportedVersion));
-        }
+        // Adaptive handshakes probe the original pool but only dial HTTP/1.1.
+        let mode = if adaptive { Mode::Http1 } else { probe };
 
         // Re-check HTTP/1.0 CONNECT after applying `Version::HTTP_10` config overrides.
-        if (version == Version::HTTP_10 || requested == Some(Version::HTTP_10))
-            && request.method() == Method::CONNECT
-        {
+        let http10 = !adaptive && selected == Some(Version::HTTP_10);
+        if http10 && request.method() == Method::CONNECT {
             warn!("CONNECT is not allowed for HTTP/1.0");
             return Err(error::Error::from_kind(
                 ErrorKind::UserUnsupportedRequestMethod,
@@ -188,23 +185,17 @@ impl<C, R> Client<C, R> {
         // HTTP/3 has no cleartext form; an https-to-http redirect also ends here (RFC 9114 §3.1):
         // https://www.rfc-editor.org/rfc/rfc9114#section-3.1
         #[cfg(feature = "http3")]
-        if version == Version::HTTP_3 && !is_https {
+        if mode == Mode::Http3 && !is_https {
             warn!("HTTP/3 requires an https URI");
             return Err(error::Error::from_kind(ErrorKind::UserUnsupportedVersion)
                 .with_context("HTTP/3 requires an https URI"));
         }
 
-        // Sync the wire version for explicit HTTP/1 or Auto overrides before dispatch;
-        // multiplexed connections overwrite it in `dispatch::reconcile`.
-        match requested {
-            Some(Version::AUTO | Version::HTTP_11) => {
-                *request.version_mut() = http::Version::HTTP_11;
-            }
-            Some(Version::HTTP_10) => *request.version_mut() = http::Version::HTTP_10,
-            None if version == Version::HTTP_10 => {
-                *request.version_mut() = http::Version::HTTP_10;
-            }
-            _ => {}
+        // Keep the HTTP/1 wire version for ALPN fallback. Multiplexed senders replace it.
+        if http10 {
+            *request.version_mut() = http::Version::HTTP_10;
+        } else if requested.is_some() && matches!(mode, Mode::Auto | Mode::Http1) {
+            *request.version_mut() = http::Version::HTTP_11;
         }
 
         // Merge per-request connection options over client defaults and freeze the pool key.
@@ -213,7 +204,7 @@ impl<C, R> Client<C, R> {
             .remove(request.extensions_mut())
             .unwrap_or_default()
             .with_base(self.config.as_ref());
-        let target = conn::Request::new(origin, version, config);
+        let target = conn::Request::new(origin, mode, config);
         let plan = upgrade::Plan::new(
             upgrade,
             &target,

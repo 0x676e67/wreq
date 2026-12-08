@@ -985,7 +985,7 @@ impl<T: Into<Body>> From<http::Request<T>> for Request {
 impl From<Request> for http::Request<Body> {
     #[inline]
     fn from(req: Request) -> http::Request<Body> {
-        let version = req.version().and_then(Version::into_inner);
+        let version = req.version().map(Version::into_inner);
         let mut request = req.0.map(|body| body.unwrap_or_else(Body::empty));
         // Protocol validation and encoding must see the request-local wire version.
         if let Some(version) = version {

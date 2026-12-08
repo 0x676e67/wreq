@@ -27,7 +27,8 @@ use super::error::{self, ErrorKind};
 use crate::{
     Error, Version,
     config::{ConnectConfig, RequestConfig, impl_request_config_value},
-    conn, reuse,
+    conn::{self, Mode},
+    reuse,
 };
 
 /// A bidirectional stream from an HTTP upgrade or CONNECT tunnel.
@@ -374,7 +375,7 @@ impl Upgrade {
     ) -> Result<bool, error::Error> {
         match self.kind {
             Kind::Adaptive => match request_version.unwrap_or(wire_version.into()) {
-                Version::AUTO | Version::HTTP_11 => Ok(true),
+                Version::HTTP_11 => Ok(true),
                 Version::HTTP_10 if *method == Method::CONNECT => Err(error::Error::from_kind(
                     ErrorKind::UserUnsupportedRequestMethod,
                 )),
@@ -404,11 +405,20 @@ impl Plan {
     pub(super) fn new(
         upgrade: Option<Upgrade>,
         request: &conn::Request<ConnectConfig>,
-        pool_version: Option<Version>,
+        pool_mode: Option<Mode>,
         is_https: bool,
         body: &crate::Body,
     ) -> Result<Self, error::Error> {
-        let version = request.version();
+        let supports_extended_connect = |mode| match mode {
+            Mode::Auto => cfg!(feature = "http2"),
+            Mode::Http1 => false,
+            #[cfg(feature = "http2")]
+            Mode::Http2 => true,
+            #[cfg(feature = "http3")]
+            Mode::Http3 => is_https,
+        };
+        #[cfg(not(feature = "http3"))]
+        let _ = is_https;
         let protocol = match upgrade {
             None => None,
             Some(Upgrade {
@@ -417,14 +427,7 @@ impl Plan {
             }) => {
                 body.is_end_stream()
                     .ok_or_else(extended_connect_body_unsupported)?;
-                let supported = match version {
-                    #[cfg(feature = "http2")]
-                    Version::AUTO | Version::HTTP_2 => true,
-                    #[cfg(feature = "http3")]
-                    Version::HTTP_3 => true,
-                    _ => false,
-                };
-                if !supported {
+                if !supports_extended_connect(request.mode()) {
                     return Err(unsupported_version(
                         "extended CONNECT requires HTTP/2 or HTTP/3",
                     ));
@@ -435,30 +438,23 @@ impl Plan {
                 kind: Kind::Adaptive,
                 protocol,
             }) => {
-                let Some(probe) = pool_version else {
+                let Some(probe) = pool_mode else {
                     return Ok(Self::Dedicated);
                 };
-                let can_probe = match probe {
-                    #[cfg(feature = "http2")]
-                    Version::AUTO | Version::HTTP_2 => true,
-                    #[cfg(feature = "http3")]
-                    Version::HTTP_3 => is_https,
-                    _ => false,
-                };
-                #[cfg(not(feature = "http3"))]
-                let _ = is_https;
-                return Ok(if can_probe && body.is_end_stream() {
-                    Self::Adaptive {
-                        key: request.reuse_key(probe),
-                        protocol,
-                    }
-                } else {
-                    Self::Dedicated
-                });
+                return Ok(
+                    if supports_extended_connect(probe) && body.is_end_stream() {
+                        Self::Adaptive {
+                            key: request.reuse_key(probe),
+                            protocol,
+                        }
+                    } else {
+                        Self::Dedicated
+                    },
+                );
             }
         };
         Ok(Self::Standard {
-            key: pool_version.map(|version| request.reuse_key(version)),
+            key: pool_mode.map(|mode| request.reuse_key(mode)),
             protocol,
         })
     }

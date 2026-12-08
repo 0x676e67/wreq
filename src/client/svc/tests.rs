@@ -115,7 +115,7 @@ fn disabled_pool_skips_keys_without_losing_extended_connect() {
     let mut config = Config::default();
     config.pool_config.max_idle_per_host = 0;
     let mut svc = client(config, no_connect);
-    let mut prepare = |method: Method, upgrade: Option<Upgrade>, version: Version| {
+    let mut prepare = |method: Method, upgrade: Option<Upgrade>, version: Option<Version>| {
         let mut request = http::Request::builder()
             .method(method)
             .uri("https://localhost/")
@@ -126,14 +126,14 @@ fn disabled_pool_skips_keys_without_losing_extended_connect() {
         svc.prepare(&mut request).unwrap().plan
     };
     assert!(matches!(
-        prepare(Method::GET, None, Version::AUTO),
+        prepare(Method::GET, None, None),
         Plan::Standard {
             key: None,
             protocol: None
         }
     ));
     assert!(matches!(
-        prepare(Method::GET, Some(Upgrade::adaptive("chat")), Version::AUTO),
+        prepare(Method::GET, Some(Upgrade::adaptive("chat")), None),
         Plan::Dedicated
     ));
     #[cfg(any(feature = "http2", feature = "http3"))]
@@ -141,7 +141,7 @@ fn disabled_pool_skips_keys_without_losing_extended_connect() {
         let mut assert_extended_connect = |version| {
             let upgrade = Upgrade::extended_connect(Protocol::WEBSOCKET);
             assert!(matches!(
-                prepare(Method::CONNECT, Some(upgrade), version),
+                prepare(Method::CONNECT, Some(upgrade), Some(version)),
                 Plan::Standard { key: None, protocol: Some(protocol) } if protocol == Protocol::WEBSOCKET
             ));
         };
@@ -210,14 +210,13 @@ fn entry_checks_reject_requests_and_strip_userinfo_before_keying() {
 
     let prepare_upgrade = |method: Method,
                            request_version: Option<Version>,
-                           client_version: Version,
+                           client_version: Option<Version>,
                            upgrade: Upgrade| {
         let mut builder = upgrade_request(method, upgrade).uri("https://localhost/");
         if let Some(request_version) = request_version {
-            if let Some(wire) = request_version.into_inner() {
-                builder = builder.version(wire);
-            }
-            builder = builder.extension(RequestConfig::<Version>::new(request_version));
+            builder = builder
+                .version(request_version.into_inner())
+                .extension(RequestConfig::<Version>::new(request_version));
         }
         let mut request = builder.body(Body::default()).unwrap();
         let mut configured = svc.clone();
@@ -237,7 +236,7 @@ fn entry_checks_reject_requests_and_strip_userinfo_before_keying() {
         .unwrap()
         .plan
     };
-    let adaptive = adaptive_plan(None, Version::AUTO);
+    let adaptive = adaptive_plan(None, None);
     #[cfg(not(feature = "http2"))]
     assert!(matches!(adaptive, Plan::Dedicated));
     #[cfg(feature = "http2")]
@@ -248,12 +247,14 @@ fn entry_checks_reject_requests_and_strip_userinfo_before_keying() {
         assert!(matches!(adaptive, Plan::Adaptive { key: probe, .. } if probe == key));
 
         // Explicit HTTP/1.1 suppresses H2 probing even on an HTTP/2-only client.
-        let adaptive_h1 = adaptive_plan(Some(Version::HTTP_11), Version::HTTP_2);
+        let adaptive_h1 = adaptive_plan(Some(Version::HTTP_11), Some(Version::HTTP_2));
         assert!(matches!(adaptive_h1, Plan::Dedicated));
 
-        // Explicit Auto probes the Auto pool group even on an HTTP/1-only client.
-        let adaptive_auto = adaptive_plan(Some(Version::AUTO), Version::HTTP_11);
-        assert!(matches!(adaptive_auto, Plan::Adaptive { key: probe, .. } if probe == key));
+        // Without a request override, an HTTP/1-only client never probes a multiplexed pool.
+        assert!(matches!(
+            adaptive_plan(None, Some(Version::HTTP_11)),
+            Plan::Dedicated
+        ));
     }
 
     // A middleware can supply the HTTP/1.0 wire version or a separate version override.
@@ -289,18 +290,16 @@ fn entry_checks_reject_requests_and_strip_userinfo_before_keying() {
         );
     }
 
-    for (method, request_version, client_version, upgrade, expected) in [
+    for (method, request_version, upgrade, expected) in [
         (
             Method::GET,
             None,
-            Version::AUTO,
             Upgrade::extended_connect(Protocol::WEBSOCKET),
             "client error (UserUnsupportedRequestMethod)",
         ),
         (
             Method::CONNECT,
             Some(Version::HTTP_11),
-            Version::AUTO,
             Upgrade::extended_connect(Protocol::WEBSOCKET),
             "client error (UserUnsupportedVersion): extended CONNECT requires HTTP/2 or HTTP/3",
         ),
@@ -308,7 +307,6 @@ fn entry_checks_reject_requests_and_strip_userinfo_before_keying() {
         (
             Method::GET,
             Some(Version::HTTP_2),
-            Version::AUTO,
             Upgrade::adaptive("chat"),
             "client error (UserUnsupportedVersion)",
         ),
@@ -316,13 +314,12 @@ fn entry_checks_reject_requests_and_strip_userinfo_before_keying() {
         (
             Method::GET,
             Some(Version::HTTP_3),
-            Version::AUTO,
             Upgrade::adaptive("chat"),
             "client error (UserUnsupportedVersion)",
         ),
     ] {
         assert_eq!(
-            prepare_upgrade(method, request_version, client_version, upgrade)
+            prepare_upgrade(method, request_version, None, upgrade)
                 .err()
                 .unwrap()
                 .to_string(),
@@ -336,7 +333,7 @@ fn entry_checks_reject_requests_and_strip_userinfo_before_keying() {
         let explicit_h3 = prepare_upgrade(
             Method::CONNECT,
             None,
-            Version::HTTP_3,
+            Some(Version::HTTP_3),
             Upgrade::extended_connect("bad name"),
         )
         .unwrap();
@@ -350,7 +347,7 @@ fn entry_checks_reject_requests_and_strip_userinfo_before_keying() {
         let adaptive_h3 = prepare_upgrade(
             Method::GET,
             None,
-            Version::HTTP_3,
+            Some(Version::HTTP_3),
             Upgrade::adaptive("bad name"),
         )
         .unwrap();
@@ -612,7 +609,7 @@ fn adaptive_upgrade_is_restored_after_extended_connect() {
         #[cfg(feature = "http2")]
         (
             Method::GET,
-            Version::AUTO,
+            None,
             http::Version::HTTP_2,
             Protocol::WEBSOCKET,
             ["origin", "x-keep"].as_slice(),
@@ -620,7 +617,7 @@ fn adaptive_upgrade_is_restored_after_extended_connect() {
         #[cfg(feature = "http3")]
         (
             Method::GET,
-            Version::HTTP_3,
+            Some(Version::HTTP_3),
             http::Version::HTTP_3,
             Protocol::WEBSOCKET,
             ["origin", "x-keep"].as_slice(),
@@ -628,7 +625,7 @@ fn adaptive_upgrade_is_restored_after_extended_connect() {
         #[cfg(feature = "http2")]
         (
             Method::POST,
-            Version::HTTP_2,
+            Some(Version::HTTP_2),
             http::Version::HTTP_2,
             Protocol::from_static("custom"),
             ["origin", "sec-websocket-key", "x-keep"].as_slice(),
@@ -636,7 +633,7 @@ fn adaptive_upgrade_is_restored_after_extended_connect() {
         #[cfg(feature = "http3")]
         (
             Method::POST,
-            Version::HTTP_3,
+            Some(Version::HTTP_3),
             http::Version::HTTP_3,
             Protocol::from(String::from("Chat.v2+test")),
             ["origin", "sec-websocket-key", "x-keep"].as_slice(),
