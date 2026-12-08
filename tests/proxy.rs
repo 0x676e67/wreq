@@ -69,6 +69,41 @@ async fn http_proxy_basic_auth() {
 }
 
 #[tokio::test]
+async fn http_proxy_headers_on_explicit_connect() {
+    let server = server::http(|req| async move {
+        assert_eq!(req.method(), http::Method::CONNECT);
+        assert_eq!(req.uri(), "connect.test:8443");
+        assert_eq!(
+            req.headers()["proxy-authorization"],
+            "Basic QWxhZGRpbjpvcGVuIHNlc2FtZQ=="
+        );
+        assert_eq!(req.headers()["x-custom-header"], "value");
+
+        // Reject the request after inspecting it so no tunnel is established.
+        http::Response::builder()
+            .status(http::StatusCode::FORBIDDEN)
+            .body(Default::default())
+            .unwrap()
+    });
+    let mut headers = http::HeaderMap::new();
+    headers.insert("x-custom-header", "value".parse().unwrap());
+    let proxy = wreq::Proxy::http(format!("http://{}", server.addr()))
+        .unwrap()
+        .basic_auth("Aladdin", "open sesame")
+        .custom_http_headers(headers);
+    let res = Client::builder()
+        .proxy(proxy)
+        .build()
+        .unwrap()
+        .request(http::Method::CONNECT, "http://connect.test:8443/")
+        .version(http::Version::HTTP_11)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(res.status(), http::StatusCode::FORBIDDEN);
+}
+
+#[tokio::test]
 async fn http_proxy_basic_auth_parsed() {
     let url = "http://hyper.rs.local/prox";
     let server = server::http(move |req| {
