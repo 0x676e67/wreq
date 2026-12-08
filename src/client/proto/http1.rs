@@ -190,13 +190,16 @@ impl<B> Connection<B> {
             req.headers_mut().insert(HOST, host);
         }
 
-        // Adjust the request URI based on the connection type and HTTP method.
+        // CONNECT uses authority-form even through a forward proxy.
+        let is_proxied = self.connected.is_proxied();
         if req.method() == Method::CONNECT {
             authority_form(req.uri_mut())?;
-        } else if self.connected.is_proxied() {
-            self.connected.apply_proxy_headers(req.headers_mut());
-        } else {
+        } else if !is_proxied {
             origin_form(req.uri_mut())?;
+        }
+
+        if is_proxied {
+            self.connected.apply_proxy_headers(req.headers_mut());
         }
 
         Ok(self.tx.try_send_request(req))
