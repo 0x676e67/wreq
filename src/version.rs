@@ -36,41 +36,6 @@ impl Version {
     /// `HTTP/3.0`
     pub const HTTP_3: Self = Self(Some(http::Version::HTTP_3));
 
-    /// Returns `true` if this version is supported under the enabled Cargo features.
-    #[inline]
-    #[must_use]
-    pub(crate) const fn is_supported(self) -> bool {
-        match self.0 {
-            None | Some(http::Version::HTTP_10 | http::Version::HTTP_11) => true,
-            #[cfg(feature = "http2")]
-            Some(http::Version::HTTP_2) => true,
-            #[cfg(feature = "http3")]
-            Some(http::Version::HTTP_3) => true,
-            _ => false,
-        }
-    }
-
-    /// Returns `true` for fixed HTTP/1.0 or HTTP/1.1 selections.
-    #[cfg(any(feature = "http2", feature = "http3"))]
-    #[inline]
-    #[must_use]
-    pub(crate) const fn is_http1(self) -> bool {
-        matches!(
-            self.0,
-            Some(http::Version::HTTP_10 | http::Version::HTTP_11)
-        )
-    }
-
-    /// Normalizes minor HTTP/1 versions so HTTP/1.0 and HTTP/1.1 share one connection pool group.
-    #[inline]
-    #[must_use]
-    pub(crate) const fn for_pool(self) -> Self {
-        match self.0 {
-            Some(http::Version::HTTP_10) => Self::HTTP_11,
-            _ => self,
-        }
-    }
-
     /// Returns the inner [`http::Version`] for fixed selections, or `None` for [`Self::AUTO`].
     #[inline]
     #[must_use]

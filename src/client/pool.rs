@@ -651,7 +651,7 @@ where
                 // Keep a weak handle to the group mutex for direct mux generation
                 // discard without locking the outer map; HTTP/1 never uses it.
                 #[cfg(any(feature = "http2", feature = "http3"))]
-                let group = if request.version().is_http1() {
+                let group = if request.version() == Version::HTTP_11 {
                     std::sync::Weak::new()
                 } else {
                     Arc::downgrade(&shared)
@@ -886,7 +886,7 @@ impl<C, R: Executor + Timer + Clone + 'static> PoolTargeter<C, R> {
         // Fixed protocol modes use smaller service graphs; only Auto needs both
         // pools and negotiation: https://github.com/hyperium/hyper/issues/3948
         match request.version() {
-            Version::HTTP_10 | Version::HTTP_11 => {
+            Version::HTTP_11 => {
                 let service = self.http1_pool(&state, &shared, config).layer(connect());
                 Arc::new(ServiceEntry { service, state })
             }

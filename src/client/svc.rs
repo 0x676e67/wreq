@@ -68,6 +68,21 @@ pub(super) enum ResponseFuture<F> {
     Error(Option<error::Error>),
 }
 
+/// Checks both the incoming wire version and the version selected after applying overrides.
+fn validate_version(version: Version) -> Result<(), error::Error> {
+    match version {
+        Version::AUTO | Version::HTTP_10 | Version::HTTP_11 => Ok(()),
+        #[cfg(feature = "http2")]
+        Version::HTTP_2 => Ok(()),
+        #[cfg(feature = "http3")]
+        Version::HTTP_3 => Ok(()),
+        _ => {
+            warn!("Request has unsupported version: {:?}", version);
+            Err(error::Error::from_kind(ErrorKind::UserUnsupportedVersion))
+        }
+    }
+}
+
 // ===== impl Client =====
 
 impl Client {
@@ -103,23 +118,13 @@ impl<C, R> Client<C, R> {
     fn prepare(&self, request: &mut http::Request<Body>) -> Result<Dispatch<C, R>, error::Error> {
         // Reject unsupported wire versions and HTTP/1.0 CONNECT (RFC 9110 §9.3.6):
         // https://www.rfc-editor.org/rfc/rfc9110#section-9.3.6
-        match request.version() {
-            http::Version::HTTP_10 if request.method() == Method::CONNECT => {
-                warn!("CONNECT is not allowed for HTTP/1.0");
-                return Err(error::Error::from_kind(
-                    ErrorKind::UserUnsupportedRequestMethod,
-                ));
-            }
-            http::Version::HTTP_10 | http::Version::HTTP_11 => {}
-            #[cfg(feature = "http2")]
-            http::Version::HTTP_2 => {}
-            #[cfg(feature = "http3")]
-            http::Version::HTTP_3 => {}
-            _unsupported => {
-                warn!("Request has unsupported version: {:?}", _unsupported);
-                return Err(error::Error::from_kind(ErrorKind::UserUnsupportedVersion));
-            }
+        if request.version() == http::Version::HTTP_10 && request.method() == Method::CONNECT {
+            warn!("CONNECT is not allowed for HTTP/1.0");
+            return Err(error::Error::from_kind(
+                ErrorKind::UserUnsupportedRequestMethod,
+            ));
         }
+        validate_version(request.version().into())?;
 
         // Strip URI userinfo before taking the origin (RFC 9110 §4.2.4):
         // https://www.rfc-editor.org/rfc/rfc9110#section-4.2.4
@@ -162,11 +167,7 @@ impl<C, R> Client<C, R> {
         // Adaptive handshakes only dial HTTP/1.1. Keep the original version for pool lookup.
         let version = if adaptive { Version::HTTP_11 } else { probe };
 
-        // Reject versions disabled at compile time or unsupported on the wire (e.g. HTTP/0.9).
-        if !version.is_supported() {
-            warn!("Request has unsupported version: {:?}", version);
-            return Err(error::Error::from_kind(ErrorKind::UserUnsupportedVersion));
-        }
+        validate_version(version)?;
 
         // Re-check HTTP/1.0 CONNECT after applying `Version::HTTP_10` config overrides.
         if (version == Version::HTTP_10 || requested == Some(Version::HTTP_10))

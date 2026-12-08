@@ -283,12 +283,20 @@ impl Service<Unnameable> for Connect {
 // ===== impl Request =====
 
 impl<T> Request<T> {
+    /// HTTP/1.0 and HTTP/1.1 share a pool group without changing the wire version.
+    fn pool_version(version: Version) -> Version {
+        match version {
+            Version::HTTP_10 => Version::HTTP_11,
+            _ => version,
+        }
+    }
+
     /// Pairs a normalized origin and selected HTTP version with the connection options.
     #[must_use]
     pub(crate) fn new(uri: Uri, version: Version, body: T) -> Self {
         Self {
             uri,
-            version: version.for_pool(),
+            version: Self::pool_version(version),
             body,
         }
     }
@@ -341,7 +349,7 @@ impl Request<ConnectConfig> {
     /// key.
     #[must_use]
     pub(crate) fn reuse_key(&self, version: Version) -> reuse::Key {
-        let version = version.for_pool();
+        let version = Self::pool_version(version);
         macro_rules! key {
             ($($(#[$attr:meta])* $option:ty),+ $(,)?) => {
                 reuse::Key::new((
@@ -357,9 +365,7 @@ impl Request<ConnectConfig> {
         }
 
         match version {
-            Version::HTTP_10 | Version::HTTP_11 => {
-                key!(tls::TlsOptions, Http1Options)
-            }
+            Version::HTTP_11 => key!(tls::TlsOptions, Http1Options),
             #[cfg(feature = "http2")]
             Version::HTTP_2 => key!(tls::TlsOptions, Http2Options),
             #[cfg(feature = "http3")]

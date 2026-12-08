@@ -311,7 +311,7 @@ async fn finish(
 /// Returns the ALPN override for an explicit stream HTTP version.
 fn alpn(version: Version) -> Option<AlpnProtocol> {
     match version {
-        Version::HTTP_10 | Version::HTTP_11 => Some(AlpnProtocol::HTTP1),
+        Version::HTTP_11 => Some(AlpnProtocol::HTTP1),
         #[cfg(feature = "http2")]
         Version::HTTP_2 => Some(AlpnProtocol::HTTP2),
         _ => None,
