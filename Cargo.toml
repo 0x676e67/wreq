@@ -395,12 +395,12 @@ required-features = ["http2", "tokio-rt"]
 
 [patch.crates-io]
 # Remove once an http3 release includes the connection-wide pseudo-header order, the
-# SETTINGS order builders, the SETTINGS value checks and the client's critical streams
-# opened by the connection driver. Its QUIC adapter and Datagram crates must match its
-# revision.
-http3 = { git = "https://github.com/0x676e67/http3", branch = "main" }
-http3-datagram = { git = "https://github.com/0x676e67/http3", branch = "main" }
-http3-quic = { git = "https://github.com/0x676e67/http3", branch = "main" }
+# SETTINGS order builders, the SETTINGS value checks, custom Extended CONNECT protocol
+# names and the client's critical streams opened by the connection driver. Its QUIC
+# adapter and Datagram crates must match its revision.
+http3 = { git = "https://github.com/0x676e67/http3", rev = "94355eb53bc133af1a9626a8fa6dcf3069ee1959" }
+http3-datagram = { git = "https://github.com/0x676e67/http3", rev = "94355eb53bc133af1a9626a8fa6dcf3069ee1959" }
+http3-quic = { git = "https://github.com/0x676e67/http3", rev = "94355eb53bc133af1a9626a8fa6dcf3069ee1959" }
 quic = { git = "https://github.com/0x676e67/quic", branch = "main" }
 netty = { git = "https://github.com/0x676e67/netty", branch = "main" }
 # Remove once an http2 release includes `Connection::extended_connect_protocol`, ignores

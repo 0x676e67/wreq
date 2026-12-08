@@ -22,12 +22,12 @@ use super::{
         error::{self, ErrorKind},
         pool, upgrade,
     },
-    prepare::Prepared,
     retry::{Attempt, AttemptOutcome, Retryable, Step},
 };
 use crate::{
     Body,
-    conn::{Conn, Unnameable},
+    config::ConnectConfig,
+    conn::{self, Conn, Unnameable},
     ext::UriExt,
     reuse,
     rt::{Executor, Timer},
@@ -38,7 +38,8 @@ pub(in crate::client) struct Dispatch<C, R> {
     pub(super) pool: pool::Pool<reuse::Key, C, R>,
     #[cfg(feature = "cookies")]
     pub(super) cookie_store: Option<Arc<dyn CookieStore>>,
-    pub(super) prepared: Prepared,
+    pub(super) target: conn::Request<ConnectConfig>,
+    pub(super) plan: upgrade::Plan,
 }
 
 /// Per-attempt dispatch state owned by [`super::retry::Retry`] while [`Dispatch`] is in flight.
@@ -90,7 +91,7 @@ where
         uri: &Uri,
         cx: &mut Context<'_>,
     ) -> Step<SendState, Response<Incoming>> {
-        if let Err(error) = reconcile(&mut request, &pooled, &self.prepared.upgrade, &mut upgrade) {
+        if let Err(error) = reconcile(&mut request, &pooled, &self.plan, &mut upgrade) {
             return Step::Ready(AttemptOutcome::Done(Err(error)));
         }
 
@@ -226,19 +227,21 @@ where
         uri: &Uri,
         cx: &mut Context<'_>,
     ) -> Step<Self::State, Self::Output> {
-        // RFC 8441 §3 and RFC 9220 §3: extended CONNECT only after the peer enabled it.
-        // A miss keeps the dedicated HTTP/1.1 upgrade without opening H2/H3.
-        if let Some((pooled, upgrade)) = self.prepared.upgrade.try_adaptive(
-            &mut request,
-            |key| self.pool.checkout_extended_connect(key),
-            pool::Pooled::version,
-        ) {
-            return self.poll_send(request, pooled, upgrade, uri, cx);
-        }
-
-        let mut future = self
-            .pool
-            .checkout(self.prepared.key.as_ref(), &self.prepared.request);
+        let key = match &self.plan {
+            upgrade::Plan::Standard { key, .. } => key.as_ref(),
+            upgrade::Plan::Dedicated => None,
+            upgrade::Plan::Adaptive { key, protocol } => {
+                // RFC 8441 §3 and RFC 9220 §3: only reuse a sender with Extended CONNECT enabled.
+                if let Some(pooled) = self.pool.checkout_extended_connect(key)
+                    && let Some(state) =
+                        upgrade::State::adapt(&mut request, pooled.version(), protocol)
+                {
+                    return self.poll_send(request, pooled, state, uri, cx);
+                }
+                None
+            }
+        };
+        let mut future = self.pool.checkout(key, &self.target);
         match Pin::new(&mut future).poll(cx) {
             Poll::Pending => Step::Pending(SendState::Checkout(Box::new((future, request)))),
             Poll::Ready(result) => {
@@ -296,7 +299,7 @@ fn reconcile(
     upgrade: &mut upgrade::State,
 ) -> Result<(), error::Error> {
     let version = pooled.version();
-    plan.reconcile(request, upgrade, version, pooled.extended_connect())
+    plan.reconcile(request, upgrade, version, || pooled.extended_connect())
         .map_err(|error| error.with_connect_info(pooled.connected().clone()))?;
 
     let multiplexed = version != Version::HTTP_11;

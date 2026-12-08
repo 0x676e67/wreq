@@ -300,6 +300,14 @@ impl Default for Config {
 
 // ===== impl Pool =====
 
+impl<K, C, R> Pool<K, C, R> {
+    /// Whether preparing a reuse key can lead to a pooled checkout.
+    #[must_use]
+    pub(super) fn is_enabled(&self) -> bool {
+        self.inner.enabled
+    }
+}
+
 impl<K, C, R> Pool<K, C, R>
 where
     K: Eq + Hash + Clone + Send + Sync + 'static,

@@ -12,18 +12,22 @@ use std::{
 };
 
 use http::{
-    HeaderMap, HeaderName, Method,
+    HeaderMap, Method,
     header::{CONNECTION, SEC_WEBSOCKET_KEY, UPGRADE},
 };
 use http_body::Body as HttpBody;
+#[cfg(feature = "http2")]
+use http2::ext::Protocol as Http2Protocol;
+#[cfg(feature = "http3")]
+use netty::http3::Protocol as Http3Protocol;
 use netty::upgrade;
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 
 use super::error::{self, ErrorKind};
 use crate::{
     Error, Version,
-    config::{RequestConfig, impl_request_config_value},
-    reuse,
+    config::{ConnectConfig, RequestConfig, impl_request_config_value},
+    conn, reuse,
 };
 
 /// A bidirectional stream from an HTTP upgrade or CONNECT tunnel.
@@ -42,6 +46,8 @@ pub struct Upgraded(upgrade::Upgraded);
 pub struct Upgrade(Kind);
 
 /// Protocol token for HTTP Upgrade and Extended CONNECT (`:protocol`, [RFC 8441], [RFC 9220]).
+/// Supply a valid [HTTP token](https://www.rfc-editor.org/rfc/rfc9110#section-5.6.2).
+/// The client sends the name verbatim.
 ///
 /// [RFC 8441]: https://www.rfc-editor.org/rfc/rfc8441#section-4
 /// [RFC 9220]: https://www.rfc-editor.org/rfc/rfc9220#section-3
@@ -55,11 +61,19 @@ enum Kind {
     Adaptive(Protocol),
 }
 
-/// Prepared upgrade plan consumed by `svc` across connection checkouts and retries.
+/// Connection selection and upgrade protocol shared by all attempts.
 pub(super) enum Plan {
-    None,
-    ExtendedConnect(Protocol),
-    Adaptive { key: reuse::Key, protocol: Protocol },
+    /// Normal checkout, with no key when the client disables pooling.
+    Standard {
+        key: Option<reuse::Key>,
+        protocol: Option<Protocol>,
+    },
+    Dedicated,
+    /// Probe this key only for an established sender, otherwise dial dedicated HTTP/1.
+    Adaptive {
+        key: reuse::Key,
+        protocol: Protocol,
+    },
 }
 
 /// Per-attempt upgrade state carried while a request is in flight.
@@ -160,15 +174,6 @@ impl Protocol {
     /// [RFC 9220]: https://www.rfc-editor.org/rfc/rfc9220
     pub const WEBSOCKET: Self = Self::from_static("websocket");
 
-    /// WebTransport protocol.
-    pub const WEB_TRANSPORT: Self = Self::from_static("webtransport");
-
-    /// UDP proxying over HTTP ([RFC 9298](https://www.rfc-editor.org/rfc/rfc9298)).
-    pub const CONNECT_UDP: Self = Self::from_static("connect-udp");
-
-    /// IP proxying over HTTP ([RFC 9484](https://www.rfc-editor.org/rfc/rfc9484)).
-    pub const CONNECT_IP: Self = Self::from_static("connect-ip");
-
     /// Creates a protocol token from a static string without allocating.
     #[inline]
     #[must_use]
@@ -183,13 +188,6 @@ impl Protocol {
         self.0.as_ref()
     }
 
-    #[cfg(feature = "http3")]
-    fn to_http3(&self) -> Result<netty::http3::Protocol, error::Error> {
-        self.as_str().parse().map_err(|_| {
-            unsupported_version("extended CONNECT protocol is not supported on HTTP/3")
-        })
-    }
-
     /// Inserts the wire `:protocol` extension for `version`, or returns a version error.
     fn insert_into<B>(
         &self,
@@ -201,15 +199,19 @@ impl Protocol {
             #[cfg(feature = "http2")]
             http::Version::HTTP_2 => {
                 let protocol = match &self.0 {
-                    Cow::Borrowed(value) => http2::ext::Protocol::from_static(value),
-                    Cow::Owned(value) => http2::ext::Protocol::from(value.as_str()),
+                    Cow::Borrowed(value) => Http2Protocol::from_static(value),
+                    Cow::Owned(value) => Http2Protocol::from(value.as_str()),
                 };
                 _extensions.insert(protocol);
                 Ok(())
             }
             #[cfg(feature = "http3")]
             http::Version::HTTP_3 => {
-                _extensions.insert(self.to_http3()?);
+                let protocol = match &self.0 {
+                    Cow::Borrowed(value) => Http3Protocol::from_static(value),
+                    Cow::Owned(value) => Http3Protocol::from(value.as_str()),
+                };
+                _extensions.insert(protocol);
                 Ok(())
             }
             _ => Err(unsupported_version(
@@ -222,9 +224,9 @@ impl Protocol {
     fn clear_from<B>(request: &mut http::Request<B>) {
         let _extensions = request.extensions_mut();
         #[cfg(feature = "http2")]
-        _extensions.remove::<http2::ext::Protocol>();
+        _extensions.remove::<Http2Protocol>();
         #[cfg(feature = "http3")]
-        _extensions.remove::<netty::http3::Protocol>();
+        _extensions.remove::<Http3Protocol>();
     }
 }
 
@@ -277,7 +279,7 @@ impl Upgrade {
     /// Uses Extended CONNECT (`:protocol`) over HTTP/2 or HTTP/3.
     ///
     /// Requires `Method::CONNECT` with an empty body and fails before sending if the connection
-    /// uses HTTP/1, cannot encode `protocol`, or the peer did not enable Extended CONNECT.
+    /// uses HTTP/1 or the peer did not enable Extended CONNECT.
     /// Following a 303 redirect sends an ordinary GET to the new location.
     #[inline]
     #[must_use]
@@ -292,7 +294,7 @@ impl Upgrade {
     /// available or the body is not known to be empty, the client sends that request on a
     /// dedicated HTTP/1.1 connection. Requests that specify HTTP/1.0 fail before connecting.
     ///
-    /// If the connection supports `protocol` and the peer enabled Extended CONNECT, the client
+    /// If the peer enabled Extended CONNECT on a suitable connection, the client
     /// rewrites the request to `CONNECT` with `:protocol`. It strips `Connection`, the headers
     /// named by `Connection`, and `Upgrade`. For [`Protocol::WEBSOCKET`], it also strips
     /// `Sec-WebSocket-Key`. It restores the original request before retrying an unsent attempt.
@@ -412,24 +414,23 @@ impl Plan {
     #[inline]
     pub(super) fn new(
         upgrade: Option<Upgrade>,
-        version: Version,
-        probe: Version,
+        request: &conn::Request<ConnectConfig>,
+        pool_version: Option<Version>,
         is_https: bool,
-        empty_body: bool,
-        reuse_key: impl FnOnce(Version) -> reuse::Key,
+        body: &crate::Body,
     ) -> Result<Self, error::Error> {
-        let plan = match upgrade.map(|upgrade| upgrade.0) {
-            None | Some(Kind::Http1) => Self::None,
+        let version = request.version();
+        let protocol = match upgrade.map(|upgrade| upgrade.0) {
+            None => None,
+            Some(Kind::Http1) => return Ok(Self::Dedicated),
             Some(Kind::ExtendedConnect(proto)) => {
-                empty_body.ok_or_else(extended_connect_body_unsupported)?;
+                body.is_end_stream()
+                    .ok_or_else(extended_connect_body_unsupported)?;
                 let supported = match version {
                     #[cfg(feature = "http2")]
                     Version::AUTO | Version::HTTP_2 => true,
                     #[cfg(feature = "http3")]
-                    Version::HTTP_3 => {
-                        let _ = proto.to_http3()?;
-                        true
-                    }
+                    Version::HTTP_3 => true,
                     _ => false,
                 };
                 if !supported {
@@ -437,48 +438,35 @@ impl Plan {
                         "extended CONNECT requires HTTP/2 or HTTP/3",
                     ));
                 }
-                Self::ExtendedConnect(proto)
+                Some(proto)
             }
             Some(Kind::Adaptive(proto)) => {
-                let can_probe = empty_body
-                    && match probe {
-                        #[cfg(feature = "http2")]
-                        Version::AUTO | Version::HTTP_2 => true,
-                        #[cfg(feature = "http3")]
-                        Version::HTTP_3 => is_https && proto.to_http3().is_ok(),
-                        _ => false,
-                    };
+                let Some(probe) = pool_version else {
+                    return Ok(Self::Dedicated);
+                };
+                let can_probe = match probe {
+                    #[cfg(feature = "http2")]
+                    Version::AUTO | Version::HTTP_2 => true,
+                    #[cfg(feature = "http3")]
+                    Version::HTTP_3 => is_https,
+                    _ => false,
+                };
                 #[cfg(not(feature = "http3"))]
                 let _ = is_https;
-                if can_probe {
+                return Ok(if can_probe && body.is_end_stream() {
                     Self::Adaptive {
-                        key: reuse_key(probe),
+                        key: request.reuse_key(probe),
                         protocol: proto,
                     }
                 } else {
-                    Self::None
-                }
+                    Self::Dedicated
+                });
             }
         };
-        Ok(plan)
-    }
-
-    /// Probes an established H2/H3 connection for an adaptive upgrade and rewrites `request`.
-    ///
-    /// Returns `None` untouched on a miss or if the checked-out version cannot encode `:protocol`.
-    #[inline]
-    pub(super) fn try_adaptive<B, C>(
-        &self,
-        request: &mut http::Request<B>,
-        checkout: impl FnOnce(&reuse::Key) -> Option<C>,
-        version: impl FnOnce(&C) -> http::Version,
-    ) -> Option<(C, State)> {
-        let Self::Adaptive { key, protocol } = self else {
-            return None;
-        };
-        let conn = checkout(key)?;
-        let state = State::adapt(request, version(&conn), protocol)?;
-        Some((conn, state))
+        Ok(Self::Standard {
+            key: pool_version.map(|version| request.reuse_key(version)),
+            protocol,
+        })
     }
 
     /// Attaches or validates Extended CONNECT `:protocol` extensions for `version` and records
@@ -489,12 +477,16 @@ impl Plan {
         request: &mut http::Request<B>,
         state: &mut State,
         version: http::Version,
-        extended_connect: Option<bool>,
+        extended_connect: impl FnOnce() -> Option<bool>,
     ) -> Result<(), error::Error> {
         if matches!(state, State::Adaptive(_)) {
             return Ok(());
         }
-        let next = if let Self::ExtendedConnect(protocol) = self {
+        let next = if let Self::Standard {
+            protocol: Some(protocol),
+            ..
+        } = self
+        {
             protocol.insert_into(request, version)?;
             State::ExtendedConnect
         } else if matched_extended_connect(request, version)? {
@@ -502,26 +494,11 @@ impl Plan {
         } else {
             return Ok(());
         };
-        if extended_connect == Some(false) {
+        if extended_connect() == Some(false) {
             return Err(unsupported_version("peer did not enable extended CONNECT"));
         }
         *state = next;
         Ok(())
-    }
-
-    #[cfg(test)]
-    #[must_use]
-    pub(super) fn is_none(&self) -> bool {
-        matches!(self, Self::None)
-    }
-
-    #[must_use]
-    #[cfg(all(test, feature = "http2"))]
-    pub(super) fn adaptive_key(&self) -> Option<&reuse::Key> {
-        match self {
-            Self::Adaptive { key, .. } => Some(key),
-            _ => None,
-        }
     }
 }
 
@@ -536,12 +513,12 @@ impl State {
     }
 
     /// Adapts an HTTP/1 upgrade request into Extended CONNECT for `version` ([RFC 8441 §5],
-    /// [RFC 9220 §3]), returning `None` untouched if `version` cannot encode `protocol`.
+    /// [RFC 9220 §3]), leaving it untouched if `version` does not support Extended CONNECT.
     ///
     /// [RFC 8441 §5]: https://www.rfc-editor.org/rfc/rfc8441#section-5
     /// [RFC 9220 §3]: https://www.rfc-editor.org/rfc/rfc9220#section-3
     #[must_use]
-    fn adapt<B>(
+    pub(super) fn adapt<B>(
         request: &mut http::Request<B>,
         version: http::Version,
         protocol: &Protocol,
@@ -566,11 +543,12 @@ impl State {
     }
 
     /// Returns whether an adaptive rewrite stripped `Cookie` via a `Connection` option.
-    #[cfg(feature = "cookies")]
     #[inline]
     #[must_use]
+    #[cfg(feature = "cookies")]
     pub(super) fn strips_cookie(&self) -> bool {
-        matches!(self, Self::Adaptive(orig) if is_connection_option(&orig.headers, &http::header::COOKIE))
+        matches!(self, Self::Adaptive(orig) if connection_options(&orig.headers)
+            .any(|token| token.eq_ignore_ascii_case("cookie")))
     }
 
     /// Restores or clears upgrade mutations before retrying an unsent request.
@@ -605,12 +583,18 @@ impl State {
 /// [RFC 8441 §5]: https://www.rfc-editor.org/rfc/rfc8441#section-5
 fn without_upgrade_headers(headers: &HeaderMap, protocol: &Protocol) -> HeaderMap {
     let strip_ws_key = *protocol == Protocol::WEBSOCKET;
+    // Parse once per handshake. The usual `Connection: Upgrade` leaves the vector empty.
+    let options: Vec<_> = connection_options(headers)
+        .filter(|token| !token.is_empty() && !token.eq_ignore_ascii_case("upgrade"))
+        .collect();
     let mut filtered = HeaderMap::with_capacity(headers.keys_len());
     for (name, value) in headers {
         if name != UPGRADE
             && name != CONNECTION
             && !(strip_ws_key && name == SEC_WEBSOCKET_KEY)
-            && !is_connection_option(headers, name)
+            && !options
+                .iter()
+                .any(|token| name.as_str().eq_ignore_ascii_case(token))
         {
             filtered.append(name, value.clone());
         }
@@ -618,16 +602,15 @@ fn without_upgrade_headers(headers: &HeaderMap, protocol: &Protocol) -> HeaderMa
     filtered
 }
 
-/// Returns whether `name` is nominated as a hop-by-hop field in any `Connection` header
+/// Iterates the hop-by-hop field names in all `Connection` headers
 /// ([RFC 9110 §7.6.1](https://www.rfc-editor.org/rfc/rfc9110#section-7.6.1)).
-fn is_connection_option(headers: &HeaderMap, name: &HeaderName) -> bool {
-    headers.get_all(CONNECTION).iter().any(|value| {
-        value.to_str().is_ok_and(|tokens| {
-            tokens
-                .split(',')
-                .any(|token| token.trim().eq_ignore_ascii_case(name.as_str()))
-        })
-    })
+fn connection_options(headers: &HeaderMap) -> impl Iterator<Item = &str> {
+    headers
+        .get_all(CONNECTION)
+        .into_iter()
+        .filter_map(|value| value.to_str().ok())
+        .flat_map(|tokens| tokens.split(','))
+        .map(str::trim)
 }
 
 /// Validates protocol markers provided directly through request extensions.
@@ -637,11 +620,11 @@ fn matched_extended_connect<B: HttpBody>(
 ) -> Result<bool, error::Error> {
     let _extensions = request.extensions();
     let http2 = cfg_select! {
-        feature = "http2" => _extensions.get::<http2::ext::Protocol>().is_some(),
+        feature = "http2" => _extensions.get::<Http2Protocol>().is_some(),
         _ => false,
     };
     let http3 = cfg_select! {
-        feature = "http3" => _extensions.get::<netty::http3::Protocol>().is_some(),
+        feature = "http3" => _extensions.get::<Http3Protocol>().is_some(),
         _ => false,
     };
     if !(http2 || http3) {
