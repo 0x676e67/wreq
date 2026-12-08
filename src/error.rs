@@ -314,9 +314,25 @@ impl Error {
     }
 
     /// Returns true if the error is related to TLS
-    #[inline]
+    ///
+    /// Downstream client code often needs to differentiate between a flaky network vs. a more
+    /// serious error like a misconfigured server or attempted MiTM.
     pub fn is_tls(&self) -> bool {
-        matches!(self.inner.kind, Kind::Tls)
+        if matches!(self.inner.kind, Kind::Tls) {
+            return true;
+        }
+
+        let mut source = self.source();
+
+        while let Some(err) = source {
+            if let Some(err) = err.downcast_ref::<btls::ssl::Error>() {
+                return err.code() == btls::ssl::ErrorCode::SSL;
+            }
+
+            source = err.source();
+        }
+
+        false
     }
 
     /// Returns true if the error is related to decoding the response's body
