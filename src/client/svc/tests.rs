@@ -326,14 +326,6 @@ fn entry_checks_reject_requests_and_strip_userinfo_before_keying() {
             Upgrade::http1(),
             "client error (UserUnsupportedVersion)",
         ),
-        #[cfg(feature = "http3")]
-        (
-            Method::CONNECT,
-            None,
-            Version::HTTP_3,
-            Upgrade::extended_connect(Protocol::from_static("custom")),
-            "client error (UserUnsupportedVersion): extended CONNECT protocol is not supported on HTTP/3",
-        ),
     ] {
         assert_eq!(
             prepare_upgrade(method, request_version, client_version, upgrade)
@@ -344,17 +336,31 @@ fn entry_checks_reject_requests_and_strip_userinfo_before_keying() {
         );
     }
 
-    // Adaptive upgrade skips HTTP/3 probing when the protocol is unsupported on HTTP/3.
+    // Protocol names do not affect connection selection.
     #[cfg(feature = "http3")]
     {
+        let explicit_h3 = prepare_upgrade(
+            Method::CONNECT,
+            None,
+            Version::HTTP_3,
+            Upgrade::extended_connect("bad name"),
+        )
+        .unwrap();
+        assert!(matches!(
+            explicit_h3.plan,
+            Plan::Standard {
+                protocol: Some(_),
+                ..
+            }
+        ));
         let adaptive_h3 = prepare_upgrade(
             Method::GET,
             None,
             Version::HTTP_3,
-            Upgrade::adaptive(Protocol::from_static("custom")),
+            Upgrade::adaptive("bad name"),
         )
         .unwrap();
-        assert!(matches!(adaptive_h3.plan, Plan::Dedicated));
+        assert!(matches!(adaptive_h3.plan, Plan::Adaptive { .. }));
     }
 }
 
@@ -633,6 +639,14 @@ fn adaptive_upgrade_is_restored_after_extended_connect() {
             Protocol::from_static("custom"),
             ["origin", "sec-websocket-key", "x-keep"].as_slice(),
         ),
+        #[cfg(feature = "http3")]
+        (
+            Method::POST,
+            Version::HTTP_3,
+            http::Version::HTTP_3,
+            Protocol::from(String::from("Chat.v2+test")),
+            ["origin", "sec-websocket-key", "x-keep"].as_slice(),
+        ),
     ] {
         let mut request = upgrade_request(method.clone(), Upgrade::adaptive(protocol.clone()))
             .uri("https://localhost/chat")
@@ -691,8 +705,11 @@ fn adaptive_upgrade_is_restored_after_extended_connect() {
         );
         #[cfg(feature = "http3")]
         assert_eq!(
-            request.extensions().get::<netty::http3::Protocol>(),
-            (target_version == http::Version::HTTP_3).then_some(&netty::http3::Protocol::WEBSOCKET)
+            request
+                .extensions()
+                .get::<netty::http3::Protocol>()
+                .map(netty::http3::Protocol::as_str),
+            (target_version == http::Version::HTTP_3).then_some(protocol.as_str())
         );
         assert!(
             request

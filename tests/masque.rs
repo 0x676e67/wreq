@@ -453,19 +453,6 @@ async fn connect_sends_only_the_marker_of_the_connection_protocol() {
                 .unwrap()
         };
 
-        // HTTP/3 rejects protocols that cannot be encoded as an HTTP/3 `:protocol` token.
-        {
-            let mut request = connect("/custom");
-            *request.upgrade_mut() = Some(wreq::upgrade::Upgrade::extended_connect(
-                wreq::upgrade::Protocol::from_static("custom"),
-            ));
-            let error = client.execute(request).await.unwrap_err();
-            assert!(
-                format!("{error:?}").contains("not supported on HTTP/3"),
-                "{error:?}"
-            );
-        }
-
         // Without an upgrade protocol, HTTP/3 sends an ordinary CONNECT naming only the authority.
         assert_eq!(
             client.execute(connect("/")).await.unwrap().status(),
@@ -479,25 +466,28 @@ async fn connect_sends_only_the_marker_of_the_connection_protocol() {
         );
         assert!(request.extensions().get::<http3::ext::Protocol>().is_none());
 
-        let mut request = connect("/chat");
-        *request.upgrade_mut() = Some(wreq::upgrade::Upgrade::extended_connect(
-            wreq::upgrade::Protocol::WEBSOCKET,
-        ));
-        let result = client.execute(request).await;
-        if extended {
-            assert_eq!(result.unwrap().status(), StatusCode::OK);
-            let request = next(&mut requests).await;
-            assert_eq!(request.uri().path(), "/chat");
-            assert_eq!(
-                request.extensions().get::<http3::ext::Protocol>(),
-                Some(&http3::ext::Protocol::WEBSOCKET)
-            );
-        } else {
-            let error = result.unwrap_err();
-            assert!(
-                format!("{error:?}").contains("peer did not enable extended CONNECT"),
-                "{error:?}"
-            );
+        for (path, protocol) in [("/chat", "websocket"), ("/custom", "Chat.v2+test")] {
+            let mut request = connect(path);
+            *request.upgrade_mut() = Some(wreq::upgrade::Upgrade::extended_connect(protocol));
+            let result = client.execute(request).await;
+            if extended {
+                assert_eq!(result.unwrap().status(), StatusCode::OK);
+                let request = next(&mut requests).await;
+                assert_eq!(request.uri().path(), path);
+                assert_eq!(
+                    request
+                        .extensions()
+                        .get::<http3::ext::Protocol>()
+                        .map(http3::ext::Protocol::as_str),
+                    Some(protocol)
+                );
+            } else {
+                let error = result.unwrap_err();
+                assert!(
+                    format!("{error:?}").contains("peer did not enable extended CONNECT"),
+                    "{error:?}"
+                );
+            }
         }
         drop(client);
         drop(server);

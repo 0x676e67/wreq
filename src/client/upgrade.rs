@@ -16,6 +16,10 @@ use http::{
     header::{CONNECTION, SEC_WEBSOCKET_KEY, UPGRADE},
 };
 use http_body::Body as HttpBody;
+#[cfg(feature = "http2")]
+use http2::ext::Protocol as Http2Protocol;
+#[cfg(feature = "http3")]
+use netty::http3::Protocol as Http3Protocol;
 use netty::upgrade;
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 
@@ -42,6 +46,8 @@ pub struct Upgraded(upgrade::Upgraded);
 pub struct Upgrade(Kind);
 
 /// Protocol token for HTTP Upgrade and Extended CONNECT (`:protocol`, [RFC 8441], [RFC 9220]).
+/// Supply a valid [HTTP token](https://www.rfc-editor.org/rfc/rfc9110#section-5.6.2).
+/// The client sends the name verbatim.
 ///
 /// [RFC 8441]: https://www.rfc-editor.org/rfc/rfc8441#section-4
 /// [RFC 9220]: https://www.rfc-editor.org/rfc/rfc9220#section-3
@@ -168,15 +174,6 @@ impl Protocol {
     /// [RFC 9220]: https://www.rfc-editor.org/rfc/rfc9220
     pub const WEBSOCKET: Self = Self::from_static("websocket");
 
-    /// WebTransport protocol.
-    pub const WEB_TRANSPORT: Self = Self::from_static("webtransport");
-
-    /// UDP proxying over HTTP ([RFC 9298](https://www.rfc-editor.org/rfc/rfc9298)).
-    pub const CONNECT_UDP: Self = Self::from_static("connect-udp");
-
-    /// IP proxying over HTTP ([RFC 9484](https://www.rfc-editor.org/rfc/rfc9484)).
-    pub const CONNECT_IP: Self = Self::from_static("connect-ip");
-
     /// Creates a protocol token from a static string without allocating.
     #[inline]
     #[must_use]
@@ -191,13 +188,6 @@ impl Protocol {
         self.0.as_ref()
     }
 
-    #[cfg(feature = "http3")]
-    fn to_http3(&self) -> Result<netty::http3::Protocol, error::Error> {
-        self.as_str().parse().map_err(|_| {
-            unsupported_version("extended CONNECT protocol is not supported on HTTP/3")
-        })
-    }
-
     /// Inserts the wire `:protocol` extension for `version`, or returns a version error.
     fn insert_into<B>(
         &self,
@@ -209,15 +199,19 @@ impl Protocol {
             #[cfg(feature = "http2")]
             http::Version::HTTP_2 => {
                 let protocol = match &self.0 {
-                    Cow::Borrowed(value) => http2::ext::Protocol::from_static(value),
-                    Cow::Owned(value) => http2::ext::Protocol::from(value.as_str()),
+                    Cow::Borrowed(value) => Http2Protocol::from_static(value),
+                    Cow::Owned(value) => Http2Protocol::from(value.as_str()),
                 };
                 _extensions.insert(protocol);
                 Ok(())
             }
             #[cfg(feature = "http3")]
             http::Version::HTTP_3 => {
-                _extensions.insert(self.to_http3()?);
+                let protocol = match &self.0 {
+                    Cow::Borrowed(value) => Http3Protocol::from_static(value),
+                    Cow::Owned(value) => Http3Protocol::from(value.as_str()),
+                };
+                _extensions.insert(protocol);
                 Ok(())
             }
             _ => Err(unsupported_version(
@@ -230,9 +224,9 @@ impl Protocol {
     fn clear_from<B>(request: &mut http::Request<B>) {
         let _extensions = request.extensions_mut();
         #[cfg(feature = "http2")]
-        _extensions.remove::<http2::ext::Protocol>();
+        _extensions.remove::<Http2Protocol>();
         #[cfg(feature = "http3")]
-        _extensions.remove::<netty::http3::Protocol>();
+        _extensions.remove::<Http3Protocol>();
     }
 }
 
@@ -285,7 +279,7 @@ impl Upgrade {
     /// Uses Extended CONNECT (`:protocol`) over HTTP/2 or HTTP/3.
     ///
     /// Requires `Method::CONNECT` with an empty body and fails before sending if the connection
-    /// uses HTTP/1, cannot encode `protocol`, or the peer did not enable Extended CONNECT.
+    /// uses HTTP/1 or the peer did not enable Extended CONNECT.
     /// Following a 303 redirect sends an ordinary GET to the new location.
     #[inline]
     #[must_use]
@@ -300,7 +294,7 @@ impl Upgrade {
     /// available or the body is not known to be empty, the client sends that request on a
     /// dedicated HTTP/1.1 connection. Requests that specify HTTP/1.0 fail before connecting.
     ///
-    /// If the connection supports `protocol` and the peer enabled Extended CONNECT, the client
+    /// If the peer enabled Extended CONNECT on a suitable connection, the client
     /// rewrites the request to `CONNECT` with `:protocol`. It strips `Connection`, the headers
     /// named by `Connection`, and `Upgrade`. For [`Protocol::WEBSOCKET`], it also strips
     /// `Sec-WebSocket-Key`. It restores the original request before retrying an unsent attempt.
@@ -436,10 +430,7 @@ impl Plan {
                     #[cfg(feature = "http2")]
                     Version::AUTO | Version::HTTP_2 => true,
                     #[cfg(feature = "http3")]
-                    Version::HTTP_3 => {
-                        let _ = proto.to_http3()?;
-                        true
-                    }
+                    Version::HTTP_3 => true,
                     _ => false,
                 };
                 if !supported {
@@ -457,7 +448,7 @@ impl Plan {
                     #[cfg(feature = "http2")]
                     Version::AUTO | Version::HTTP_2 => true,
                     #[cfg(feature = "http3")]
-                    Version::HTTP_3 => is_https && proto.to_http3().is_ok(),
+                    Version::HTTP_3 => is_https,
                     _ => false,
                 };
                 #[cfg(not(feature = "http3"))]
@@ -522,7 +513,7 @@ impl State {
     }
 
     /// Adapts an HTTP/1 upgrade request into Extended CONNECT for `version` ([RFC 8441 §5],
-    /// [RFC 9220 §3]), returning `None` untouched if `version` cannot encode `protocol`.
+    /// [RFC 9220 §3]), leaving it untouched if `version` does not support Extended CONNECT.
     ///
     /// [RFC 8441 §5]: https://www.rfc-editor.org/rfc/rfc8441#section-5
     /// [RFC 9220 §3]: https://www.rfc-editor.org/rfc/rfc9220#section-3
@@ -629,11 +620,11 @@ fn matched_extended_connect<B: HttpBody>(
 ) -> Result<bool, error::Error> {
     let _extensions = request.extensions();
     let http2 = cfg_select! {
-        feature = "http2" => _extensions.get::<http2::ext::Protocol>().is_some(),
+        feature = "http2" => _extensions.get::<Http2Protocol>().is_some(),
         _ => false,
     };
     let http3 = cfg_select! {
-        feature = "http3" => _extensions.get::<netty::http3::Protocol>().is_some(),
+        feature = "http3" => _extensions.get::<Http3Protocol>().is_some(),
         _ => false,
     };
     if !(http2 || http3) {
