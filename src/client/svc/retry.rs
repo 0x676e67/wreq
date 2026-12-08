@@ -67,8 +67,8 @@ pub(in crate::client) trait Attempt {
 
 /// Retries a canceled checkout or an unsent request from a reused connection.
 ///
-/// Restores the original URI, wire version, and auto-generated `Cookie` headers before
-/// each retry, yielding after a bounded number of attempts per poll.
+/// Restores the original URI and wire version, then removes automatic cookies so the
+/// next attempt can regenerate them for its protocol. Bounds the number of attempts per poll.
 #[must_use = "futures do nothing unless you `.await` or poll them"]
 pub(in crate::client) struct Retry<A: Attempt> {
     attempt: A,

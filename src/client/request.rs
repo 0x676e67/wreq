@@ -611,6 +611,7 @@ impl RequestBuilder {
     /// Over HTTPS, requesting HTTP/2 preserves the configured ALPN list and falls back to HTTP/1.1
     /// if the server does not select `h2` ([RFC 9113 §3.2]). A client configured with
     /// [`http2_only`](crate::ClientBuilder#method.http2_only) requires `h2`.
+    /// [`Upgrade::extended_connect`] fails if negotiation selects HTTP/1.1.
     /// Over cleartext, requesting HTTP/2 uses prior knowledge ([RFC 9113 §3.3]).
     /// HTTP/3 requires an `https` URI ([RFC 9114 §3.1]).
     ///
@@ -628,6 +629,9 @@ impl RequestBuilder {
     }
 
     /// Configures HTTP upgrade or Extended CONNECT handling for this request.
+    ///
+    /// For a regular HTTP/1.1 upgrade, set [`Version::HTTP_11`] and supply the handshake
+    /// headers without calling this method. The handshake may reuse an idle connection.
     pub fn upgrade(mut self, upgrade: Upgrade) -> RequestBuilder {
         if let Ok(ref mut req) = self.request {
             req.upgrade_mut().replace(upgrade);

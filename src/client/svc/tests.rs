@@ -227,9 +227,6 @@ fn entry_checks_reject_requests_and_strip_userinfo_before_keying() {
 
     #[cfg(feature = "http2")]
     let (_, plain_https) = prepare_uri("https://localhost/");
-    let http1 = prepare_upgrade(Method::GET, None, Version::AUTO, Upgrade::http1()).unwrap();
-    assert!(matches!(http1.plan, Plan::Dedicated));
-
     let adaptive_plan = |requested, version| {
         prepare_upgrade(
             Method::GET,
@@ -260,38 +257,27 @@ fn entry_checks_reject_requests_and_strip_userinfo_before_keying() {
     }
 
     // A middleware can supply the HTTP/1.0 wire version or a separate version override.
-    let adaptive = Upgrade::adaptive("chat");
-    for (method, wire, requested, upgrade, expected) in [
+    for (method, wire, requested, expected) in [
         (
             Method::GET,
             http::Version::HTTP_10,
             None,
-            adaptive.clone(),
             "UserUnsupportedVersion",
         ),
         (
             Method::GET,
             http::Version::HTTP_11,
             Some(Version::HTTP_10),
-            adaptive.clone(),
             "UserUnsupportedVersion",
         ),
         (
             Method::CONNECT,
             http::Version::HTTP_11,
             Some(Version::HTTP_10),
-            adaptive,
-            "UserUnsupportedRequestMethod",
-        ),
-        (
-            Method::CONNECT,
-            http::Version::HTTP_11,
-            Some(Version::HTTP_10),
-            Upgrade::http1(),
             "UserUnsupportedRequestMethod",
         ),
     ] {
-        let mut request = upgrade_request(method, upgrade)
+        let mut request = upgrade_request(method, Upgrade::adaptive("chat"))
             .uri("https://localhost/")
             .version(wire)
             .extension(RequestConfig::<Version>::new(requested))
@@ -323,7 +309,15 @@ fn entry_checks_reject_requests_and_strip_userinfo_before_keying() {
             Method::GET,
             Some(Version::HTTP_2),
             Version::AUTO,
-            Upgrade::http1(),
+            Upgrade::adaptive("chat"),
+            "client error (UserUnsupportedVersion)",
+        ),
+        #[cfg(feature = "http3")]
+        (
+            Method::GET,
+            Some(Version::HTTP_3),
+            Version::AUTO,
+            Upgrade::adaptive("chat"),
             "client error (UserUnsupportedVersion)",
         ),
     ] {
@@ -750,7 +744,7 @@ fn upgrade_with_nonempty_or_streaming_body() {
     }
 
     let svc = client(Config::default(), no_connect);
-    // Non-empty and unknown-length bodies skip H2/H3 adaptive probing to preserve the body.
+    // Keep the HTTP/1 body unless the stream has already ended.
     for body in nonempty_bodies() {
         let mut request = upgrade_request(Method::POST, Upgrade::adaptive(Protocol::WEBSOCKET))
             .uri("https://localhost/chat")
@@ -760,7 +754,7 @@ fn upgrade_with_nonempty_or_streaming_body() {
         assert!(matches!(dispatch.plan, Plan::Dedicated));
     }
 
-    // Explicit extended CONNECT rejects non-empty or unknown-length bodies before sending.
+    // Explicit Extended CONNECT requires a body known to be empty before sending.
     for body in nonempty_bodies() {
         let mut request = upgrade_request(
             Method::CONNECT,

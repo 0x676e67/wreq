@@ -136,8 +136,7 @@ impl<C, R> Client<C, R> {
         let upgrade = RequestConfig::<upgrade::Upgrade>::default().remove(extensions);
         let requested = self.version.remove(extensions);
 
-        // HTTP/1 and adaptive upgrades bypass the pool with a dedicated HTTP/1 connection.
-        let dedicated = match upgrade {
+        let adaptive = match upgrade {
             Some(ref upgrade) => {
                 upgrade.validate_request(request.method(), request.version(), requested)?
             }
@@ -160,8 +159,8 @@ impl<C, R> Client<C, R> {
             .or_else(|| self.version.as_ref().copied())
             .unwrap_or(Version::AUTO);
 
-        // Dedicated upgrades dial HTTP/1.1 while keeping `probe` for adaptive pool lookup.
-        let version = if dedicated { Version::HTTP_11 } else { probe };
+        // Adaptive handshakes only dial HTTP/1.1. Keep the original version for pool lookup.
+        let version = if adaptive { Version::HTTP_11 } else { probe };
 
         // Reject versions disabled at compile time or unsupported on the wire (e.g. HTTP/0.9).
         if !version.is_supported() {

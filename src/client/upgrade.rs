@@ -39,11 +39,15 @@ pub struct Upgraded(upgrade::Upgraded);
 
 /// Optional request-level HTTP upgrade and Extended CONNECT configuration.
 ///
-/// Ordinary HTTP/1 `Upgrade` and plain `CONNECT` requests work without this setting. Use it
-/// only when requiring a dedicated HTTP/1 connection, Extended CONNECT `:protocol`, or
-/// adaptive reuse of an established HTTP/2 or HTTP/3 connection.
+/// Ordinary HTTP/1.1 upgrades and plain `CONNECT` requests work without this setting.
+/// Use [`Self::extended_connect`] to require Extended CONNECT or [`Self::adaptive`] to
+/// reuse an existing HTTP/2 or HTTP/3 connection when possible. After a successful
+/// handshake, call [`crate::Response::upgrade`].
 #[derive(Clone, Debug, Eq, PartialEq)]
-pub struct Upgrade(Kind);
+pub struct Upgrade {
+    kind: Kind,
+    protocol: Protocol,
+}
 
 /// Protocol token for HTTP Upgrade and Extended CONNECT (`:protocol`, [RFC 8441], [RFC 9220]).
 /// Supply a valid [HTTP token](https://www.rfc-editor.org/rfc/rfc9110#section-5.6.2).
@@ -54,11 +58,10 @@ pub struct Upgrade(Kind);
 #[derive(Clone, Debug, Eq, Hash, PartialEq)]
 pub struct Protocol(Cow<'static, str>);
 
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum Kind {
-    Http1,
-    ExtendedConnect(Protocol),
-    Adaptive(Protocol),
+    ExtendedConnect,
+    Adaptive,
 }
 
 /// Connection selection and upgrade protocol shared by all attempts.
@@ -68,12 +71,10 @@ pub(super) enum Plan {
         key: Option<reuse::Key>,
         protocol: Option<Protocol>,
     },
+    /// Send the original adaptive handshake on a new, unpooled HTTP/1.1 connection.
     Dedicated,
     /// Probe this key only for an established sender, otherwise dial dedicated HTTP/1.
-    Adaptive {
-        key: reuse::Key,
-        protocol: Protocol,
-    },
+    Adaptive { key: reuse::Key, protocol: Protocol },
 }
 
 /// Per-attempt upgrade state carried while a request is in flight.
@@ -269,22 +270,20 @@ impl From<Cow<'static, str>> for Protocol {
 impl_request_config_value!(Upgrade);
 
 impl Upgrade {
-    /// Uses a dedicated HTTP/1 connection that bypasses the pool.
-    #[inline]
-    #[must_use]
-    pub const fn http1() -> Self {
-        Self(Kind::Http1)
-    }
-
     /// Uses Extended CONNECT (`:protocol`) over HTTP/2 or HTTP/3.
     ///
-    /// Requires `Method::CONNECT` with an empty body and fails before sending if the connection
-    /// uses HTTP/1 or the peer did not enable Extended CONNECT.
+    /// Requires `Method::CONNECT` and a body known to be empty before sending.
+    /// The client can open a new connection or reuse one. The request fails if the
+    /// connection uses HTTP/1 or the peer did not enable Extended CONNECT.
+    /// To use HTTP/3, select [`Version::HTTP_3`] or configure `http3_only()`.
     /// Following a 303 redirect sends an ordinary GET to the new location.
     #[inline]
     #[must_use]
     pub fn extended_connect<P: Into<Protocol>>(protocol: P) -> Self {
-        Self(Kind::ExtendedConnect(protocol.into()))
+        Self {
+            kind: Kind::ExtendedConnect,
+            protocol: protocol.into(),
+        }
     }
 
     /// Reuses an established HTTP/2 or HTTP/3 connection for Extended CONNECT when possible.
@@ -292,7 +291,12 @@ impl Upgrade {
     /// Prepare the HTTP/1.1 handshake with `Connection: upgrade`, an `Upgrade` header naming
     /// `protocol`, and any other headers the protocol requires. If no suitable connection is
     /// available or the body is not known to be empty, the client sends that request on a
-    /// dedicated HTTP/1.1 connection. Requests that specify HTTP/1.0 fail before connecting.
+    /// new HTTP/1.1 connection, leaving idle connections in the pool.
+    ///
+    /// Leave the request version unset to allow reuse. The client looks for a connection
+    /// matching the origin, connection settings, and client version policy. To reuse HTTP/3, set
+    /// `http3_only()` on the client. An explicit [`Version::HTTP_11`] forces a dedicated
+    /// connection. Other explicit request versions fail before connecting.
     ///
     /// If the peer enabled Extended CONNECT on a suitable connection, the client
     /// rewrites the request to `CONNECT` with `:protocol`. It strips `Connection`, the headers
@@ -329,17 +333,17 @@ impl Upgrade {
     #[inline]
     #[must_use]
     pub fn adaptive<P: Into<Protocol>>(protocol: P) -> Self {
-        Self(Kind::Adaptive(protocol.into()))
+        Self {
+            kind: Kind::Adaptive,
+            protocol: protocol.into(),
+        }
     }
 
-    /// Returns the Extended CONNECT protocol token, if configured.
+    /// Returns the protocol requested by this upgrade.
     #[inline]
     #[must_use]
-    pub fn protocol(&self) -> Option<&Protocol> {
-        match &self.0 {
-            Kind::Http1 => None,
-            Kind::ExtendedConnect(protocol) | Kind::Adaptive(protocol) => Some(protocol),
-        }
+    pub fn protocol(&self) -> &Protocol {
+        &self.protocol
     }
 
     /// Cancels the handshake when a redirect discards the request body.
@@ -347,44 +351,29 @@ impl Upgrade {
         if request.method() == Method::CONNECT {
             Protocol::clear_from(request);
         }
-        match RequestConfig::<Self>::get(request.extensions()) {
-            Some(Self(Kind::Adaptive(protocol))) => {
-                if *protocol == Protocol::WEBSOCKET
-                    && matches!(*request.method(), Method::GET | Method::HEAD)
-                {
-                    return;
-                }
-                *request.headers_mut() = without_upgrade_headers(request.headers(), protocol);
+        let Some(upgrade) = RequestConfig::<Self>::get(request.extensions()) else {
+            return;
+        };
+        if upgrade.kind == Kind::Adaptive {
+            if upgrade.protocol == Protocol::WEBSOCKET
+                && matches!(*request.method(), Method::GET | Method::HEAD)
+            {
+                return;
             }
-            Some(Self(Kind::ExtendedConnect(_))) => {}
-            Some(Self(Kind::Http1)) | None => return,
+            *request.headers_mut() = without_upgrade_headers(request.headers(), &upgrade.protocol);
         }
         request.extensions_mut().remove::<RequestConfig<Self>>();
     }
 
-    /// Validates method and version, returning `true` for a dedicated HTTP/1 path.
+    /// Validates the method and version and returns whether the handshake is adaptive.
     pub(super) fn validate_request(
         &self,
         method: &Method,
         wire_version: http::Version,
         request_version: Option<Version>,
     ) -> Result<bool, error::Error> {
-        match &self.0 {
-            Kind::Http1 => {
-                let http1 = request_version.map_or(
-                    matches!(
-                        wire_version,
-                        http::Version::HTTP_10 | http::Version::HTTP_11
-                    ),
-                    Version::is_http1,
-                );
-                if !http1 {
-                    warn!("HTTP/1 upgrade cannot be combined with a non-HTTP/1 request version");
-                    return Err(error::Error::from_kind(ErrorKind::UserUnsupportedVersion));
-                }
-                Ok(true)
-            }
-            Kind::Adaptive(_) => match request_version.unwrap_or(wire_version.into()) {
+        match self.kind {
+            Kind::Adaptive => match request_version.unwrap_or(wire_version.into()) {
                 Version::AUTO | Version::HTTP_11 => Ok(true),
                 Version::HTTP_10 if *method == Method::CONNECT => Err(error::Error::from_kind(
                     ErrorKind::UserUnsupportedRequestMethod,
@@ -394,7 +383,7 @@ impl Upgrade {
                     Err(error::Error::from_kind(ErrorKind::UserUnsupportedVersion))
                 }
             },
-            Kind::ExtendedConnect(_) => {
+            Kind::ExtendedConnect => {
                 if *method != Method::CONNECT {
                     warn!("extended CONNECT requires the CONNECT method");
                     return Err(error::Error::from_kind(
@@ -420,10 +409,12 @@ impl Plan {
         body: &crate::Body,
     ) -> Result<Self, error::Error> {
         let version = request.version();
-        let protocol = match upgrade.map(|upgrade| upgrade.0) {
+        let protocol = match upgrade {
             None => None,
-            Some(Kind::Http1) => return Ok(Self::Dedicated),
-            Some(Kind::ExtendedConnect(proto)) => {
+            Some(Upgrade {
+                kind: Kind::ExtendedConnect,
+                protocol,
+            }) => {
                 body.is_end_stream()
                     .ok_or_else(extended_connect_body_unsupported)?;
                 let supported = match version {
@@ -438,9 +429,12 @@ impl Plan {
                         "extended CONNECT requires HTTP/2 or HTTP/3",
                     ));
                 }
-                Some(proto)
+                Some(protocol)
             }
-            Some(Kind::Adaptive(proto)) => {
+            Some(Upgrade {
+                kind: Kind::Adaptive,
+                protocol,
+            }) => {
                 let Some(probe) = pool_version else {
                     return Ok(Self::Dedicated);
                 };
@@ -456,7 +450,7 @@ impl Plan {
                 return Ok(if can_probe && body.is_end_stream() {
                     Self::Adaptive {
                         key: request.reuse_key(probe),
-                        protocol: proto,
+                        protocol,
                     }
                 } else {
                     Self::Dedicated

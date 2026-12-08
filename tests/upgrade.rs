@@ -249,7 +249,7 @@ async fn adaptive_and_extended_connect_custom_protocol() {
         assert_eq!(accepted(), if enabled { 1 } else { 2 });
         assert_exchange(res, b"ping", b"ping").await;
 
-        // An unknown-length streaming body must stay on HTTP/1 so the body is never dropped.
+        // The stream still has data to send, so the request must stay on HTTP/1.
         if enabled {
             let res = client
                 .post(&url)
@@ -278,8 +278,7 @@ async fn adaptive_and_extended_connect_custom_protocol() {
             assert_eq!(response.version(), Version::HTTP_2);
             assert_exchange(response, b"ping", b"ping").await;
 
-            // Explicit HTTP/2 extended CONNECT must reject unknown-length streaming bodies
-            // instead of silently dropping them when handing the stream to the tunnel.
+            // Reject the body before handing the stream to the tunnel and losing its data.
             let err = client
                 .request(Method::CONNECT, &url)
                 .body(stream_body())
@@ -391,7 +390,7 @@ async fn connect_target_names_default_port() {
 
 #[cfg(feature = "ws")]
 #[tokio::test]
-async fn websocket_uses_dedicated_http1_connection() {
+async fn websocket_http1_reuses_idle_connection_only_with_explicit_version() {
     let mut server = server::http(|req| async move {
         match req.headers().get(http::header::SEC_WEBSOCKET_KEY) {
             Some(key) => websocket_handshake(key),
@@ -447,23 +446,6 @@ async fn websocket_uses_dedicated_http1_connection() {
     // The explicit HTTP/1.1 handshake consumed the idle socket.
     get().await.unwrap().bytes().await.unwrap();
     assert_eq!(accepted(), 3);
-
-    // An explicit dedicated upgrade must leave the idle HTTP/1.1 socket in the pool.
-    let request = client
-        .get(format!("ws://{addr}"))
-        .upgrade(wreq::upgrade::Upgrade::http1());
-    let websocket = wreq::ws::WebSocketRequestBuilder::new(request)
-        .version(http::Version::HTTP_11)
-        .send()
-        .await
-        .unwrap()
-        .into_websocket()
-        .await
-        .unwrap();
-    assert_eq!(accepted(), 4);
-    drop(websocket);
-    get().await.unwrap().bytes().await.unwrap();
-    assert_eq!(accepted(), 4);
 }
 
 #[cfg(all(feature = "ws", feature = "http2"))]
@@ -580,10 +562,11 @@ async fn websocket_reuses_established_http2_with_extended_connect() {
         }
         assert_eq!(accepted(), before + 1);
 
-        // Without a version override, an explicit HTTP/1 upgrade still bypasses warm HTTP/2.
+        // Explicit HTTP/1.1 bypasses an available HTTP/2 tunnel.
         if enabled {
-            let request = client.get(&ws_url).upgrade(wreq::upgrade::Upgrade::http1());
-            let response = wreq::ws::WebSocketRequestBuilder::new(request)
+            let response = client
+                .websocket(&ws_url)
+                .version(http::Version::HTTP_11)
                 .send()
                 .await
                 .unwrap();
@@ -695,9 +678,10 @@ async fn websocket_reuses_established_http3_with_extended_connect() {
         if enabled {
             ping(result.unwrap()).await;
 
-            // A dedicated HTTP/1 handshake must still try TCP, even with HTTP/3 available.
-            let request = client.get(&ws_url).upgrade(wreq::upgrade::Upgrade::http1());
-            let error = wreq::ws::WebSocketRequestBuilder::new(request)
+            // Explicit HTTP/1.1 must still try TCP, even with HTTP/3 available.
+            let error = client
+                .websocket(&ws_url)
+                .version(Version::HTTP_11)
                 .send()
                 .await
                 .unwrap_err();

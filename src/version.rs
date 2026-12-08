@@ -4,7 +4,10 @@ use std::{cmp::Ordering, fmt};
 
 use crate::config::impl_request_config_value;
 
-/// Represents a version of the HTTP spec.
+/// An HTTP protocol version.
+///
+/// [`Version::default()`] is [`Version::HTTP_11`]. Leave the request version unset
+/// to use the client's version settings.
 ///
 /// [`http::Version`] converts into [`Version`] via [`From`]. Unsupported versions (such as
 /// [`Version::HTTP_09`] or versions whose Cargo feature is disabled) are rejected when preparing
@@ -48,6 +51,7 @@ impl Version {
     }
 
     /// Returns `true` for fixed HTTP/1.0 or HTTP/1.1 selections.
+    #[cfg(any(feature = "http2", feature = "http3"))]
     #[inline]
     #[must_use]
     pub(crate) const fn is_http1(self) -> bool {
