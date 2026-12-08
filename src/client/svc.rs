@@ -119,13 +119,13 @@ impl<C, R> Client<C, R> {
     fn prepare(&self, request: &mut http::Request<Body>) -> Result<Dispatch<C, R>, error::Error> {
         // Reject unsupported wire versions and HTTP/1.0 CONNECT (RFC 9110 §9.3.6):
         // https://www.rfc-editor.org/rfc/rfc9110#section-9.3.6
-        if request.version() == http::Version::HTTP_10 && request.method() == Method::CONNECT {
+        if request.version() == Version::HTTP_10 && request.method() == Method::CONNECT {
             warn!("CONNECT is not allowed for HTTP/1.0");
             return Err(error::Error::from_kind(
                 ErrorKind::UserUnsupportedRequestMethod,
             ));
         }
-        connection_mode(Some(request.version().into()))?;
+        connection_mode(Some(request.version()))?;
 
         // Strip URI userinfo before taking the origin (RFC 9110 §4.2.4):
         // https://www.rfc-editor.org/rfc/rfc9110#section-4.2.4
@@ -193,9 +193,9 @@ impl<C, R> Client<C, R> {
 
         // Keep the HTTP/1 wire version for ALPN fallback. Multiplexed senders replace it.
         if http10 {
-            *request.version_mut() = http::Version::HTTP_10;
+            *request.version_mut() = Version::HTTP_10;
         } else if requested.is_some() && matches!(mode, Mode::Auto | Mode::Http1) {
-            *request.version_mut() = http::Version::HTTP_11;
+            *request.version_mut() = Version::HTTP_11;
         }
 
         // Merge per-request connection options over client defaults and freeze the pool key.

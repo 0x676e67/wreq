@@ -67,7 +67,7 @@ impl Response {
     /// Get the HTTP [`Version`] of this [`Response`].
     #[inline]
     pub fn version(&self) -> Version {
-        self.res.version().into()
+        self.res.version()
     }
 
     /// Get the [`HeaderMap`] of this [`Response`].

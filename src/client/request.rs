@@ -604,9 +604,11 @@ impl RequestBuilder {
         self
     }
 
-    /// Sets the HTTP protocol and version for this request.
+    /// Overrides the client's HTTP version for this request.
     ///
-    /// Accepts [`Version`] or [`http::Version`].
+    /// Leave the version unset to use the client's settings. Passing [`Version::default()`]
+    /// explicitly selects HTTP/1.1. Sending a request with [`Version::HTTP_09`] or a version
+    /// whose Cargo feature is disabled returns an error.
     ///
     /// Over HTTPS, requesting HTTP/2 preserves the configured ALPN list and falls back to HTTP/1.1
     /// if the server does not select `h2` ([RFC 9113 §3.2]). A client configured with
@@ -618,12 +620,9 @@ impl RequestBuilder {
     /// [RFC 9113 §3.2]: https://www.rfc-editor.org/rfc/rfc9113#section-3.2
     /// [RFC 9113 §3.3]: https://www.rfc-editor.org/rfc/rfc9113#section-3.3
     /// [RFC 9114 §3.1]: https://www.rfc-editor.org/rfc/rfc9114#section-3.1
-    pub fn version<V>(mut self, version: V) -> RequestBuilder
-    where
-        V: Into<Version>,
-    {
+    pub fn version(mut self, version: Version) -> RequestBuilder {
         if let Ok(ref mut req) = self.request {
-            req.version_mut().replace(version.into());
+            req.version_mut().replace(version);
         }
         self
     }
@@ -975,8 +974,8 @@ impl<T: Into<Body>> From<http::Request<T>> for Request {
         // Move the wire version into the config, so clearing it leaves no stale version.
         // HTTP/1.1 is http::Request's default; other versions are explicit.
         let version = std::mem::take(request.0.version_mut());
-        if version != http::Version::HTTP_11 {
-            *request.version_mut() = Some(version.into());
+        if version != Version::HTTP_11 {
+            *request.version_mut() = Some(version);
         }
         request
     }
@@ -985,7 +984,7 @@ impl<T: Into<Body>> From<http::Request<T>> for Request {
 impl From<Request> for http::Request<Body> {
     #[inline]
     fn from(req: Request) -> http::Request<Body> {
-        let version = req.version().map(Version::into_inner);
+        let version = req.version();
         let mut request = req.0.map(|body| body.unwrap_or_else(Body::empty));
         // Protocol validation and encoding must see the request-local wire version.
         if let Some(version) = version {

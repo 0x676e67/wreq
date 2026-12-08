@@ -102,7 +102,7 @@ where
             && !request.headers().contains_key(COOKIE)
         {
             let headers = request.headers_mut();
-            match cookie_store.cookies(uri, pooled.version().into()) {
+            match cookie_store.cookies(uri, pooled.version()) {
                 Cookies::Compressed(value) => {
                     headers.insert(COOKIE, value);
                 }

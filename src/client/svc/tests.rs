@@ -215,7 +215,7 @@ fn entry_checks_reject_requests_and_strip_userinfo_before_keying() {
         let mut builder = upgrade_request(method, upgrade).uri("https://localhost/");
         if let Some(request_version) = request_version {
             builder = builder
-                .version(request_version.into_inner())
+                .version(request_version)
                 .extension(RequestConfig::<Version>::new(request_version));
         }
         let mut request = builder.body(Body::default()).unwrap();

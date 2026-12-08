@@ -370,11 +370,11 @@ impl Upgrade {
     pub(super) fn validate_request(
         &self,
         method: &Method,
-        wire_version: http::Version,
+        wire_version: Version,
         request_version: Option<Version>,
     ) -> Result<bool, error::Error> {
         match self.kind {
-            Kind::Adaptive => match request_version.unwrap_or(wire_version.into()) {
+            Kind::Adaptive => match request_version.unwrap_or(wire_version) {
                 Version::HTTP_11 => Ok(true),
                 Version::HTTP_10 if *method == Method::CONNECT => Err(error::Error::from_kind(
                     ErrorKind::UserUnsupportedRequestMethod,
