@@ -1,3 +1,5 @@
+#![cfg(feature = "tokio-rt")]
+
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
     net::TcpListener,
