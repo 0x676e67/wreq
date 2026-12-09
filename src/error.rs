@@ -313,10 +313,10 @@ impl Error {
         matches!(self.inner.kind, Kind::Body)
     }
 
-    /// Returns true if the error is related to TLS
+    /// Returns `true` if the error is related to TLS.
     ///
-    /// Downstream client code often needs to differentiate between a flaky network vs. a more
-    /// serious error like a misconfigured server or attempted MiTM.
+    /// TLS protocol errors during the handshake may also be reported by
+    /// [`Self::is_connect`]. A connection loss alone is not a TLS error.
     pub fn is_tls(&self) -> bool {
         if matches!(self.inner.kind, Kind::Tls) {
             return true;
