@@ -17,10 +17,9 @@ use tower::{BoxError, Service, ServiceExt, service_fn};
 #[cfg(feature = "socks")]
 use crate::dns::{DynResolver, Name};
 use crate::{
-    Version,
     config::ConnectConfig,
     conn::{
-        Conn, Connected, HttpInfo, Io, Request, Routed, Transport,
+        Conn, Connected, HttpInfo, Io, Mode, Request, Routed, Transport,
         connected::tls_info,
         dialer::{Dial, Dialer},
     },
@@ -172,7 +171,7 @@ impl State {
                     .clone()
                     .for_config(request.body())
                     .map_err(|error| ProxyConnect::Source(error.into()))?;
-                if request.version() != Version::HTTP_2 {
+                if alpn(request.mode()) != Some(AlpnProtocol::HTTP2) {
                     tls.no_alpn();
                 }
                 let io = self
@@ -220,7 +219,7 @@ impl State {
                 (
                     tls,
                     request.uri().clone(),
-                    alpn(request.version()),
+                    alpn(request.mode()),
                     request.body().clone(),
                 )
             });
@@ -258,7 +257,7 @@ async fn finish(
                 io,
                 request.uri(),
                 tls_peer,
-                alpn(request.version()),
+                alpn(request.mode()),
                 remote_addr.map(|addr| addr.ip()),
                 request.body(),
             )
@@ -290,7 +289,7 @@ async fn finish(
                 .is_some_and(|alpn| AlpnProtocol::HTTP2.eq(alpn))
             {
                 connected = connected.negotiated_h2();
-            } else if request.version() == Version::HTTP_2 {
+            } else if alpn(request.mode()) == Some(AlpnProtocol::HTTP2) {
                 return Err("HTTP/2 over TLS requires h2 ALPN".into());
             }
             if tls.tls_info() {
@@ -308,12 +307,12 @@ async fn finish(
     })
 }
 
-/// Returns the ALPN override for an explicit stream HTTP version.
-fn alpn(version: Version) -> Option<AlpnProtocol> {
-    match version {
-        Version::HTTP_10 | Version::HTTP_11 => Some(AlpnProtocol::HTTP1),
+/// Returns the ALPN override for the selected connection mode.
+fn alpn(mode: Mode) -> Option<AlpnProtocol> {
+    match mode {
+        Mode::Http1 => Some(AlpnProtocol::HTTP1),
         #[cfg(feature = "http2")]
-        Version::HTTP_2 => Some(AlpnProtocol::HTTP2),
+        Mode::Http2 => Some(AlpnProtocol::HTTP2),
         _ => None,
     }
 }

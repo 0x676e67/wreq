@@ -70,13 +70,12 @@ impl WebSocketRequestBuilder {
 
     /// Sets the HTTP version used for the WebSocket handshake.
     ///
-    /// Accepts [`Version`] or [`http::Version`].
+    /// # When the version is unset
     ///
-    /// # Default
-    ///
-    /// Without an explicit handshake version, the client can reuse an existing HTTP/2 or
-    /// HTTP/3 connection for the same origin and connection settings if the peer enabled
-    /// Extended CONNECT ([RFC 8441], [RFC 9220]). The WebSocket occupies one stream.
+    /// The client can reuse an HTTP/2 or HTTP/3 connection that matches the origin,
+    /// connection settings, and client version policy if the peer enabled Extended CONNECT
+    /// ([RFC 8441], [RFC 9220]). To reuse HTTP/3, set `http3_only()` on the client.
+    /// The WebSocket occupies one stream.
     ///
     /// If no connection qualifies, the client opens a new, unpooled HTTP/1.1 connection.
     /// The default handshake never opens a new HTTP/2 or HTTP/3 connection.
@@ -90,14 +89,15 @@ impl WebSocketRequestBuilder {
     /// # HTTP/1.1
     ///
     /// - Always uses the standard `Upgrade: websocket` mechanism (RFC 6455) over HTTP/1.1
-    /// - An explicit [`Version::HTTP_11`] allows reuse of an idle connection. A successful upgrade
-    ///   takes that connection out of the pool.
+    /// - Passing [`Version::HTTP_11`] or [`Version::default()`] allows reuse of an idle HTTP/1.1
+    ///   connection. A successful upgrade takes that connection out of the pool.
     ///
     /// # HTTP/2 and HTTP/3
     ///
-    /// - Always sends a `CONNECT` request with the `:protocol: websocket` pseudo-header, which may
-    ///   open an HTTP/2 or HTTP/3 connection; HTTP/3 needs a `wss` or `https` URI
-    /// - Waits for the server's SETTINGS and fails if it did not enable the protocol
+    /// Explicitly selecting HTTP/2 or HTTP/3 allows the client to open a new connection.
+    /// The handshake requires Extended CONNECT with `:protocol: websocket` and fails if
+    /// the connection uses HTTP/1.1 or the server did not enable Extended CONNECT in SETTINGS.
+    /// HTTP/3 requires a `wss` or `https` URI.
     ///
     /// # Other versions
     ///
@@ -108,10 +108,7 @@ impl WebSocketRequestBuilder {
     /// [RFC 8441]: https://www.rfc-editor.org/rfc/rfc8441
     /// [RFC 9220]: https://www.rfc-editor.org/rfc/rfc9220
     #[inline]
-    pub fn version<V>(mut self, version: V) -> Self
-    where
-        V: Into<Version>,
-    {
+    pub fn version(mut self, version: Version) -> Self {
         self.inner = self.inner.version(version);
         self
     }

@@ -123,6 +123,7 @@ impl ConnectConfig {
 }
 
 impl_request_config_value!(ConnectConfig);
+impl_request_config_value!(http::Version);
 
 /// Maps a marker key type to the value type stored inside [`http::Extensions`].
 ///

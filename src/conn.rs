@@ -38,7 +38,6 @@ pub(crate) use self::connected::{Connected, HttpInfo};
 #[cfg(feature = "http2")]
 use crate::http2::Http2Options;
 use crate::{
-    Version,
     config::ConnectConfig,
     dns::{DynResolver, Resolve},
     error::map_timeout_to_connector_error,
@@ -90,15 +89,27 @@ pub(crate) struct Config {
     pub(crate) layers: Vec<BoxedConnectLayer>,
 }
 
-/// Connection request carrying the normalized origin URI, selected [`Version`], and
-/// options.
+/// Connection selection shared by dialing, TLS, and pool lookup.
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+pub(crate) enum Mode {
+    /// Negotiate over TLS and use HTTP/1 on cleartext connections.
+    Auto,
+    /// HTTP/1.0 and HTTP/1.1 share connections but keep their own wire versions.
+    Http1,
+    #[cfg(feature = "http2")]
+    Http2,
+    #[cfg(feature = "http3")]
+    Http3,
+}
+
+/// Connection request carrying the normalized origin URI, connection mode, and options.
 ///
 /// Prepared before pool lookup, used to derive a [`reuse::Key`], and wrapped in
 /// [`Unnameable`] when dialing through connector layers on a pool miss.
 #[derive(Clone)]
 pub(crate) struct Request<T> {
     uri: Uri,
-    version: Version,
+    mode: Mode,
     body: T,
 }
 
@@ -269,7 +280,7 @@ impl Service<Unnameable> for Connect {
 
         cfg_select! {
             feature = "http3" => {
-                if routed.request.version() == Version::HTTP_3 {
+                if routed.request.mode() == Mode::Http3 {
                     future::Either::Right(self.quic.call(routed))
                 } else {
                     future::Either::Left(self.stream.call(routed))
@@ -283,14 +294,10 @@ impl Service<Unnameable> for Connect {
 // ===== impl Request =====
 
 impl<T> Request<T> {
-    /// Pairs a normalized origin and selected HTTP version with the connection options.
+    /// Pairs a normalized origin and connection mode with the connection options.
     #[must_use]
-    pub(crate) fn new(uri: Uri, version: Version, body: T) -> Self {
-        Self {
-            uri,
-            version: version.for_pool(),
-            body,
-        }
+    pub(crate) fn new(uri: Uri, mode: Mode, body: T) -> Self {
+        Self { uri, mode, body }
     }
 
     /// Returns the origin URI for this connection.
@@ -305,10 +312,10 @@ impl<T> Request<T> {
         &self.body
     }
 
-    /// Returns the normalized HTTP version selected for this connection attempt.
+    /// Returns the mode selected for this connection attempt.
     #[must_use]
-    pub(crate) fn version(&self) -> Version {
-        self.version
+    pub(crate) fn mode(&self) -> Mode {
+        self.mode
     }
 }
 
@@ -335,18 +342,16 @@ impl Request<ConnectConfig> {
         )
     }
 
-    /// Builds a pool or QUIC address-token key for `version` without changing the request.
+    /// Builds a pool or QUIC address-token key for `mode` without changing the request.
     ///
-    /// Only overrides relevant to `version` that differ from client defaults participate in the
-    /// key.
+    /// Only relevant overrides that differ from client defaults participate in the key.
     #[must_use]
-    pub(crate) fn reuse_key(&self, version: Version) -> reuse::Key {
-        let version = version.for_pool();
+    pub(crate) fn reuse_key(&self, mode: Mode) -> reuse::Key {
         macro_rules! key {
             ($($(#[$attr:meta])* $option:ty),+ $(,)?) => {
                 reuse::Key::new((
                     self.uri.clone(),
-                    version,
+                    mode,
                     Self::reuse_scope(self.body()),
                     $(
                         $(#[$attr])*
@@ -356,15 +361,13 @@ impl Request<ConnectConfig> {
             };
         }
 
-        match version {
-            Version::HTTP_10 | Version::HTTP_11 => {
-                key!(tls::TlsOptions, Http1Options)
-            }
+        match mode {
+            Mode::Http1 => key!(tls::TlsOptions, Http1Options),
             #[cfg(feature = "http2")]
-            Version::HTTP_2 => key!(tls::TlsOptions, Http2Options),
+            Mode::Http2 => key!(tls::TlsOptions, Http2Options),
             #[cfg(feature = "http3")]
-            Version::HTTP_3 => key!(Http3Options, QuicOptions),
-            _ => key!(
+            Mode::Http3 => key!(Http3Options, QuicOptions),
+            Mode::Auto => key!(
                 tls::TlsOptions,
                 Http1Options,
                 #[cfg(feature = "http2")]
@@ -410,12 +413,8 @@ mod tests {
     use crate::ext::UriExt;
 
     #[cfg(feature = "http3")]
-    fn test_connect_request(
-        uri: Uri,
-        version: Version,
-        connect_config: ConnectConfig,
-    ) -> Unnameable {
-        Unnameable(Request::new(uri.origin().unwrap(), version, connect_config))
+    fn test_connect_request(uri: Uri, mode: Mode, connect_config: ConnectConfig) -> Unnameable {
+        Unnameable(Request::new(uri.origin().unwrap(), mode, connect_config))
     }
 
     impl Conn {
@@ -491,7 +490,7 @@ mod tests {
                 Connect::new(runtime.clone(), config, &ConnectConfig::default()).unwrap();
             let request = test_connect_request(
                 Uri::from_static("https://localhost/"),
-                Version::HTTP_3,
+                Mode::Http3,
                 ConnectConfig::default(),
             );
             let serve = async {
@@ -545,7 +544,7 @@ mod tests {
                 Connect::new(runtime.clone(), config, &ConnectConfig::default()).unwrap();
             let request = test_connect_request(
                 Uri::from_static("https://localhost/"),
-                Version::HTTP_3,
+                Mode::Http3,
                 connect_config,
             );
             let error = connector

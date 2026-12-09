@@ -311,7 +311,6 @@ mod proxy;
 mod reuse;
 mod sync;
 mod util;
-mod version;
 
 #[cfg(feature = "cookies")]
 pub mod cookie;
@@ -341,7 +340,6 @@ pub use self::{
     into_uri::IntoUri,
     proxy::{NoProxy, Proxy},
     reuse::Group,
-    version::Version,
 };
 
 pub mod http1 {
@@ -377,7 +375,7 @@ pub mod http3 {
 #[cfg_attr(docsrs, doc(cfg(feature = "http3")))]
 pub mod quic;
 
-pub use http::{Method, StatusCode, Uri};
+pub use http::{Method, StatusCode, Uri, Version};
 #[cfg(unix)]
 use libc as _;
 
