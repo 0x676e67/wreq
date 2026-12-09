@@ -166,6 +166,82 @@ async fn test_redirect_adaptive_upgrade() {
 
 #[cfg(feature = "http2")]
 #[tokio::test]
+async fn adaptive_redirect_does_not_replay_trailers() {
+    use http::{Method, Version};
+    use http_body::Body as _;
+    use wreq::upgrade::Upgrade;
+
+    let server = server::http_with_config(
+        async |req: http::Request<hyper::body::Incoming>| {
+            let response = http::Response::builder();
+            let status = match req.uri().path() {
+                "/warm" => return response.body(Body::default()),
+                "/dst" => {
+                    assert_eq!(req.method(), Method::CONNECT);
+                    assert_eq!(req.version(), Version::HTTP_2);
+                    return response.status(StatusCode::CONFLICT).body(Body::default());
+                }
+                "/307" => StatusCode::TEMPORARY_REDIRECT,
+                "/308" => StatusCode::PERMANENT_REDIRECT,
+                path => panic!("unexpected path: {path}"),
+            };
+            assert_eq!(req.method(), Method::POST);
+            assert_eq!(req.version(), Version::HTTP_11);
+            let body = req.into_body().collect().await.unwrap();
+            assert_eq!(body.trailers().unwrap()["x-checksum"], "verified");
+            assert!(body.to_bytes().is_empty());
+            response
+                .status(status)
+                .header(header::LOCATION, "/dst")
+                .body(Body::default())
+        },
+        |builder| {
+            builder.http2().enable_connect_protocol();
+        },
+    );
+    let client = Client::builder_tokio()
+        .http2_only()
+        .no_proxy()
+        .redirect(Policy::default())
+        .build()
+        .unwrap();
+    let url = format!("http://{}", server.addr());
+    client
+        .get(format!("{url}/warm"))
+        .send()
+        .await
+        .unwrap()
+        .bytes()
+        .await
+        .unwrap();
+
+    let mut statuses = Vec::new();
+    for code in [307, 308] {
+        let body = Body::wrap(Body::default().with_trailers(async {
+            let mut trailers = http::HeaderMap::new();
+            trailers.insert("x-checksum", "verified".parse().unwrap());
+            Some(Ok(trailers))
+        }));
+        assert_eq!(body.size_hint().exact(), Some(0));
+        assert!(!body.is_end_stream());
+        let response = client
+            .post(format!("{url}/{code}"))
+            .header(header::CONNECTION, "upgrade")
+            .header(header::UPGRADE, "chat")
+            .header(header::TRANSFER_ENCODING, "chunked")
+            .header(header::TRAILER, "x-checksum")
+            .upgrade(Upgrade::adaptive("chat"))
+            .body(body)
+            .send()
+            .await
+            .unwrap();
+        statuses.push(response.status().as_u16());
+    }
+    assert_eq!(statuses, [307, 308]);
+}
+
+#[cfg(feature = "http2")]
+#[tokio::test]
 async fn test_redirect_extended_connect() {
     use http::Method;
     use http_body::Body as _;
