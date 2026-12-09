@@ -316,10 +316,8 @@ where
                     .or_insert_with(|| generate_host_header(&uri));
             }
 
-            // CONNECT always sends authority-form, so check it first...
-            if req.method() == Method::CONNECT {
-                authority_form(req.uri_mut());
-            } else if pooled.conn_info.is_proxied() {
+            let is_proxied = pooled.conn_info.is_proxied();
+            if is_proxied {
                 if let Some(auth) = pooled.conn_info.proxy_auth() {
                     req.headers_mut()
                         .entry(PROXY_AUTHORIZATION)
@@ -329,7 +327,12 @@ where
                 if let Some(headers) = pooled.conn_info.proxy_headers() {
                     crate::util::replace_headers(req.headers_mut(), headers.clone());
                 }
+            }
 
+            // CONNECT uses authority-form even through a forward proxy.
+            if req.method() == Method::CONNECT {
+                authority_form(req.uri_mut());
+            } else if is_proxied {
                 absolute_form(req.uri_mut());
             } else {
                 origin_form(req.uri_mut());
