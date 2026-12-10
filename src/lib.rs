@@ -16,8 +16,7 @@
 //! - Original Header
 //! - Rotating [Proxies](#proxies)
 //! - [Tower](https://docs.rs/tower/latest/tower) Middleware
-//! - [HTTP Upgrade](Response::upgrade). For WebSockets, enable the `ws` feature of [wreq-util](https://github.com/0x676e67/wreq-util)
-//!   and import `wreq_util::WebSocketExt`.
+//! - [HTTP Upgrade](Response::upgrade)
 //! - HTTPS via [BoringSSL](#tls)
 //! - HTTP/2 over TLS Parity
 //! - [Certificate Store (CAs & mTLS)](#certificate-store)
