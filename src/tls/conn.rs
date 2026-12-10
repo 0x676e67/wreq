@@ -35,7 +35,7 @@ use crate::{
         AlpnProtocol, AlpsProtocol, EchGrease, KeyShare, TlsOptions, TlsVersion,
         keylog::KeyLog,
         session::{Key, LruTlsSessionCache, TlsSession, TlsSessionCache},
-        trust::{CertStore, Identity},
+        trust::{CertStore, Identity, VerifyTarget, verify_target_index},
     },
 };
 
@@ -160,6 +160,9 @@ impl TlsConnector {
         cfg.set_verify_hostname(self.settings.verify);
         let host = uri.host().ok_or("URI missing host")?;
         let host = Self::normalize_host(host);
+        if self.settings.verify {
+            cfg.set_ex_data(verify_target_index()?, VerifyTarget::Host(host.into()));
+        }
         let ssl = cfg.into_ssl(host)?;
         Ok(ssl)
     }
@@ -222,6 +225,15 @@ impl TlsConnector {
             cfg.set_enable_ech_grease(true);
             // NSS sizes name padding from the URL host, even for IPs or when SNI is disabled.
             cfg.set_ex_data(host_length_index()?, host.len());
+        }
+
+        if self.settings.verify {
+            let target = if self.settings.verify_hostname {
+                VerifyTarget::Host(host.into())
+            } else {
+                VerifyTarget::SkipHostname
+            };
+            cfg.set_ex_data(verify_target_index()?, target);
         }
 
         if let Some(ref cache) = self.cache {
