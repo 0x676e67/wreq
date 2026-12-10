@@ -5,8 +5,11 @@ use std::{
 };
 
 use pretty_env_logger::env_logger;
-use support::{layer::DelayLayer, server};
-use wreq::Client;
+use support::{
+    layer::{CountingLayer, DelayBodyLayer, DelayLayer},
+    server,
+};
+use wreq::{Client, Layer};
 
 #[tokio::test]
 async fn client_timeout() {
@@ -338,4 +341,58 @@ async fn response_body_timeout_forwards_size_hint() {
         .expect("response");
 
     assert_eq!(res.content_length(), Some(5));
+}
+
+#[tokio::test]
+async fn timeout_classification_preserved_with_body_wrapping_layers() {
+    struct ClientTag;
+    struct ContentTag;
+    struct ExchangeTag;
+
+    let _ = env_logger::try_init();
+
+    // Body read timeout triggered via DelayBodyLayer at Client, Content, and Exchange stages.
+    let server = server::http(move |_req| async { http::Response::new(b"Hello".to_vec().into()) });
+    let url = format!("http://{}/slow", server.addr());
+
+    for stage in ["client", "content", "exchange"] {
+        let mut builder = Client::builder()
+            .layer(Layer::Client(CountingLayer::<ClientTag>::new()))
+            .layer(Layer::Content(CountingLayer::<ContentTag>::new()))
+            .layer(Layer::Exchange(CountingLayer::<ExchangeTag>::new()))
+            .read_timeout(Duration::from_millis(100))
+            .no_proxy();
+        let delay = DelayBodyLayer::new(Duration::from_millis(300));
+        builder = match stage {
+            "client" => builder.layer(Layer::Client(delay)),
+            "content" => builder.layer(Layer::Content(delay)),
+            _ => builder.layer(Layer::Exchange(delay)),
+        };
+        let res = builder.build().unwrap().get(&url).send().await.unwrap();
+        let err = res.text().await.unwrap_err();
+        assert!(
+            err.is_body() && err.is_timeout(),
+            "{stage}: expected body timeout, got {err:?}"
+        );
+    }
+
+    // Request header timeout with body-wrapping layers mounted at all stages.
+    let slow_head = server::http(move |_req| async {
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        http::Response::default()
+    });
+    let client = Client::builder()
+        .layer(Layer::Client(CountingLayer::<ClientTag>::new()))
+        .layer(Layer::Content(CountingLayer::<ContentTag>::new()))
+        .layer(Layer::Exchange(CountingLayer::<ExchangeTag>::new()))
+        .timeout(Duration::from_millis(100))
+        .no_proxy()
+        .build()
+        .unwrap();
+    let err = client
+        .get(format!("http://{}", slow_head.addr()))
+        .send()
+        .await
+        .unwrap_err();
+    assert!(err.is_timeout(), "expected request timeout, got {err:?}");
 }
