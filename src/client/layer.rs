@@ -82,6 +82,10 @@ pub(super) fn builder<S>(service: S, layers: Layers) -> Builder<S, Identity, Ide
 /// Requests pass through [`Client`](Self::Client), [`Content`](Self::Content), then
 /// [`Exchange`](Self::Exchange). Responses pass back through them in reverse order.
 /// A layer can skip the inner stages by returning a response directly.
+///
+/// For non-`CONNECT` requests, forward an absolute HTTP or HTTPS URI with a host,
+/// such as `https://example.com/health`. When [`https_only`](crate::ClientBuilder::https_only)
+/// is enabled, the destination must use HTTPS.
 #[derive(Debug, Clone)]
 #[non_exhaustive]
 pub enum Layer<L> {
@@ -99,6 +103,10 @@ pub enum Layer<L> {
     /// Each call to the inner service retries its own request and returns the encoded response
     /// body. The retry policy only sees responses and errors from the transport. The final
     /// [`Response`](crate::Response) carries extensions from the final hop.
+    ///
+    /// When following redirects, preserve the URI of the hop you forward. Relative `Location`
+    /// values resolve against the URI that entered this stage. To change that destination,
+    /// rewrite the URI in [`Client`](Self::Client) or [`Content`](Self::Content).
     Exchange(L),
 }
 
