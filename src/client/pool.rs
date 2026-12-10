@@ -39,7 +39,6 @@ use futures_util::{
     FutureExt, TryFutureExt,
     future::{BoxFuture, lazy},
 };
-use http::Version;
 use netty::conn::ResponseFuture;
 use tower::{BoxError, Layer, Service, ServiceBuilder, ServiceExt};
 #[cfg(feature = "http2")]
@@ -66,8 +65,7 @@ use super::{
 use crate::{
     Body,
     config::ConnectConfig,
-    conn::{Conn, Connected, Request, Unnameable},
-    protocol::Protocol,
+    conn::{Conn, Connected, Mode, Request, Unnameable},
     rt::{Executor, Timer},
     sync::{Mutex, MutexGuard},
 };
@@ -302,6 +300,14 @@ impl Default for Config {
 
 // ===== impl Pool =====
 
+impl<K, C, R> Pool<K, C, R> {
+    /// Whether preparing a reuse key can lead to a pooled checkout.
+    #[must_use]
+    pub(super) fn is_enabled(&self) -> bool {
+        self.inner.enabled
+    }
+}
+
 impl<K, C, R> Pool<K, C, R>
 where
     K: Eq + Hash + Clone + Send + Sync + 'static,
@@ -382,7 +388,7 @@ where
         let discarded = entry.prune(expiry);
         #[cfg(feature = "http2")]
         if self.inner.has_max_size
-            && request.protocol() == Protocol::Auto
+            && request.mode() == Mode::Auto
             && let Some(pooled) = entry.checkout_ready(expiry)
         {
             // An established sender does not need an upgrade notification.
@@ -402,19 +408,26 @@ where
     ///
     /// Probes completed senders only. A miss leaves pool entries intact.
     #[must_use]
-    #[cfg(all(feature = "ws", any(feature = "http2", feature = "http3")))]
     pub(super) fn checkout_extended_connect(&self, key: &K) -> Option<Pooled> {
-        if !self.inner.enabled {
-            return None;
+        cfg_select! {
+            any(feature = "http2", feature = "http3") => {
+                if !self.inner.enabled {
+                    return None;
+                }
+                let expiry = self.inner.expiry();
+                let pooled = {
+                    let mut entries = self.inner.entries.lock();
+                    entries.get_mut(key)?.checkout_extended_connect(expiry)?
+                };
+                // Retained-group maintenance may lock the map again.
+                pooled.cleanup.maintain(true);
+                Some(pooled)
+            }
+            _ => {
+                let _ = key;
+                None
+            }
         }
-        let expiry = self.inner.expiry();
-        let pooled = {
-            let mut entries = self.inner.entries.lock();
-            entries.get_mut(key)?.checkout_extended_connect(expiry)?
-        };
-        // Retained-group maintenance may lock the map again.
-        pooled.cleanup.maintain(true);
-        Some(pooled)
     }
 }
 
@@ -482,9 +495,9 @@ impl Pooled {
 
     /// Returns the HTTP version of this connection (HTTP/1 reports HTTP/1.1).
     #[must_use]
-    pub(super) fn version(&self) -> Version {
+    pub(super) fn version(&self) -> http::Version {
         match &self.inner {
-            PooledInner::Http1(_) => Version::HTTP_11,
+            PooledInner::Http1(_) => http::Version::HTTP_11,
             #[cfg(any(feature = "http2", feature = "http3"))]
             PooledInner::Mux(service) => service.inner().version(),
         }
@@ -494,10 +507,10 @@ impl Pooled {
     ///
     /// Always returns `Some(false)` for HTTP/1.
     #[must_use]
-    #[cfg(any(feature = "http2", feature = "http3"))]
     pub(super) fn extended_connect(&self) -> Option<bool> {
         match &self.inner {
             PooledInner::Http1(_) => Some(false),
+            #[cfg(any(feature = "http2", feature = "http3"))]
             PooledInner::Mux(service) => service.inner().extended_connect(),
         }
     }
@@ -638,7 +651,7 @@ where
                 // Keep a weak handle to the group mutex for direct mux generation
                 // discard without locking the outer map; HTTP/1 never uses it.
                 #[cfg(any(feature = "http2", feature = "http3"))]
-                let group = if request.protocol() == Protocol::Http1 {
+                let group = if request.mode() == Mode::Http1 {
                     std::sync::Weak::new()
                 } else {
                     Arc::downgrade(&shared)
@@ -872,13 +885,13 @@ impl<C, R: Executor + Timer + Clone + 'static> PoolTargeter<C, R> {
 
         // Fixed protocol modes use smaller service graphs; only Auto needs both
         // pools and negotiation: https://github.com/hyperium/hyper/issues/3948
-        match request.protocol() {
-            Protocol::Http1 => {
+        match request.mode() {
+            Mode::Http1 => {
                 let service = self.http1_pool(&state, &shared, config).layer(connect());
                 Arc::new(ServiceEntry { service, state })
             }
             #[cfg(feature = "http2")]
-            Protocol::Http2 => Arc::new(ServiceEntry {
+            Mode::Http2 => Arc::new(ServiceEntry {
                 service: ServiceBuilder::new()
                     .layer_fn(|maker| Singleton::new(maker, shared.clone()))
                     .layer(self.proto.http2(config))
@@ -886,7 +899,7 @@ impl<C, R: Executor + Timer + Clone + 'static> PoolTargeter<C, R> {
                 state,
             }),
             #[cfg(feature = "http3")]
-            Protocol::Http3 => Arc::new(ServiceEntry {
+            Mode::Http3 => Arc::new(ServiceEntry {
                 service: ServiceBuilder::new()
                     .layer_fn(|maker| Singleton::new(maker, shared.clone()))
                     .layer(self.proto.http3(config))
@@ -894,7 +907,7 @@ impl<C, R: Executor + Timer + Clone + 'static> PoolTargeter<C, R> {
                 state,
             }),
             #[cfg(feature = "http2")]
-            Protocol::Auto => {
+            Mode::Auto => {
                 let inspect: fn(&Established) -> bool =
                     |established| established.connected().is_negotiated_h2();
                 let upgrade = ServiceBuilder::new()
@@ -909,7 +922,7 @@ impl<C, R: Executor + Timer + Clone + 'static> PoolTargeter<C, R> {
                 Arc::new(ServiceEntry { service, state })
             }
             #[cfg(not(feature = "http2"))]
-            Protocol::Auto => {
+            Mode::Auto => {
                 let service = self.http1_pool(&state, &shared, config).layer(connect());
                 Arc::new(ServiceEntry { service, state })
             }
@@ -1096,7 +1109,6 @@ where
             .map(|service| Pooled::reuse(PooledInner::Mux(service), self.state.clone()))
     }
 
-    #[cfg(feature = "ws")]
     fn checkout_extended_connect(&self, expiry: Option<(Instant, Duration)>) -> Option<Pooled> {
         checkout_extended_connect(&self.service, &self.state, expiry)
     }
@@ -1236,7 +1248,6 @@ where
         )
     }
 
-    #[cfg(feature = "ws")]
     fn checkout_extended_connect(&self, expiry: Option<(Instant, Duration)>) -> Option<Pooled> {
         checkout_extended_connect(self.service.upgrade(), &self.state, expiry)
     }
@@ -1269,7 +1280,7 @@ where
 }
 
 /// Probes `singleton` for an established, reusable sender whose peer enabled extended CONNECT.
-#[cfg(all(feature = "ws", any(feature = "http2", feature = "http3")))]
+#[cfg(any(feature = "http2", feature = "http3"))]
 fn checkout_extended_connect<M, T>(
     singleton: &Singleton<M, T, EntryState>,
     state: &Arc<entry::EntryState>,

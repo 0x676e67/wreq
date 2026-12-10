@@ -18,7 +18,13 @@ use super::{
     BodyRepr,
     policy::{Action, Attempt},
 };
-use crate::{Body, ext::RequestUri, into_uri::IntoUriSealed, redirect::FollowRedirectPolicy};
+use crate::{
+    Body,
+    ext::RequestUri,
+    into_uri::IntoUriSealed,
+    redirect::FollowRedirectPolicy,
+    upgrade::{AdaptedConnect, Upgrade},
+};
 
 /// Pending future state for handling redirects.
 pub struct Pending<Response> {
@@ -104,32 +110,31 @@ where
                     res
                 };
 
-                // Determine if the response is a redirect
-                match res.status() {
+                let drop_body = match res.status() {
                     StatusCode::MOVED_PERMANENTLY | StatusCode::FOUND => {
-                        // User agents MAY change the request method from POST to GET
-                        // (RFC 7231 section 6.4.2. and 6.4.3.).
-                        if request.method() == Method::POST {
-                            *request.method_mut() = Method::GET;
-                            *body_repr = BodyRepr::Empty;
-                            drop_payload_headers(request.headers_mut());
-                        }
+                        // Only a POST sent on this hop can be rewritten to GET.
+                        request.method() == Method::POST
+                            && res.extensions().get::<AdaptedConnect>().is_none()
                     }
-                    StatusCode::SEE_OTHER => {
-                        // A user agent can perform a GET or HEAD request (RFC 7231 section 6.4.4.).
-                        if request.method() != Method::HEAD {
-                            *request.method_mut() = Method::GET;
-                        }
-                        *body_repr = BodyRepr::Empty;
-                        drop_payload_headers(request.headers_mut());
-                    }
-                    StatusCode::TEMPORARY_REDIRECT | StatusCode::PERMANENT_REDIRECT => {}
+                    // A 303 points to a resource to retrieve with GET or HEAD.
+                    // https://www.rfc-editor.org/rfc/rfc9110#section-15.4.4
+                    StatusCode::SEE_OTHER => true,
+                    StatusCode::TEMPORARY_REDIRECT | StatusCode::PERMANENT_REDIRECT => false,
                     _ => {
                         // Not a redirect status code, return the response as is.
                         policy.on_response(&mut res);
                         return Poll::Ready(Ok(res));
                     }
                 };
+
+                if drop_body {
+                    Upgrade::clear_for_redirect(request);
+                    if request.method() != Method::HEAD {
+                        *request.method_mut() = Method::GET;
+                    }
+                    *body_repr = BodyRepr::Empty;
+                    drop_payload_headers(request.headers_mut());
+                }
 
                 // Extract the request body for potential reuse
                 let Some(body) = body_repr.take() else {

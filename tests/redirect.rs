@@ -84,6 +84,294 @@ async fn test_redirect_307_and_308_tries_to_get_again() {
     }
 }
 
+fn assert_plain_request<B>(req: &http::Request<B>, method: http::Method) {
+    assert_eq!(req.method(), method);
+    assert!(req.extensions().get::<hyper::ext::Protocol>().is_none());
+    assert!(!req.headers().contains_key(header::UPGRADE));
+    assert!(!req.headers().contains_key(header::CONNECTION));
+    assert!(!req.headers().contains_key("x-hop"));
+}
+
+#[tokio::test]
+async fn test_redirect_adaptive_upgrade() {
+    use http::{Method, Version};
+    use wreq::upgrade::Upgrade;
+
+    let server = server::http_with_config(
+        async |req: http::Request<hyper::body::Incoming>| {
+            let response = http::Response::builder();
+            let (code, next) = match req.uri().path() {
+                "/warm" => return response.body(Body::default()),
+                "/dst" => {
+                    assert_plain_request(&req, Method::GET);
+                    assert_eq!(req.headers()["x-keep"], "1");
+                    let body = req.into_body().collect().await.unwrap().to_bytes();
+                    assert!(body.is_empty());
+                    return response.body(Body::default());
+                }
+                "/307" => (307, "/308"),
+                "/308" => (308, "/303"),
+                "/303" => (303, "/dst"),
+                "/302" => (302, "/dst"),
+                "/301" => (301, "/dst"),
+                path => panic!("unexpected path: {path}"),
+            };
+            // A nonempty body forces HTTP/1.1 even with a warm HTTP/2 connection.
+            assert_eq!(req.version(), Version::HTTP_11);
+            assert_eq!(req.method(), Method::POST);
+            assert_eq!(req.headers()[header::UPGRADE], "chat");
+            assert_eq!(req.headers()["x-hop"], "secret");
+            let body = req.into_body().collect().await.unwrap().to_bytes();
+            assert_eq!(body, "payload");
+            response
+                .status(code)
+                .header(header::LOCATION, next)
+                .body(Body::default())
+        },
+        |builder| {
+            builder.http2().enable_connect_protocol();
+        },
+    );
+    let url = format!("http://{}", server.addr());
+    for builder in [
+        #[cfg(feature = "http2")]
+        Client::builder_tokio().http2_only(),
+        Client::builder_tokio().http1_only(),
+    ] {
+        let client = builder
+            .no_proxy()
+            .redirect(Policy::default())
+            .build()
+            .unwrap();
+        let warm = client.get(format!("{url}/warm")).send().await.unwrap();
+        let version = warm.version();
+        warm.bytes().await.unwrap();
+        for code in [307, 301, 302] {
+            let response = client
+                .post(format!("{url}/{code}"))
+                .header(header::CONNECTION, "upgrade, X-Hop")
+                .header(header::UPGRADE, "chat")
+                .header("x-hop", "secret")
+                .header("x-keep", "1")
+                .upgrade(Upgrade::adaptive("chat"))
+                .body("payload")
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(response.uri().path(), "/dst");
+            assert_eq!(response.version(), version);
+        }
+    }
+}
+
+#[cfg(feature = "http2")]
+#[tokio::test]
+async fn adaptive_redirect_does_not_replay_trailers() {
+    use http::{Method, Version};
+    use http_body::Body as _;
+    use wreq::upgrade::Upgrade;
+
+    let server = server::http_with_config(
+        async |req: http::Request<hyper::body::Incoming>| {
+            let response = http::Response::builder();
+            let status = match req.uri().path() {
+                "/warm" => return response.body(Body::default()),
+                "/dst" => {
+                    assert_eq!(req.method(), Method::CONNECT);
+                    assert_eq!(req.version(), Version::HTTP_2);
+                    return response.status(StatusCode::CONFLICT).body(Body::default());
+                }
+                "/307" => StatusCode::TEMPORARY_REDIRECT,
+                "/308" => StatusCode::PERMANENT_REDIRECT,
+                path => panic!("unexpected path: {path}"),
+            };
+            assert_eq!(req.method(), Method::POST);
+            assert_eq!(req.version(), Version::HTTP_11);
+            let body = req.into_body().collect().await.unwrap();
+            assert_eq!(body.trailers().unwrap()["x-checksum"], "verified");
+            assert!(body.to_bytes().is_empty());
+            response
+                .status(status)
+                .header(header::LOCATION, "/dst")
+                .body(Body::default())
+        },
+        |builder| {
+            builder.http2().enable_connect_protocol();
+        },
+    );
+    let client = Client::builder_tokio()
+        .http2_only()
+        .no_proxy()
+        .redirect(Policy::default())
+        .build()
+        .unwrap();
+    let url = format!("http://{}", server.addr());
+    client
+        .get(format!("{url}/warm"))
+        .send()
+        .await
+        .unwrap()
+        .bytes()
+        .await
+        .unwrap();
+
+    let mut statuses = Vec::new();
+    for code in [307, 308] {
+        let body = Body::wrap(Body::default().with_trailers(async {
+            let mut trailers = http::HeaderMap::new();
+            trailers.insert("x-checksum", "verified".parse().unwrap());
+            Some(Ok(trailers))
+        }));
+        assert_eq!(body.size_hint().exact(), Some(0));
+        assert!(!body.is_end_stream());
+        let response = client
+            .post(format!("{url}/{code}"))
+            .header(header::CONNECTION, "upgrade")
+            .header(header::UPGRADE, "chat")
+            .header(header::TRANSFER_ENCODING, "chunked")
+            .header(header::TRAILER, "x-checksum")
+            .upgrade(Upgrade::adaptive("chat"))
+            .body(body)
+            .send()
+            .await
+            .unwrap();
+        statuses.push(response.status().as_u16());
+    }
+    assert_eq!(statuses, [307, 308]);
+}
+
+#[cfg(feature = "http2")]
+#[tokio::test]
+async fn test_redirect_extended_connect() {
+    use http::Method;
+    use http_body::Body as _;
+    use wreq::upgrade::Upgrade;
+
+    // This origin has no warm connection. The next hop falls back to a real POST.
+    let fallback = server::http(|req| async move {
+        if req.uri().path() == "/dst" {
+            assert_plain_request(&req, Method::GET);
+            return http::Response::default();
+        }
+        assert_eq!(req.version(), http::Version::HTTP_11);
+        assert_eq!(req.method(), Method::POST);
+        assert_eq!(req.headers()[header::UPGRADE], "foobar");
+        assert_eq!(req.headers()["x-hop"], "secret");
+        http::Response::builder()
+            .status(StatusCode::FOUND)
+            .header(header::LOCATION, "/dst")
+            .body(Body::default())
+            .unwrap()
+    });
+    let fallback_addr = fallback.addr();
+    let server = server::http_with_config(
+        move |req: http::Request<hyper::body::Incoming>| async move {
+            let path = req.uri().path();
+            let protocol = req.extensions().get::<hyper::ext::Protocol>();
+            assert_eq!(req.version(), http::Version::HTTP_2);
+            let response = if path == "/post" {
+                assert_eq!(req.method(), Method::POST);
+                assert!(protocol.is_none());
+                http::Response::builder()
+                    .status(StatusCode::FOUND)
+                    .header(header::LOCATION, "/dst")
+            } else if matches!(path, "/dst" | "/dst-head") {
+                let expected = if path == "/dst-head" {
+                    Method::HEAD
+                } else {
+                    Method::GET
+                };
+                assert_plain_request(&req, expected);
+                http::Response::builder()
+            } else {
+                assert_eq!(req.method(), Method::CONNECT, "{path}");
+                assert_eq!(
+                    protocol.map(hyper::ext::Protocol::as_str),
+                    Some("foobar"),
+                    "{path}"
+                );
+                let (status, next) = match path {
+                    "/fallback" => {
+                        return http::Response::builder()
+                            .status(StatusCode::MOVED_PERMANENTLY)
+                            .header(header::LOCATION, format!("http://{fallback_addr}/post"))
+                            .body(Body::default());
+                    }
+                    "/301" => (StatusCode::MOVED_PERMANENTLY, "/302"),
+                    "/302" => (StatusCode::FOUND, "/307"),
+                    "/307" => (StatusCode::TEMPORARY_REDIRECT, "/308"),
+                    "/308" => (StatusCode::PERMANENT_REDIRECT, "/303"),
+                    "/303" => (StatusCode::SEE_OTHER, "/dst"),
+                    "/303-head" => (StatusCode::SEE_OTHER, "/dst-head"),
+                    _ => panic!("unexpected redirect path: {path}"),
+                };
+                http::Response::builder()
+                    .status(status)
+                    .header(header::LOCATION, next)
+            };
+            response.body(Body::default())
+        },
+        |builder| {
+            builder.http2().enable_connect_protocol();
+        },
+    );
+    let client = Client::builder_tokio()
+        .http2_only()
+        .no_proxy()
+        .redirect(Policy::default())
+        .build()
+        .unwrap();
+    let url = format!("http://{}/307", server.addr());
+    let connect = || client.request(Method::CONNECT, &url);
+    let explicit = connect()
+        .upgrade(Upgrade::extended_connect("foobar"))
+        .build()
+        .unwrap();
+    let mut raw = connect().build().unwrap();
+    raw.extensions_mut()
+        .insert(http2::ext::Protocol::from_static("foobar"));
+
+    for request in [explicit, raw] {
+        let response = client.execute(request).await.unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(response.uri().path(), "/dst");
+    }
+
+    // A regular HTTP/2 POST still follows a 302 as GET on the same connection.
+    let response = client
+        .post(format!("http://{}/post", server.addr()))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.uri().path(), "/dst");
+
+    // MapFrame forwards end-of-stream but has no exact size hint.
+    let ended = Body::wrap(Body::default().map_frame(std::convert::identity));
+    assert!(ended.is_end_stream());
+    assert_eq!(ended.size_hint().exact(), None);
+
+    // The warm connection turns each original method into Extended CONNECT.
+    for (method, path, dst, body) in [
+        (Method::POST, "/301", "/dst", Body::default()),
+        (Method::POST, "/301", "/dst", ended),
+        (Method::POST, "/fallback", "/dst", Body::default()),
+        (Method::GET, "/307", "/dst", Body::default()),
+        (Method::HEAD, "/303-head", "/dst-head", Body::default()),
+    ] {
+        let response = client
+            .request(method, format!("http://{}{path}", server.addr()))
+            .header(header::CONNECTION, "upgrade, x-hop")
+            .header(header::UPGRADE, "foobar")
+            .header("x-hop", "secret")
+            .upgrade(Upgrade::adaptive("foobar"))
+            .body(body)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.uri().path(), dst);
+    }
+}
+
 #[tokio::test]
 async fn test_redirect_307_and_308_tries_to_post_again() {
     let _ = pretty_env_logger::env_logger::try_init();

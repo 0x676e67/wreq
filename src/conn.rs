@@ -11,8 +11,10 @@ mod quic;
 mod stream;
 
 use std::{
+    borrow::Cow,
+    collections::HashMap,
     hash::Hash,
-    net::{Ipv4Addr, Ipv6Addr},
+    net::{Ipv4Addr, Ipv6Addr, SocketAddr},
     sync::Arc,
     task::{Context, Poll, ready},
     time::Duration,
@@ -37,10 +39,9 @@ pub(crate) use self::connected::{Connected, HttpInfo};
 use crate::http2::Http2Options;
 use crate::{
     config::ConnectConfig,
-    dns::DynResolver,
+    dns::{DynResolver, Resolve},
     error::map_timeout_to_connector_error,
     http1::Http1Options,
-    protocol::Protocol,
     proxy::{Intercepted, Matcher as ProxyMatcher},
     reuse::{self, Group},
     rt::DynRuntime,
@@ -79,6 +80,8 @@ pub(crate) struct Connect {
 pub(crate) struct Config {
     pub(crate) tcp_config: tcp::Config,
     pub(crate) tls_config: tls::Config,
+    pub(crate) dns_resolver: Option<Arc<dyn Resolve>>,
+    pub(crate) dns_overrides: HashMap<Cow<'static, str>, Vec<SocketAddr>>,
     pub(crate) proxies: Vec<ProxyMatcher>,
     pub(crate) connect_timeout: Option<Duration>,
     pub(crate) happy_eyeballs_timeout: Option<Duration>,
@@ -86,14 +89,27 @@ pub(crate) struct Config {
     pub(crate) layers: Vec<BoxedConnectLayer>,
 }
 
-/// Connection request carrying the normalized origin URI, selected [`Protocol`], and options.
+/// Connection selection shared by dialing, TLS, and pool lookup.
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+pub(crate) enum Mode {
+    /// Negotiate over TLS and use HTTP/1 on cleartext connections.
+    Auto,
+    /// HTTP/1.0 and HTTP/1.1 share connections but keep their own wire versions.
+    Http1,
+    #[cfg(feature = "http2")]
+    Http2,
+    #[cfg(feature = "http3")]
+    Http3,
+}
+
+/// Connection request carrying the normalized origin URI, connection mode, and options.
 ///
 /// Prepared before pool lookup, used to derive a [`reuse::Key`], and wrapped in
 /// [`Unnameable`] when dialing through connector layers on a pool miss.
 #[derive(Clone)]
 pub(crate) struct Request<T> {
     uri: Uri,
-    protocol: Protocol,
+    mode: Mode,
     body: T,
 }
 
@@ -148,6 +164,8 @@ impl Default for Config {
         Self {
             tcp_config: tcp::Config::default(),
             tls_config: tls::Config::default(),
+            dns_resolver: None,
+            dns_overrides: HashMap::new(),
             proxies: Vec::new(),
             connect_timeout: None,
             happy_eyeballs_timeout: Some(Duration::from_millis(300)),
@@ -163,10 +181,11 @@ impl Connect {
     /// Builds the connection service with user layers and the total timeout.
     pub(crate) fn new(
         runtime: DynRuntime,
-        resolver: DynResolver,
         Config {
             tcp_config,
             tls_config,
+            dns_resolver,
+            dns_overrides,
             proxies,
             connect_timeout,
             happy_eyeballs_timeout,
@@ -175,6 +194,9 @@ impl Connect {
         }: Config,
         connect_config: &ConnectConfig,
     ) -> crate::Result<ConnectService> {
+        let resolver = DynResolver::new(dns_resolver.unwrap_or_else(|| runtime.resolver()))
+            .with_overrides(dns_overrides);
+
         let dialer = Dialer::new(
             runtime.clone(),
             resolver.clone(),
@@ -258,7 +280,7 @@ impl Service<Unnameable> for Connect {
 
         cfg_select! {
             feature = "http3" => {
-                if routed.request.protocol() == Protocol::Http3 {
+                if routed.request.mode() == Mode::Http3 {
                     future::Either::Right(self.quic.call(routed))
                 } else {
                     future::Either::Left(self.stream.call(routed))
@@ -272,19 +294,15 @@ impl Service<Unnameable> for Connect {
 // ===== impl Request =====
 
 impl<T> Request<T> {
-    /// Pairs a normalized origin and selected protocol with the connection options.
+    /// Pairs a normalized origin and connection mode with the connection options.
     #[must_use]
-    pub(crate) fn new(uri: Uri, protocol: Protocol, body: T) -> Self {
-        Self {
-            uri,
-            protocol,
-            body,
-        }
+    pub(crate) fn new(uri: Uri, mode: Mode, body: T) -> Self {
+        Self { uri, mode, body }
     }
 
     /// Returns the origin URI for this connection.
     #[must_use]
-    fn uri(&self) -> &Uri {
+    pub(crate) fn uri(&self) -> &Uri {
         &self.uri
     }
 
@@ -294,10 +312,10 @@ impl<T> Request<T> {
         &self.body
     }
 
-    /// Returns the protocol selected for this connection attempt.
+    /// Returns the mode selected for this connection attempt.
     #[must_use]
-    pub(crate) fn protocol(&self) -> Protocol {
-        self.protocol
+    pub(crate) fn mode(&self) -> Mode {
+        self.mode
     }
 }
 
@@ -324,17 +342,16 @@ impl Request<ConnectConfig> {
         )
     }
 
-    /// Builds a pool or QUIC address-token key for `protocol` without changing the request.
+    /// Builds a pool or QUIC address-token key for `mode` without changing the request.
     ///
-    /// Only overrides relevant to `protocol` that differ from client defaults participate in the
-    /// key.
+    /// Only relevant overrides that differ from client defaults participate in the key.
     #[must_use]
-    pub(crate) fn reuse_key(&self, protocol: Protocol) -> reuse::Key {
+    pub(crate) fn reuse_key(&self, mode: Mode) -> reuse::Key {
         macro_rules! key {
             ($($(#[$attr:meta])* $option:ty),+ $(,)?) => {
                 reuse::Key::new((
                     self.uri.clone(),
-                    protocol,
+                    mode,
                     Self::reuse_scope(self.body()),
                     $(
                         $(#[$attr])*
@@ -344,18 +361,18 @@ impl Request<ConnectConfig> {
             };
         }
 
-        match protocol {
-            Protocol::Auto => key!(
+        match mode {
+            Mode::Http1 => key!(tls::TlsOptions, Http1Options),
+            #[cfg(feature = "http2")]
+            Mode::Http2 => key!(tls::TlsOptions, Http2Options),
+            #[cfg(feature = "http3")]
+            Mode::Http3 => key!(Http3Options, QuicOptions),
+            Mode::Auto => key!(
                 tls::TlsOptions,
                 Http1Options,
                 #[cfg(feature = "http2")]
                 Http2Options,
             ),
-            Protocol::Http1 => key!(tls::TlsOptions, Http1Options),
-            #[cfg(feature = "http2")]
-            Protocol::Http2 => key!(tls::TlsOptions, Http2Options),
-            #[cfg(feature = "http3")]
-            Protocol::Http3 => key!(Http3Options, QuicOptions),
         }
     }
 }
@@ -396,16 +413,8 @@ mod tests {
     use crate::ext::UriExt;
 
     #[cfg(feature = "http3")]
-    fn test_connect_request(
-        uri: Uri,
-        protocol: Protocol,
-        connect_config: ConnectConfig,
-    ) -> Unnameable {
-        Unnameable(Request::new(
-            uri.origin().unwrap(),
-            protocol,
-            connect_config,
-        ))
+    fn test_connect_request(uri: Uri, mode: Mode, connect_config: ConnectConfig) -> Unnameable {
+        Unnameable(Request::new(uri.origin().unwrap(), mode, connect_config))
     }
 
     impl Conn {
@@ -459,10 +468,10 @@ mod tests {
             ::quic::Endpoint::server(server_config, (Ipv4Addr::LOCALHOST, 0).into()).unwrap();
         // Bound without replying, so a dial to it stays pending until the deadline.
         let blackhole = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
-        let resolver = DynResolver::new(Arc::new(Fixed(vec![
+        let resolver: Arc<dyn Resolve> = Arc::new(Fixed(vec![
             blackhole.local_addr().unwrap(),
             server.local_addr().unwrap(),
-        ])));
+        ]));
         let runtime = DynRuntime::new(crate::rt::tokio::TokioRuntime);
         for delay in [Some(Duration::from_millis(10)), None] {
             let config = Config {
@@ -472,20 +481,16 @@ mod tests {
                     ),
                     ..Default::default()
                 },
+                dns_resolver: Some(resolver.clone()),
                 connect_timeout: Some(Duration::from_millis(500)),
                 happy_eyeballs_timeout: delay,
                 ..Default::default()
             };
-            let connector = Connect::new(
-                runtime.clone(),
-                resolver.clone(),
-                config,
-                &ConnectConfig::default(),
-            )
-            .unwrap();
+            let connector =
+                Connect::new(runtime.clone(), config, &ConnectConfig::default()).unwrap();
             let request = test_connect_request(
                 Uri::from_static("https://localhost/"),
-                Protocol::Http3,
+                Mode::Http3,
                 ConnectConfig::default(),
             );
             let serve = async {
@@ -531,19 +536,15 @@ mod tests {
             (Vec::new(), overridden),
         ] {
             let config = Config {
+                dns_resolver: Some(Arc::new(NoDns)),
                 proxies,
                 ..Default::default()
             };
-            let connector = Connect::new(
-                runtime.clone(),
-                DynResolver::new(Arc::new(NoDns)),
-                config,
-                &ConnectConfig::default(),
-            )
-            .unwrap();
+            let connector =
+                Connect::new(runtime.clone(), config, &ConnectConfig::default()).unwrap();
             let request = test_connect_request(
                 Uri::from_static("https://localhost/"),
-                Protocol::Http3,
+                Mode::Http3,
                 connect_config,
             );
             let error = connector

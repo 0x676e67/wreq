@@ -1416,7 +1416,7 @@ dependencies = [
 [[package]]
 name = "http3"
 version = "0.2.0"
-source = "git+https://github.com/0x676e67/http3?branch=main#4a32157f75124543e945a042d09de0bcacf464eb"
+source = "git+https://github.com/0x676e67/http3?rev=94355eb53bc133af1a9626a8fa6dcf3069ee1959#94355eb53bc133af1a9626a8fa6dcf3069ee1959"
 dependencies = [
  "bytes",
  "fastrand",
@@ -1431,7 +1431,7 @@ dependencies = [
 [[package]]
 name = "http3-datagram"
 version = "0.2.0"
-source = "git+https://github.com/0x676e67/http3?branch=main#4a32157f75124543e945a042d09de0bcacf464eb"
+source = "git+https://github.com/0x676e67/http3?rev=94355eb53bc133af1a9626a8fa6dcf3069ee1959#94355eb53bc133af1a9626a8fa6dcf3069ee1959"
 dependencies = [
  "bytes",
  "http3",
@@ -1440,7 +1440,7 @@ dependencies = [
 [[package]]
 name = "http3-quic"
 version = "0.2.0"
-source = "git+https://github.com/0x676e67/http3?branch=main#4a32157f75124543e945a042d09de0bcacf464eb"
+source = "git+https://github.com/0x676e67/http3?rev=94355eb53bc133af1a9626a8fa6dcf3069ee1959#94355eb53bc133af1a9626a8fa6dcf3069ee1959"
 dependencies = [
  "bytes",
  "futures-util",

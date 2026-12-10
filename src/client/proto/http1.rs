@@ -12,10 +12,7 @@ use std::{
 };
 
 use futures_util::future::BoxFuture;
-use http::{
-    HeaderValue, Method, Request, Uri,
-    header::{HOST, PROXY_AUTHORIZATION},
-};
+use http::{HeaderValue, Method, Request, Uri, header::HOST};
 use http_body::Body;
 use netty::{conn, http1::Http1Options};
 use tokio::sync::oneshot;
@@ -35,7 +32,6 @@ use crate::{
 pub struct Connection<B = crate::Body> {
     tx: conn::http1::SendRequest<B>,
     connected: Connected,
-    set_host: bool,
     idle_at: Instant,
     runtime: DynRuntime,
 }
@@ -48,7 +44,6 @@ pub struct ConnectLayer<'a> {
     builder: &'a Arc<conn::http1::Builder>,
     options: Option<&'a Http1Options>,
     runtime: &'a DynRuntime,
-    set_host: bool,
 }
 
 /// Connects a transport and performs an HTTP/1 handshake.
@@ -56,7 +51,6 @@ pub struct ConnectLayer<'a> {
 pub struct Connect<S> {
     inner: S,
     builder: Arc<conn::http1::Builder>,
-    set_host: bool,
     runtime: DynRuntime,
 }
 
@@ -69,13 +63,11 @@ impl<'a> ConnectLayer<'a> {
         runtime: &'a DynRuntime,
         builder: &'a Arc<conn::http1::Builder>,
         options: Option<&'a Http1Options>,
-        set_host: bool,
     ) -> Self {
         Self {
             runtime,
             builder,
             options,
-            set_host,
         }
     }
 }
@@ -88,7 +80,6 @@ impl<S> Layer<S> for ConnectLayer<'_> {
             inner,
             builder: configure(self.builder, self.options, conn::http1::Builder::options),
             runtime: self.runtime.clone(),
-            set_host: self.set_host,
         }
     }
 }
@@ -112,7 +103,6 @@ where
         let future = self.inner.call(target);
         let builder = self.builder.clone();
         let runtime = self.runtime.clone();
-        let set_host = self.set_host;
         Box::pin(async move {
             let Established { io, connected, .. } = future.await?;
             let (mut tx, connection) = Arc::unwrap_or_clone(builder).handshake(io).await?;
@@ -137,7 +127,6 @@ where
             Ok(Connection {
                 tx,
                 connected,
-                set_host,
                 idle_at: runtime.now(),
                 runtime,
             })
@@ -195,27 +184,22 @@ impl<B> Connection<B> {
         B: Body + Send + 'static,
     {
         // Host must be derived before the absolute URI becomes a wire target.
-        if self.set_host
-            && !req.headers().contains_key(HOST)
+        if !req.headers().contains_key(HOST)
             && let Some(host) = generate_host_header(req.uri())
         {
             req.headers_mut().insert(HOST, host);
         }
 
-        // Adjust the request URI based on the connection type and HTTP method.
+        // CONNECT uses authority-form even through a forward proxy.
+        let is_proxied = self.connected.is_proxied();
         if req.method() == Method::CONNECT {
             authority_form(req.uri_mut())?;
-        } else if self.connected.is_proxied() {
-            if let Some(auth) = self.connected.proxy_auth() {
-                req.headers_mut()
-                    .entry(PROXY_AUTHORIZATION)
-                    .or_insert_with(|| auth.clone());
-            }
-            if let Some(headers) = self.connected.proxy_headers() {
-                crate::util::replace_headers(req.headers_mut(), headers.clone());
-            }
-        } else {
+        } else if !is_proxied {
             origin_form(req.uri_mut())?;
+        }
+
+        if is_proxied {
+            self.connected.apply_proxy_headers(req.headers_mut());
         }
 
         Ok(self.tx.try_send_request(req))

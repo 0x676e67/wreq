@@ -17,7 +17,7 @@ use http::{
     HeaderMap, Method, Request, Response, StatusCode, Version, header::PROXY_AUTHORIZATION,
 };
 use support::h3;
-use tokio::{io::AsyncReadExt, net::UdpSocket, sync::mpsc};
+use tokio::{net::UdpSocket, sync::mpsc};
 use wreq::{Client, ClientBuilder, Proxy, dns, tls::trust::CertStore};
 
 const TIMEOUT: Duration = Duration::from_secs(5);
@@ -453,21 +453,7 @@ async fn connect_sends_only_the_marker_of_the_connection_protocol() {
                 .unwrap()
         };
 
-        // HTTP/3 ignores the HTTP/2 marker, which would leave an ordinary CONNECT.
-        #[cfg(feature = "http2")]
-        {
-            let mut request = connect("/h2");
-            request
-                .extensions_mut()
-                .insert(http2::ext::Protocol::from_static("websocket"));
-            let error = client.execute(request).await.unwrap_err();
-            assert!(
-                format!("{error:?}").contains("does not match the connection's HTTP version"),
-                "{error:?}"
-            );
-        }
-
-        // Without a marker, HTTP/3 sends an ordinary CONNECT naming only the authority.
+        // Without an upgrade protocol, HTTP/3 sends an ordinary CONNECT naming only the authority.
         assert_eq!(
             client.execute(connect("/")).await.unwrap().status(),
             StatusCode::OK
@@ -480,60 +466,73 @@ async fn connect_sends_only_the_marker_of_the_connection_protocol() {
         );
         assert!(request.extensions().get::<http3::ext::Protocol>().is_none());
 
-        let mut request = connect("/chat");
-        request
-            .extensions_mut()
-            .insert(wreq::http3::Protocol::WEBSOCKET);
-        let result = client.execute(request).await;
-        if extended {
-            assert_eq!(result.unwrap().status(), StatusCode::OK);
-            let request = next(&mut requests).await;
-            assert_eq!(request.uri().path(), "/chat");
-            assert_eq!(
-                request.extensions().get::<http3::ext::Protocol>(),
-                Some(&http3::ext::Protocol::WEBSOCKET)
-            );
-        } else {
-            let error = result.unwrap_err();
-            assert!(
-                format!("{error:?}").contains("peer did not enable extended CONNECT"),
-                "{error:?}"
-            );
+        for (path, protocol) in [("/chat", "websocket"), ("/custom", "Chat.v2+test")] {
+            let mut request = connect(path);
+            *request.upgrade_mut() = Some(wreq::upgrade::Upgrade::extended_connect(protocol));
+            let result = client.execute(request).await;
+            if extended {
+                assert_eq!(result.unwrap().status(), StatusCode::OK);
+                let request = next(&mut requests).await;
+                assert_eq!(request.uri().path(), path);
+                assert_eq!(
+                    request
+                        .extensions()
+                        .get::<http3::ext::Protocol>()
+                        .map(http3::ext::Protocol::as_str),
+                    Some(protocol)
+                );
+            } else {
+                let error = result.unwrap_err();
+                assert!(
+                    format!("{error:?}").contains("peer did not enable extended CONNECT"),
+                    "{error:?}"
+                );
+            }
         }
         drop(client);
         drop(server);
     }
 
-    // HTTP/1 has no extended CONNECT, so the HTTP/3 marker fails before any byte is sent.
+    // HTTP/1 has no extended CONNECT, so it fails before any byte is sent.
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
-    let accepted = tokio::spawn(async move {
-        let (mut stream, _) = listener.accept().await.unwrap();
-        stream.read(&mut [0; 1]).await.unwrap_or_default()
-    });
     let client = Client::builder_tokio()
         .no_proxy()
         .timeout(TIMEOUT)
         .build()
         .unwrap();
-    let mut request = client
+    let request = client
         .request(Method::CONNECT, format!("http://{addr}/chat"))
+        .upgrade(wreq::upgrade::Upgrade::extended_connect(
+            wreq::upgrade::Protocol::WEBSOCKET,
+        ))
         .build()
         .unwrap();
-    request
-        .extensions_mut()
-        .insert(wreq::http3::Protocol::WEBSOCKET);
     let error = client.execute(request).await.unwrap_err();
     assert!(
-        format!("{error:?}").contains("does not match the connection's HTTP version"),
+        format!("{error:?}").contains("extended CONNECT requires HTTP/2 or HTTP/3"),
         "{error:?}"
     );
     drop(client);
-    assert_eq!(
-        tokio::time::timeout(TIMEOUT, accepted)
+    cfg_select! {
+        feature = "http2" => {
+            use tokio::io::AsyncReadExt;
+
+            let received = tokio::time::timeout(TIMEOUT, async {
+                let (mut stream, _) = listener.accept().await.unwrap();
+                stream.read(&mut [0; 1]).await.unwrap()
+            })
             .await
-            .unwrap()
-            .unwrap(),
-        0
-    );
+            .unwrap();
+            assert_eq!(received, 0);
+        }
+        _ => {
+            // Auto rejects extended CONNECT before connecting when HTTP/2 is disabled.
+            let listener = listener.into_std().unwrap();
+            assert_eq!(
+                listener.accept().unwrap_err().kind(),
+                io::ErrorKind::WouldBlock
+            );
+        }
+    }
 }

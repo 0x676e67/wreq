@@ -387,7 +387,7 @@ impl Endpoints {
         let tokens = (!matches!(path, Path::Proxy)).then(|| {
             Arc::new(ScopedTokens {
                 tokens: self.tokens.clone(),
-                key: request.reuse_key(request.protocol()),
+                key: request.reuse_key(request.mode()),
             })
         });
         Ok(QuicConfig {
@@ -584,10 +584,9 @@ mod tests {
     use super::{super::State, *};
     use crate::{
         config::ConnectConfig,
-        conn::{Unnameable, layer::timeout::TimeoutLayer},
+        conn::{Mode, Unnameable, layer::timeout::TimeoutLayer},
         dns::{Addrs, DynResolver, Name, Resolve, Resolving},
         ext::UriExt,
-        protocol::Protocol,
         reuse::Group,
         rt::tokio::TokioRuntime,
         tls::trust::CertStore,
@@ -637,7 +636,7 @@ mod tests {
     }
 
     fn request(uri: Uri, connect_config: ConnectConfig) -> Request<ConnectConfig> {
-        Request::new(uri.origin().unwrap(), Protocol::Http3, connect_config)
+        Request::new(uri.origin().unwrap(), Mode::Http3, connect_config)
     }
 
     async fn connect(
@@ -1107,7 +1106,7 @@ mod tests {
         };
 
         let first = request("first", None);
-        let key = first.reuse_key(first.protocol());
+        let key = first.reuse_key(first.mode());
         let received = |state: &State| {
             state
                 .endpoints

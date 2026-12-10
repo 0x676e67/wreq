@@ -13,11 +13,11 @@ mod store;
 use std::{convert::TryInto, fmt, sync::Arc, time::SystemTime};
 
 use cookie::{Cookie as RawCookie, Expiration, SameSite};
-use http::{Uri, Version};
+use http::Uri;
 use url::Host;
 
 pub use self::jar::Jar;
-use crate::{config::impl_request_config_value, error::Error, header::HeaderValue};
+use crate::{Version, config::impl_request_config_value, error::Error, header::HeaderValue};
 
 /// A parsed HTTP cookie with optional [`Jar`] storage metadata.
 #[derive(Debug, Clone)]

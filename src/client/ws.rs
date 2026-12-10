@@ -15,11 +15,7 @@ use std::{
 
 use bytes::Bytes;
 use futures_util::{Sink, SinkExt, Stream, StreamExt, stream::FusedStream};
-use http::{
-    HeaderMap, HeaderName, HeaderValue, Method, StatusCode, Uri, Version, header, uri::Scheme,
-};
-#[cfg(feature = "http2")]
-use http2::ext::Protocol;
+use http::{HeaderMap, HeaderName, HeaderValue, Method, StatusCode, Uri, header, uri::Scheme};
 use pin_project_lite::pin_project;
 use tokio_tungstenite::tungstenite::{
     self,
@@ -28,9 +24,12 @@ use tokio_tungstenite::tungstenite::{
 
 use self::message::{CloseCode, Message, Utf8Bytes};
 use super::{
-    emulate::IntoEmulation, request::RequestBuilder, response::Response, svc::DedicatedConnection,
+    emulate::IntoEmulation,
+    request::RequestBuilder,
+    response::Response,
+    upgrade::{Protocol, Upgrade},
 };
-use crate::{Error, Upgraded, header::OrigHeaderMap, proxy::Proxy, reuse::Group};
+use crate::{Error, Upgraded, Version, header::OrigHeaderMap, proxy::Proxy, reuse::Group};
 
 /// A WebSocket stream.
 type WebSocketStream = tokio_tungstenite::WebSocketStream<Upgraded>;
@@ -39,8 +38,6 @@ type WebSocketStream = tokio_tungstenite::WebSocketStream<Upgraded>;
 /// websocket handshake when sent.
 pub struct WebSocketRequestBuilder {
     inner: RequestBuilder,
-    /// Handshake version from [`Self::version`]; `None` selects the default route.
-    version: Option<Version>,
     accept_key: Option<Cow<'static, str>>,
     protocols: Option<Vec<Cow<'static, str>>>,
     config: WebSocketConfig,
@@ -48,10 +45,12 @@ pub struct WebSocketRequestBuilder {
 
 impl WebSocketRequestBuilder {
     /// Creates a new WebSocket request builder.
+    ///
+    /// The handshake [`version`](Self::version) determines the upgrade strategy and
+    /// replaces any upgrade configuration on `inner`.
     pub fn new(inner: RequestBuilder) -> Self {
         Self {
             inner,
-            version: None,
             accept_key: None,
             protocols: None,
             config: WebSocketConfig::default(),
@@ -71,43 +70,46 @@ impl WebSocketRequestBuilder {
 
     /// Sets the HTTP version used for the WebSocket handshake.
     ///
-    /// # Default
+    /// # When the version is unset
     ///
-    /// - Uses the Extended CONNECT Protocol ([RFC 8441], [RFC 9220]) on an established pooled
-    ///   HTTP/2 or HTTP/3 connection opened by requests to the same origin with the same options
-    ///   and no explicit version, if its server enabled it; the WebSocket then holds a stream on
-    ///   that shared connection
-    /// - Otherwise sends the RFC 6455 upgrade on a new HTTP/1.1 connection that is never pooled; no
-    ///   HTTP/2 or HTTP/3 connection is opened for the handshake
+    /// The client can reuse an HTTP/2 or HTTP/3 connection that matches the origin,
+    /// connection settings, and client version policy if the peer enabled Extended CONNECT
+    /// ([RFC 8441], [RFC 9220]). To reuse HTTP/3, set `http3_only()` on the client.
+    /// The WebSocket occupies one stream.
+    ///
+    /// If no connection qualifies, the client opens a new, unpooled HTTP/1.1 connection.
+    /// The default handshake never opens a new HTTP/2 or HTTP/3 connection.
     ///
     /// A WebSocket on a shared connection counts toward the server's concurrent stream limit and
     /// shares the connection flow-control window, so many open or unread WebSockets can delay
     /// other requests on that connection. A non-200 response to the Extended CONNECT fails the
-    /// handshake without retrying over HTTP/1.1. Use [`Version::HTTP_11`] to keep the WebSocket on
-    /// its own connection.
+    /// handshake without retrying over HTTP/1.1. Use [`Version::HTTP_11`] to avoid sharing a
+    /// multiplexed connection.
     ///
     /// # HTTP/1.1
     ///
-    /// - Always uses the standard `Upgrade: websocket` mechanism (RFC 6455) on a new, never pooled
-    ///   connection
+    /// - Always uses the standard `Upgrade: websocket` mechanism (RFC 6455) over HTTP/1.1
+    /// - Passing [`Version::HTTP_11`] or [`Version::default()`] allows reuse of an idle HTTP/1.1
+    ///   connection. A successful upgrade takes that connection out of the pool.
     ///
     /// # HTTP/2 and HTTP/3
     ///
-    /// - Always sends a `CONNECT` request with the `:protocol: websocket` pseudo-header, which may
-    ///   open an HTTP/2 or HTTP/3 connection; HTTP/3 needs a `wss` or `https` URI
-    /// - Waits for the server's SETTINGS and fails if it did not enable the protocol
+    /// Explicitly selecting HTTP/2 or HTTP/3 allows the client to open a new connection.
+    /// The handshake requires Extended CONNECT with `:protocol: websocket` and fails if
+    /// the connection uses HTTP/1.1 or the server did not enable Extended CONNECT in SETTINGS.
+    /// HTTP/3 requires a `wss` or `https` URI.
     ///
     /// # Other versions
     ///
     /// - [`Version::HTTP_10`] is sent as HTTP/1.1
     /// - [`Version::HTTP_09`], and [`Version::HTTP_2`] or [`Version::HTTP_3`] without its feature,
-    ///   fail the handshake with an upgrade error
+    ///   fail the handshake
     ///
     /// [RFC 8441]: https://www.rfc-editor.org/rfc/rfc8441
     /// [RFC 9220]: https://www.rfc-editor.org/rfc/rfc9220
     #[inline]
     pub fn version(mut self, version: Version) -> Self {
-        self.version = Some(version);
+        self.inner = self.inner.version(version);
         self
     }
 
@@ -456,7 +458,7 @@ impl WebSocketRequestBuilder {
             *uri = Uri::from_parts(parts).map_err(Error::builder)?;
         }
 
-        let version = self.version;
+        let version = request.version();
 
         // Set the headers for the websocket handshake
         let headers = request.headers_mut();
@@ -481,34 +483,20 @@ impl WebSocketRequestBuilder {
                 );
 
                 *request.method_mut() = Method::GET;
-                *request.version_mut() = Some(Version::HTTP_11);
-                // Never reuse an idle socket or return this one to the pool. The default
-                // route may still reuse an established HTTP/2 or HTTP/3 connection instead.
-                request.extensions_mut().insert(DedicatedConnection {
-                    #[cfg(any(feature = "http2", feature = "http3"))]
-                    extended_connect: version.is_none(),
-                });
+                if version.is_some() {
+                    *request.version_mut() = Some(Version::HTTP_11);
+                }
+                *request.upgrade_mut() = version
+                    .is_none()
+                    .then(|| Upgrade::adaptive(Protocol::WEBSOCKET));
                 Some(nonce)
             }
-            #[cfg(feature = "http2")]
-            Some(Version::HTTP_2) => {
+            Some(Version::HTTP_2 | Version::HTTP_3) => {
                 *request.method_mut() = Method::CONNECT;
-                *request.version_mut() = Some(Version::HTTP_2);
-                request
-                    .extensions_mut()
-                    .insert(Protocol::from_static("websocket"));
+                *request.upgrade_mut() = Some(Upgrade::extended_connect(Protocol::WEBSOCKET));
                 None
             }
-            #[cfg(feature = "http3")]
-            Some(Version::HTTP_3) => {
-                *request.method_mut() = Method::CONNECT;
-                *request.version_mut() = Some(Version::HTTP_3);
-                request
-                    .extensions_mut()
-                    .insert(netty::http3::Protocol::WEBSOCKET);
-                None
-            }
-            unsupported => {
+            Some(unsupported) => {
                 return Err(Error::upgrade(format!(
                     "unsupported version: {unsupported:?}"
                 )));

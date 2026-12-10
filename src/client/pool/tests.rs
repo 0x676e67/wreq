@@ -149,22 +149,22 @@ impl Service<Unnameable> for TestConnector {
 }
 
 /// Prepares a connection request for a local test origin.
-fn request(protocol: Protocol, connect_config: ConnectConfig) -> conn::Request<ConnectConfig> {
+fn request(mode: Mode, connect_config: ConnectConfig) -> conn::Request<ConnectConfig> {
     conn::Request::new(
         http::Uri::from_static("http://localhost/"),
-        protocol,
+        mode,
         connect_config,
     )
 }
 
-fn connect_request(protocol: Protocol) -> conn::Request<ConnectConfig> {
-    grouped_request(Group::new("test"), protocol)
+fn connect_request(mode: Mode) -> conn::Request<ConnectConfig> {
+    grouped_request(Group::new("test"), mode)
 }
 
-fn grouped_request(group: Group, protocol: Protocol) -> conn::Request<ConnectConfig> {
+fn grouped_request(group: Group, mode: Mode) -> conn::Request<ConnectConfig> {
     let mut connect_config = ConnectConfig::default();
     connect_config.insert(group);
-    request(protocol, connect_config)
+    request(mode, connect_config)
 }
 
 fn new_pool<C>(
@@ -183,7 +183,7 @@ where
         connector,
         TokioRuntime,
         config,
-        proto::Builder::new(DynRuntime::new(TokioRuntime), connect_config, true),
+        proto::Builder::new(DynRuntime::new(TokioRuntime), connect_config),
     )
 }
 
@@ -204,7 +204,7 @@ impl Pool<reuse::Key, TestConnector, TokioRuntime> {
         &self,
         request: conn::Request<ConnectConfig>,
     ) -> Result<Pooled, BoxError> {
-        let key = request.reuse_key(request.protocol());
+        let key = request.reuse_key(request.mode());
         self.checkout(Some(&key), &request).await
     }
 }
@@ -268,7 +268,7 @@ impl Clone for CloneCounter {
 }
 
 #[test]
-fn protocol_modes_clone_connector_once() {
+fn version_modes_clone_connector_once() {
     let clones = Arc::new(AtomicUsize::new(0));
     let counter = CloneCounter(clones.clone());
     let connector = tower::service_fn(move |_: Unnameable| {
@@ -278,19 +278,19 @@ fn protocol_modes_clone_connector_once() {
     let pool = new_pool(connector, Config::default(), &ConnectConfig::default());
     assert_eq!(clones.load(Ordering::Relaxed), 0);
 
-    for (index, protocol) in [
-        Protocol::Http1,
+    for (index, mode) in [
+        Mode::Http1,
         #[cfg(feature = "http2")]
-        Protocol::Http2,
+        Mode::Http2,
         #[cfg(feature = "http3")]
-        Protocol::Http3,
-        Protocol::Auto,
+        Mode::Http3,
+        Mode::Auto,
     ]
     .into_iter()
     .enumerate()
     {
-        let request = connect_request(protocol);
-        let key = request.reuse_key(protocol);
+        let request = connect_request(mode);
+        let key = request.reuse_key(mode);
         let _entry = pool.inner.new_entry(Some(&key), &request);
         assert_eq!(clones.load(Ordering::Relaxed), index + 1);
     }
@@ -310,7 +310,7 @@ async fn http2_checkouts_preserve_generation_and_cancellation() {
     let mut connect_config = ConnectConfig::default();
     connect_config.insert(http1.clone());
 
-    for protocol in [Protocol::Http2, Protocol::Auto] {
+    for mode in [Mode::Http2, Mode::Auto] {
         let calls = Arc::new(AtomicUsize::new(0));
         let gate = Arc::new(tokio::sync::Semaphore::new(0));
         let observed = Arc::new(Mutex::new(Vec::new()));
@@ -343,14 +343,14 @@ async fn http2_checkouts_preserve_generation_and_cancellation() {
             .insert(DialOption::Waiter);
         let mut different = waiter_connect_config.clone();
         different.insert(Http1Options::builder().max_headers(97).build());
-        let driver_request = request(protocol, driver_connect_config);
-        let waiter_request = request(protocol, waiter_connect_config);
-        let key = driver_request.reuse_key(protocol);
-        let equivalent_key = waiter_request.reuse_key(protocol);
+        let driver_request = request(mode, driver_connect_config);
+        let waiter_request = request(mode, waiter_connect_config);
+        let key = driver_request.reuse_key(mode);
+        let equivalent_key = waiter_request.reuse_key(mode);
         assert_eq!(equivalent_key, key);
         assert_eq!(
-            request(protocol, different).reuse_key(protocol) == key,
-            protocol == Protocol::Http2
+            request(mode, different).reuse_key(mode) == key,
+            mode == Mode::Http2
         );
         let checkout_with = |key: &reuse::Key, request: &conn::Request<ConnectConfig>| {
             let mut entries = pool.inner.entries.lock();
@@ -366,7 +366,7 @@ async fn http2_checkouts_preserve_generation_and_cancellation() {
         let mut driver = tokio_test::task::spawn(checkout_with(&key, &driver_request));
         assert!(driver.poll().is_pending());
         assert_eq!(calls.load(Ordering::Relaxed), 1);
-        let held = if protocol == Protocol::Http2 {
+        let held = if mode == Mode::Http2 {
             let waiter = checkout();
             assert!(matches!(waiter, CheckoutFuture::Mux { .. }));
             let mut waiter = tokio_test::task::spawn(waiter);
@@ -419,7 +419,7 @@ async fn http2_checkouts_preserve_generation_and_cancellation() {
         let discarded = pool.inner.entries.lock().get_mut(&key).unwrap().prune(None);
         assert!(
             discarded.is_some(),
-            "{protocol:?}: poisoned sender was retained"
+            "{mode:?}: poisoned sender was retained"
         );
         drop(discarded);
         gate.add_permits(1);
@@ -479,11 +479,11 @@ async fn http2_checkouts_preserve_generation_and_cancellation() {
 
 #[tokio::test(start_paused = true)]
 async fn idle_task_tracks_reusable_state() {
-    for (protocol, connector) in [
-        (Protocol::Http1, TestConnector::KeepsAlive),
+    for (mode, connector) in [
+        (Mode::Http1, TestConnector::KeepsAlive),
         #[cfg(feature = "http2")]
         (
-            Protocol::Http2,
+            Mode::Http2,
             TestConnector::Http2(
                 Arc::new(AtomicUsize::new(0)),
                 Arc::new(tokio::sync::Semaphore::new(1)),
@@ -498,9 +498,9 @@ async fn idle_task_tracks_reusable_state() {
             },
             &ConnectConfig::default(),
         );
-        let request = connect_request(protocol);
+        let request = connect_request(mode);
         let pooled = pool.test_checkout(request.clone()).await.unwrap();
-        if protocol == Protocol::Http1 {
+        if mode == Mode::Http1 {
             assert!(!pool.inner.expire.is_running());
         }
         drop(pooled);
@@ -512,7 +512,7 @@ async fn idle_task_tracks_reusable_state() {
         tokio::time::advance(Duration::from_millis(100)).await;
         tokio::task::yield_now().await;
         assert!(!pool.inner.entries.lock().is_empty());
-        if protocol == Protocol::Http1 {
+        if mode == Mode::Http1 {
             assert!(!pool.inner.expire.is_running());
         }
 
@@ -535,7 +535,7 @@ async fn idle_task_tracks_reusable_state() {
         &ConnectConfig::default(),
     );
     let pooled = pool
-        .test_checkout(connect_request(Protocol::Http1))
+        .test_checkout(connect_request(Mode::Http1))
         .await
         .expect("successful checkout");
 
@@ -548,9 +548,9 @@ async fn idle_task_tracks_reusable_state() {
 }
 
 #[tokio::test]
-#[cfg(all(feature = "ws", feature = "http2"))]
+#[cfg(feature = "http2")]
 async fn extended_connect_checkout_only_leases_established_senders() {
-    for protocol in [Protocol::Http2, Protocol::Auto] {
+    for mode in [Mode::Http2, Mode::Auto] {
         let calls = Arc::new(AtomicUsize::new(0));
         let gate = Arc::new(tokio::sync::Semaphore::new(0));
         let idle_timeout = Duration::from_secs(60);
@@ -563,8 +563,8 @@ async fn extended_connect_checkout_only_leases_established_senders() {
             },
             &ConnectConfig::default(),
         );
-        let request = connect_request(protocol);
-        let key = request.reuse_key(protocol);
+        let request = connect_request(mode);
+        let key = request.reuse_key(mode);
 
         // A miss neither connects nor leaves an entry behind.
         assert!(pool.checkout_extended_connect(&key).is_none());
@@ -607,23 +607,23 @@ async fn extended_connect_checkout_only_leases_established_senders() {
 
 #[tokio::test]
 async fn checkouts_remove_empty_map_entries() {
-    for protocol in [
-        Protocol::Http1,
+    for mode in [
+        Mode::Http1,
         #[cfg(feature = "http2")]
-        Protocol::Http2,
+        Mode::Http2,
         #[cfg(feature = "http3")]
-        Protocol::Http3,
-        Protocol::Auto,
+        Mode::Http3,
+        Mode::Auto,
     ] {
         let pool = test_pool(TestConnector::Fails);
-        let result = pool.test_checkout(connect_request(protocol)).await;
+        let result = pool.test_checkout(connect_request(mode)).await;
         std::assert_matches!(&result, Err(_));
         assert!(pool.inner.entries.lock().is_empty());
         assert!(!pool.inner.expire.is_running());
 
         let pool = test_pool(TestConnector::Pending);
-        let mut first = tokio_test::task::spawn(pool.test_checkout(connect_request(protocol)));
-        let mut second = tokio_test::task::spawn(pool.test_checkout(connect_request(protocol)));
+        let mut first = tokio_test::task::spawn(pool.test_checkout(connect_request(mode)));
+        let mut second = tokio_test::task::spawn(pool.test_checkout(connect_request(mode)));
         assert!(first.poll().is_pending());
         assert!(second.poll().is_pending());
         drop(first);
@@ -635,7 +635,7 @@ async fn checkouts_remove_empty_map_entries() {
 
     let pool = test_pool(TestConnector::ClosesAfterResponse);
     let mut pooled = pool
-        .test_checkout(connect_request(Protocol::Http1))
+        .test_checkout(connect_request(Mode::Http1))
         .await
         .expect("successful checkout");
     std::future::poll_fn(|cx| pooled.poll_ready(cx))
@@ -665,7 +665,7 @@ async fn checkouts_remove_empty_map_entries() {
     let request_read = Arc::new(tokio::sync::Notify::new());
     let pool = test_pool(TestConnector::StallsAfterRequest(request_read.clone()));
     let mut pooled = pool
-        .test_checkout(connect_request(Protocol::Http1))
+        .test_checkout(connect_request(Mode::Http1))
         .await
         .expect("successful checkout");
     std::future::poll_fn(|cx| pooled.poll_ready(cx))
@@ -692,8 +692,8 @@ async fn checkouts_remove_empty_map_entries() {
     assert!(!pool.inner.expire.is_running());
 
     let pool = test_pool(TestConnector::KeepsAlive);
-    let request = grouped_request(Group::new("active"), Protocol::Http1);
-    let key = request.reuse_key(request.protocol());
+    let request = grouped_request(Group::new("active"), Mode::Http1);
+    let key = request.reuse_key(request.mode());
     let mut first = pool
         .checkout(Some(&key), &request)
         .await
@@ -769,10 +769,10 @@ async fn pool_max_size_evicts_only_idle_groups() {
         },
         &ConnectConfig::default(),
     );
-    let first_request = grouped_request(Group::new("first"), Protocol::Http1);
-    let second_request = grouped_request(Group::new("second"), Protocol::Http1);
-    let first_key = first_request.reuse_key(first_request.protocol());
-    let second_key = second_request.reuse_key(second_request.protocol());
+    let first_request = grouped_request(Group::new("first"), Mode::Http1);
+    let second_request = grouped_request(Group::new("second"), Mode::Http1);
+    let first_key = first_request.reuse_key(first_request.mode());
+    let second_key = second_request.reuse_key(second_request.mode());
 
     let mut first = pool
         .checkout(Some(&first_key), &first_request)
@@ -842,14 +842,14 @@ async fn pool_max_size_evicts_only_idle_groups() {
             max_size: NonZeroUsize::new(2),
             ..Config::default()
         },
-        proto::Builder::new(DynRuntime::new(TokioRuntime), &config, true),
+        proto::Builder::new(DynRuntime::new(TokioRuntime), &config),
     );
-    let protocol = cfg_select! {
-        feature = "http2" => Protocol::Auto,
-        _ => Protocol::Http1,
+    let mode = cfg_select! {
+        feature = "http2" => Mode::Auto,
+        _ => Mode::Http1,
     };
-    let [a, b, c] = ["a", "b", "c"].map(|name| grouped_request(Group::new(name), protocol));
-    let [key_a, key_b, key_c] = [&a, &b, &c].map(|request| request.reuse_key(protocol));
+    let [a, b, c] = ["a", "b", "c"].map(|name| grouped_request(Group::new(name), mode));
+    let [key_a, key_b, key_c] = [&a, &b, &c].map(|request| request.reuse_key(mode));
     drop(pool.checkout(Some(&key_b), &b).await.unwrap());
 
     let older = pool.checkout(Some(&key_a), &a).await.unwrap();
@@ -888,13 +888,13 @@ async fn pool_max_size_skips_dead_and_busy_mux_groups() {
             Arc::new(Semaphore::new(Semaphore::MAX_PERMITS)),
         )
     };
-    for (protocol, connector) in [
+    for (mode, connector) in [
         #[cfg(feature = "http2")]
-        (Protocol::Http2, http2_connector()),
+        (Mode::Http2, http2_connector()),
         #[cfg(feature = "http2")]
-        (Protocol::Auto, http2_connector()),
+        (Mode::Auto, http2_connector()),
         #[cfg(feature = "http3")]
-        (Protocol::Http3, http3_connector()),
+        (Mode::Http3, http3_connector()),
     ] {
         let make_pool = |max_size| {
             new_pool(
@@ -909,8 +909,8 @@ async fn pool_max_size_skips_dead_and_busy_mux_groups() {
         };
         let pool = make_pool(2);
         let group = |name| {
-            let request = grouped_request(Group::new(name), protocol);
-            (request.reuse_key(protocol), request)
+            let request = grouped_request(Group::new(name), mode);
+            (request.reuse_key(mode), request)
         };
         let [(live_key, live), (dead_key, dead), (next_key, next)] =
             ["live", "dead", "next"].map(group);
@@ -932,12 +932,12 @@ async fn pool_max_size_skips_dead_and_busy_mux_groups() {
         // Kill the idle MRU sender without a checkout, as Response::forbid_recycle
         // or a QUIC idle close would.
         connected.poison();
-        assert!(!retained(&dead_key), "{protocol:?}");
+        assert!(!retained(&dead_key), "{mode:?}");
 
         // The full LRU removes the dead group instead of evicting the live one,
         // even though idle sweeps are disabled.
         drop(checkout(&next_key, &next).await.expect("next checkout"));
-        assert!(retained(&live_key) && retained(&next_key), "{protocol:?}");
+        assert!(retained(&live_key) && retained(&next_key), "{mode:?}");
         assert!(pool.inner.entries.lock().get_mut(&dead_key).is_none());
         assert_eq!(pool.inner.entries.lock().iter_mut().count(), 2);
 
@@ -952,7 +952,7 @@ async fn pool_max_size_skips_dead_and_busy_mux_groups() {
                     .expect("idle checkout"),
             );
         }
-        assert!(retained(&live_key) && !retained(&next_key), "{protocol:?}");
+        assert!(retained(&live_key) && !retained(&next_key), "{mode:?}");
         drop(busy);
         drop(pool);
 
@@ -964,11 +964,7 @@ async fn pool_max_size_skips_dead_and_busy_mux_groups() {
         drop(checkout(&next_key, &next).await.expect("next checkout"));
 
         drop(first);
-        assert_eq!(
-            pool.inner.entries.lock().iter_mut().count(),
-            2,
-            "{protocol:?}"
-        );
+        assert_eq!(pool.inner.entries.lock().iter_mut().count(), 2, "{mode:?}");
         drop(last);
         {
             let mut entries = pool.inner.entries.lock();
@@ -976,11 +972,11 @@ async fn pool_max_size_skips_dead_and_busy_mux_groups() {
                 entries
                     .get_mut(&live_key)
                     .is_some_and(|entry| entry.has_retained()),
-                "{protocol:?}: the returning sender must remain reusable"
+                "{mode:?}: the returning sender must remain reusable"
             );
             assert!(
                 entries.get_mut(&next_key).is_none(),
-                "{protocol:?}: retained two idle groups"
+                "{mode:?}: retained two idle groups"
             );
         }
 
@@ -1001,11 +997,11 @@ async fn pool_max_size_skips_dead_and_busy_mux_groups() {
         let mut entries = pool.inner.entries.lock();
         assert!(
             entries.get_mut(&a_key).is_none(),
-            "{protocol:?}: deferred release must not promote already-tracked group"
+            "{mode:?}: deferred release must not promote already-tracked group"
         );
         assert!(
             entries.get_mut(&c_key).is_some() && entries.get_mut(&d_key).is_some(),
-            "{protocol:?}: more recently used groups must survive eviction"
+            "{mode:?}: more recently used groups must survive eviction"
         );
     }
 }
@@ -1015,29 +1011,29 @@ async fn pool_max_size_skips_dead_and_busy_mux_groups() {
 #[tokio::test]
 #[cfg(feature = "http3")]
 async fn mismatched_transport_fails_checkout() {
-    for (protocol, connector, message) in [
+    for (mode, connector, message) in [
         (
-            Protocol::Http1,
+            Mode::Http1,
             http3_connector(),
             "stream connection returned QUIC",
         ),
         (
-            Protocol::Http3,
+            Mode::Http3,
             TestConnector::KeepsAlive,
             "QUIC connection returned a stream",
         ),
     ] {
         let Err(error) = test_pool(connector)
-            .test_checkout(connect_request(protocol))
+            .test_checkout(connect_request(mode))
             .await
         else {
-            panic!("{protocol:?}: checkout accepted a mismatched transport");
+            panic!("{mode:?}: checkout accepted a mismatched transport");
         };
         let source: &(dyn std::error::Error + 'static) = &*error;
         assert!(
             std::iter::successors(Some(source), |error| error.source())
                 .any(|error| error.to_string() == message),
-            "{protocol:?}: {error}"
+            "{mode:?}: {error}"
         );
     }
 }
@@ -1093,7 +1089,7 @@ async fn mux_readiness_after_cancel_and_auto_reuse_first_upgrade() {
         let gate = Arc::new(tokio::sync::Semaphore::new(0));
         let runtime = DynRuntime::new(TokioRuntime);
         let config = ConnectConfig::default();
-        let proto = proto::Builder::new(runtime.clone(), &config, true);
+        let proto = proto::Builder::new(runtime.clone(), &config);
         let shared = Arc::new(Mutex::new(EntryState::default()));
         let maker = StreamMaker {
             connector: StrictConnector {
@@ -1105,7 +1101,7 @@ async fn mux_readiness_after_cancel_and_auto_reuse_first_upgrade() {
         };
         let mut first_svc = Singleton::new(proto.http2(&config).layer(maker), shared);
         let mut second_svc = first_svc.clone();
-        let request = connect_request(Protocol::Http2);
+        let request = connect_request(Mode::Http2);
 
         std::future::poll_fn(|cx| first_svc.poll_ready(cx))
             .await
@@ -1127,7 +1123,7 @@ async fn mux_readiness_after_cancel_and_auto_reuse_first_upgrade() {
     {
         let runtime = DynRuntime::new(TokioRuntime);
         let config = ConnectConfig::default();
-        let proto = proto::Builder::new(runtime.clone(), &config, true);
+        let proto = proto::Builder::new(runtime.clone(), &config);
         let shared = Arc::new(Mutex::new(EntryState::default()));
         let connector = StrictConnector {
             inner: http3_connector(),
@@ -1136,7 +1132,7 @@ async fn mux_readiness_after_cancel_and_auto_reuse_first_upgrade() {
         .map_request(Unnameable);
         let mut first_svc = Singleton::new(proto.http3(&config).layer(connector), shared);
         let mut second_svc = first_svc.clone();
-        let request = connect_request(Protocol::Http3);
+        let request = connect_request(Mode::Http3);
 
         std::future::poll_fn(|cx| first_svc.poll_ready(cx))
             .await
@@ -1167,8 +1163,8 @@ async fn mux_readiness_after_cancel_and_auto_reuse_first_upgrade() {
             },
             &ConnectConfig::default(),
         );
-        let request = connect_request(Protocol::Auto);
-        let key = request.reuse_key(Protocol::Auto);
+        let request = connect_request(Mode::Auto);
+        let key = request.reuse_key(Mode::Auto);
 
         let mut first = tokio_test::task::spawn(Box::pin(pool.checkout(Some(&key), &request)));
         assert!(first.poll().is_pending());
@@ -1209,12 +1205,12 @@ async fn mux_readiness_after_cancel_and_auto_reuse_first_upgrade() {
             ConcurrencyLimitLayer::new(1).layer(TestConnector::Http2(calls.clone(), gate.clone()));
         let pool = new_pool(connector, Config::default(), &ConnectConfig::default());
 
-        let group_c = grouped_request(Group::new("c"), Protocol::Http2);
-        let key_c = group_c.reuse_key(Protocol::Http2);
-        let group_a = grouped_request(Group::new("a"), Protocol::Http2);
-        let key_a = group_a.reuse_key(Protocol::Http2);
-        let group_b = grouped_request(Group::new("b"), Protocol::Http2);
-        let key_b = group_b.reuse_key(Protocol::Http2);
+        let group_c = grouped_request(Group::new("c"), Mode::Http2);
+        let key_c = group_c.reuse_key(Mode::Http2);
+        let group_a = grouped_request(Group::new("a"), Mode::Http2);
+        let key_a = group_a.reuse_key(Mode::Http2);
+        let group_b = grouped_request(Group::new("b"), Mode::Http2);
+        let key_b = group_b.reuse_key(Mode::Http2);
 
         // C1 holds the single ConcurrencyLimit permit while dialing.
         let mut c1 = tokio_test::task::spawn(Box::pin(pool.checkout(Some(&key_c), &group_c)));

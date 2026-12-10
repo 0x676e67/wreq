@@ -259,11 +259,11 @@ async fn https_proxy_keeps_transport_and_target_alpn_separate() {
                     stream.ssl().selected_alpn_protocol(),
                     Some(b"http/1.1".as_slice())
                 );
-                server::serve_connection(stream, Version::HTTP_11, handler)
+                server::serve_connection(stream, http::Version::HTTP_11, handler)
                     .await
                     .unwrap();
             } else {
-                server::serve_connection(stream, Version::HTTP_11, handler)
+                server::serve_connection(stream, http::Version::HTTP_11, handler)
                     .await
                     .unwrap();
             }
@@ -295,16 +295,11 @@ async fn https_proxy_keeps_transport_and_target_alpn_separate() {
             .build()
             .unwrap();
         for _ in 0..2 {
-            let response = client
-                .get(url)
-                .version(if tunnel && cfg!(feature = "http2") {
-                    Version::HTTP_2
-                } else {
-                    Version::HTTP_11
-                })
-                .send()
-                .await
-                .unwrap();
+            let mut request = client.get(url);
+            if !tunnel {
+                request = request.version(wreq::Version::HTTP_11);
+            }
+            let response = request.send().await.unwrap();
             assert_eq!(response.version(), Version::HTTP_11);
             // Both routes report the socket to the proxy, beneath its TLS.
             assert_eq!(response.remote_addr(), Some(proxy_addr));
@@ -357,6 +352,72 @@ async fn http_proxy() {
     assert_eq!(res.status(), wreq::StatusCode::OK);
 }
 
+#[cfg(feature = "http2")]
+#[tokio::test]
+async fn https_forward_proxy_negotiates_required_http2() {
+    use std::time::Duration;
+
+    use wreq::tls::trust::CertStore;
+
+    const TARGET: &str = "http://origin.invalid/resource";
+    let ca = include_bytes!("support/localhost-ca.cert").as_slice();
+
+    for client_h2 in [true, false] {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let mut headers = http::HeaderMap::new();
+        headers.insert("x-proxy-header", "proxy-only".parse().unwrap());
+        let proxy = wreq::Proxy::http(format!("https://{}", listener.local_addr().unwrap()))
+            .unwrap()
+            .basic_auth("Aladdin", "open sesame")
+            .custom_http_headers(headers);
+        let server = tokio::spawn(async move {
+            let (socket, _) = listener.accept().await.unwrap();
+            let acceptor = server::tls_acceptor(b"\x08http/1.1\x02h2");
+            let stream = server::tls_accept(&acceptor, socket).await;
+            assert_eq!(
+                stream.ssl().selected_alpn_protocol(),
+                Some(b"h2".as_slice())
+            );
+            server::serve_connection(stream, http::Version::HTTP_2, |req| async move {
+                assert_eq!(req.method(), http::Method::GET);
+                assert_eq!(req.uri(), TARGET);
+                assert_eq!(
+                    req.headers()[http::header::PROXY_AUTHORIZATION],
+                    "Basic QWxhZGRpbjpvcGVuIHNlc2FtZQ=="
+                );
+                assert_eq!(req.headers()["x-proxy-header"], "proxy-only");
+                http::Response::new(wreq::Body::from("proxied"))
+            })
+            .await
+            .unwrap();
+        });
+
+        let builder = Client::builder_tokio()
+            .proxy(proxy)
+            .tls_cert_store(CertStore::from_der_certs([ca]).unwrap())
+            .timeout(Duration::from_secs(5));
+        let client = if client_h2 {
+            builder.http2_only()
+        } else {
+            builder
+        }
+        .build()
+        .unwrap();
+        let mut request = client.get(TARGET);
+        if !client_h2 {
+            request = request.version(wreq::Version::HTTP_2);
+        }
+        let response = request.send().await.unwrap();
+        assert_eq!(response.version(), wreq::Version::HTTP_2);
+        assert_eq!(response.bytes().await.unwrap(), "proxied");
+        drop(client);
+        tokio::time::timeout(Duration::from_secs(5), server)
+            .await
+            .unwrap()
+            .unwrap();
+    }
+}
+
 #[tokio::test]
 async fn http_proxy_basic_auth() {
     let url = "http://hyper.rs.local/prox";
@@ -389,6 +450,41 @@ async fn http_proxy_basic_auth() {
 
     assert_eq!(res.uri(), url);
     assert_eq!(res.status(), wreq::StatusCode::OK);
+}
+
+#[tokio::test]
+async fn http_proxy_headers_on_explicit_connect() {
+    let server = server::http(|req| async move {
+        assert_eq!(req.method(), http::Method::CONNECT);
+        assert_eq!(req.uri(), "connect.test:8443");
+        assert_eq!(
+            req.headers()["proxy-authorization"],
+            "Basic QWxhZGRpbjpvcGVuIHNlc2FtZQ=="
+        );
+        assert_eq!(req.headers()["x-custom-header"], "value");
+
+        // Reject the request after inspecting it so no tunnel is established.
+        http::Response::builder()
+            .status(http::StatusCode::FORBIDDEN)
+            .body(Default::default())
+            .unwrap()
+    });
+    let mut headers = http::HeaderMap::new();
+    headers.insert("x-custom-header", "value".parse().unwrap());
+    let proxy = wreq::Proxy::http(format!("http://{}", server.addr()))
+        .unwrap()
+        .basic_auth("Aladdin", "open sesame")
+        .custom_http_headers(headers);
+    let res = Client::builder_tokio()
+        .proxy(proxy)
+        .build()
+        .unwrap()
+        .request(http::Method::CONNECT, "http://connect.test:8443/")
+        .version(http::Version::HTTP_11)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(res.status(), http::StatusCode::FORBIDDEN);
 }
 
 #[tokio::test]
