@@ -16,9 +16,10 @@
 //! - Original Header
 //! - Rotating [Proxies](#proxies)
 //! - [Tower](https://docs.rs/tower/latest/tower) Middleware
+//! - HTTP/2 over TLS
+//! - HTTP/3 over QUIC
 //! - [HTTP Upgrade](Response::upgrade)
 //! - HTTPS via [BoringSSL](#tls)
-//! - HTTP/2 over TLS Parity
 //! - [Certificate Store (CAs & mTLS)](#certificate-store)
 //!
 //! Additional learning resources include:
