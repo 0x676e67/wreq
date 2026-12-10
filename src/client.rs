@@ -12,8 +12,6 @@ pub(super) mod response;
 #[cfg(feature = "multipart")]
 pub mod multipart;
 pub mod upgrade;
-#[cfg(feature = "ws")]
-pub mod ws;
 
 use std::{
     borrow::Cow,
@@ -45,8 +43,6 @@ use tower::{
     feature = "deflate",
 ))]
 use self::layer::decoder::{AcceptEncoding, DecompressionLayer};
-#[cfg(feature = "ws")]
-use self::ws::WebSocketRequestBuilder;
 use self::{
     body::Body,
     emulate::IntoEmulation,
@@ -325,17 +321,6 @@ impl Client {
     pub fn request<U: IntoUri>(&self, method: Method, uri: U) -> RequestBuilder {
         let req = uri.into_uri().map(move |uri| Request::new(method, uri));
         RequestBuilder::new(self.clone(), req)
-    }
-
-    /// Upgrades the [`RequestBuilder`] to perform a
-    /// websocket handshake. This returns a wrapped type, so you must do
-    /// this after you set up your request, and just before you send the
-    /// request.
-    #[inline]
-    #[cfg(feature = "ws")]
-    #[cfg_attr(docsrs, doc(cfg(feature = "ws")))]
-    pub fn websocket<U: IntoUri>(&self, uri: U) -> WebSocketRequestBuilder {
-        WebSocketRequestBuilder::new(self.request(Method::GET, uri))
     }
 
     /// Executes a `Request`.
@@ -989,8 +974,8 @@ impl ClientBuilder {
     /// overrides this setting, as does HTTP/3 with the `http3` feature, which
     /// connects over QUIC.
     ///
-    /// [`upgrade::Upgrade::adaptive`] and default WebSocket handshakes open a dedicated
-    /// HTTP/1.1 connection if they cannot reuse an HTTP/2 connection for Extended CONNECT.
+    /// [`upgrade::Upgrade::adaptive`] opens a dedicated HTTP/1.1 connection if it
+    /// cannot reuse an HTTP/2 connection for Extended CONNECT.
     #[inline]
     #[cfg(feature = "http2")]
     #[cfg_attr(docsrs, doc(cfg(feature = "http2")))]
@@ -1008,8 +993,8 @@ impl ClientBuilder {
     /// [`no_proxy`](Self::no_proxy). An explicit HTTP/1 or HTTP/2 request
     /// [`version`](RequestBuilder::version) overrides this setting.
     ///
-    /// [`upgrade::Upgrade::adaptive`] and default WebSocket handshakes open a dedicated
-    /// HTTP/1.1 connection if they cannot reuse an HTTP/3 connection for Extended CONNECT.
+    /// [`upgrade::Upgrade::adaptive`] opens a dedicated HTTP/1.1 connection if it
+    /// cannot reuse an HTTP/3 connection for Extended CONNECT.
     #[inline]
     #[cfg(feature = "http3")]
     #[cfg_attr(docsrs, doc(cfg(feature = "http3")))]

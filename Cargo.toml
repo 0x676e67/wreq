@@ -2,7 +2,7 @@
 name = "wreq"
 version = "0.16.1"
 description = "An ergonomic, privacy-aware Rust HTTP Client"
-keywords = ["http", "client", "websocket", "ja3", "ja4"]
+keywords = ["http", "client", "quic", "ja3", "ja4"]
 categories = ["web-programming::http-client"]
 repository = "https://github.com/0x676e67/wreq"
 documentation = "https://docs.rs/wreq"
@@ -74,9 +74,6 @@ stream = ["dep:tokio-util", "dep:sync_wrapper", "sync_wrapper?/futures"]
 
 # Enable SOCKS/4/5 proxy support.
 socks = ["netty/socks"]
-
-# Enable WebSocket support.
-ws = ["dep:tokio-tungstenite", "tokio-tungstenite?/handshake"]
 
 # Use static Mozilla root certificates for TLS verification (default).
 webpki-roots = ["dep:webpki-root-certs"]
@@ -158,9 +155,6 @@ psl = { version = "2.1", optional = true }
 ## tower http
 tower-http = { version = "0.7.1", default-features = false, optional = true }
 
-## tokio websocket
-tokio-tungstenite = { version = "0.29.0", default-features = false, optional = true }
-
 ## tokio util
 tokio-util = { version = "0.7.18", default-features = false, optional = true }
 
@@ -216,7 +210,7 @@ tower = { version = "0.5.2", default-features = false, features = ["limit"] }
 tokio-test = "0.4.5"
 tracing = "0.1"
 tracing-subscriber = "0.3.20"
-pretty_env_logger = "0.5"
+pretty_env_logger = "0.6"
 brotli = "9.0.0"
 flate2 = "1.1.9"
 zstd = "0.14.2"
@@ -323,11 +317,6 @@ name = "retry"
 path = "tests/retry.rs"
 required-features = ["tokio-rt"]
 
-[[test]]
-name = "websocket"
-path = "tests/websocket.rs"
-required-features = ["ws", "tokio-rt"]
-
 [[example]]
 name = "json_dynamic"
 path = "examples/json_dynamic.rs"
@@ -362,16 +351,6 @@ required-features = ["webpki-roots", "tokio-rt"]
 name = "request"
 path = "examples/request.rs"
 required-features = ["http2", "tokio-rt"]
-
-[[example]]
-name = "http1_websocket"
-path = "examples/http1_websocket.rs"
-required-features = ["ws", "futures-util/std", "tokio-rt"]
-
-[[example]]
-name = "http2_websocket"
-path = "examples/http2_websocket.rs"
-required-features = ["http2", "ws", "futures-util/std", "tokio-rt"]
 
 [[example]]
 name = "keylog"

@@ -16,7 +16,8 @@
 //! - Original Header
 //! - Rotating [Proxies](#proxies)
 //! - [Tower](https://docs.rs/tower/latest/tower) Middleware
-//! - [WebSocket](#websocket) Upgrade
+//! - [HTTP Upgrade](Response::upgrade). For WebSockets, enable the `ws` feature of [wreq-util](https://github.com/0x676e67/wreq-util)
+//!   and import `wreq_util::WebSocketExt`.
 //! - HTTPS via [BoringSSL](#tls)
 //! - HTTP/2 over TLS Parity
 //! - [Certificate Store (CAs & mTLS)](#certificate-store)
@@ -144,58 +145,6 @@
 //! # }
 //! ```
 //!
-//! ## Websocket
-//!
-//! The `websocket` module provides a way to upgrade a connection to a websocket.
-//! The `ws` feature is required.
-//!
-//! ```rust,no_run
-//! use std::time::Duration;
-//!
-//! use wreq::Version;
-//! # #[cfg(feature = "tokio-rt")]
-//! use wreq::{Client, rt::tokio::TokioRuntime};
-//!
-//! # #[cfg(feature = "ws")]
-//! use futures_util::{SinkExt, StreamExt, TryStreamExt};
-//! # #[cfg(feature = "ws")]
-//! use wreq::{header, ws::message::Message};
-//!
-//! # #[cfg(all(feature = "ws", feature = "tokio-rt"))]
-//! #[tokio::main]
-//! async fn main() -> wreq::Result<()> {
-//!     let websocket = Client::builder(TokioRuntime)
-//!         .connect_timeout(Duration::from_secs(10))
-//!         .build()?
-//!         .websocket("wss://echo.websocket.org")
-//!         .header(header::USER_AGENT, env!("CARGO_PKG_NAME"))
-//!         .send()
-//!         .await?;
-//!
-//!     assert_eq!(websocket.version(), Version::HTTP_11);
-//!
-//!     let (mut tx, mut rx) = websocket.into_websocket().await?.split();
-//!
-//!     tokio::spawn(async move {
-//!         for i in 1..11 {
-//!             if let Err(err) = tx.send(Message::text(format!("Hello, World! {i}"))).await {
-//!                 eprintln!("failed to send message: {err}");
-//!             }
-//!         }
-//!     });
-//!
-//!     while let Some(message) = rx.try_next().await? {
-//!         if let Message::Text(text) = message {
-//!             println!("received: {text}");
-//!         }
-//!     }
-//!
-//!     Ok(())
-//! }
-//! # #[cfg(not(all(feature = "ws", feature = "tokio-rt")))]
-//! # fn main() {}
-//! ```
-//!
 //! ## Redirect Policies
 //!
 //! By default, the client does not handle HTTP redirects.
@@ -278,7 +227,6 @@
 //! - **charset**: Improved support for decoding text.
 //! - **stream**: Adds support for `futures::Stream`.
 //! - **socks**: Provides SOCKS5 and SOCKS4 proxy support.
-//! - **ws**: Provides websocket support.
 //! - **hickory-dns**: Uses the Hickory DNS resolver for the Tokio runtime. Requires `tokio-rt` and
 //!   has no effect with `compio-rt`.
 //! - **chromium-roots**: Loads static Chromium Root Store certificates.
@@ -323,8 +271,6 @@ pub mod tls;
 
 #[cfg(feature = "multipart")]
 pub use self::client::multipart;
-#[cfg(feature = "ws")]
-pub use self::client::ws;
 pub use self::{
     client::{
         Client, ClientBuilder,
@@ -400,14 +346,8 @@ fn _assert_impls() {
     assert_sync::<upgrade::Upgrade>();
     assert_clone::<upgrade::Upgrade>();
     assert_send::<Upgraded>();
-    #[cfg(feature = "ws")]
-    assert_send::<ws::WebSocketRequestBuilder>();
 
     assert_send::<Response>();
-    #[cfg(feature = "ws")]
-    assert_send::<ws::WebSocketResponse>();
-    #[cfg(feature = "ws")]
-    assert_send::<ws::WebSocket>();
 
     assert_send::<Error>();
     assert_sync::<Error>();
