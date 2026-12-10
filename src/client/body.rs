@@ -55,6 +55,22 @@ impl Body {
         ))
     }
 
+    pub(super) fn wrap_response<B>(mut inner: B) -> Body
+    where
+        B: HttpBody + Send + Sync + 'static,
+        B::Data: Into<Bytes>,
+        B::Error: Into<BoxError>,
+    {
+        if let Some(body) = (&mut inner as &mut dyn Any).downcast_mut::<Body>() {
+            return mem::take(body);
+        }
+        Body(Either::Right(
+            IntoBytesBody { inner }
+                .map_err(map_response_body_error)
+                .boxed(),
+        ))
+    }
+
     /// Wrap a futures `Stream` in a box inside `Body`.
     ///
     /// # Example
@@ -244,6 +260,16 @@ where
     #[inline(always)]
     fn is_end_stream(&self) -> bool {
         self.inner.is_end_stream()
+    }
+}
+
+#[inline]
+pub(super) fn map_response_body_error<E: Into<BoxError>>(err: E) -> BoxError {
+    let err = err.into();
+    if err.is::<Error>() {
+        err
+    } else {
+        Error::decode(err).into()
     }
 }
 

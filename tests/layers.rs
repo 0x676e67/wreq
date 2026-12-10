@@ -1,11 +1,11 @@
 mod support;
 
 use std::{
+    error::Error as _,
     sync::{
         Arc, Mutex,
         atomic::{AtomicU64, AtomicUsize, Ordering},
     },
-    task::{Context, Poll},
     time::Duration,
 };
 
@@ -13,10 +13,16 @@ use futures_util::future::join_all;
 use http_body_util::BodyExt;
 use pretty_env_logger::env_logger;
 use support::{
-    layer::{ByteCount, CountingLayer, DelayLayer, SharedConcurrencyLimitLayer},
+    layer::{ByteCount, CountingBody, DelayLayer, SharedConcurrencyLimitLayer, counting_layer},
     server,
 };
-use tower::{layer::util::Identity, limit::ConcurrencyLimitLayer, timeout::TimeoutLayer};
+use tower::{
+    ServiceExt,
+    layer::{layer_fn, util::Identity},
+    limit::ConcurrencyLimitLayer,
+    service_fn,
+    timeout::TimeoutLayer,
+};
 use wreq::{Body, Client, Layer};
 
 struct ClientTag;
@@ -276,41 +282,6 @@ async fn no_generic_bounds_required_for_client_new() {
     assert!(res.is_ok());
 }
 
-#[derive(Clone)]
-struct ShortCircuitLayer {
-    body: &'static str,
-}
-
-impl<S> tower::Layer<S> for ShortCircuitLayer {
-    type Service = ShortCircuitService;
-
-    fn layer(&self, _inner: S) -> Self::Service {
-        ShortCircuitService { body: self.body }
-    }
-}
-
-#[derive(Clone)]
-struct ShortCircuitService {
-    body: &'static str,
-}
-
-impl tower::Service<http::Request<Body>> for ShortCircuitService {
-    type Response = http::Response<Body>;
-    type Error = tower::BoxError;
-    type Future = std::future::Ready<Result<Self::Response, Self::Error>>;
-
-    fn poll_ready(&mut self, _cx: &mut Context<'_>) -> Poll<Result<(), Self::Error>> {
-        Poll::Ready(Ok(()))
-    }
-
-    fn call(&mut self, _req: http::Request<Body>) -> Self::Future {
-        std::future::ready(Ok(http::Response::builder()
-            .header("x-short-circuit", "1")
-            .body(Body::from(self.body))
-            .unwrap()))
-    }
-}
-
 #[tokio::test]
 async fn client_content_and_exchange_layers_count_plain_bodies_and_preserve_order() {
     let payload = b"hello world from streaming and buffered responses".to_vec();
@@ -331,13 +302,13 @@ async fn client_content_and_exchange_layers_count_plain_bodies_and_preserve_orde
     };
 
     let client = Client::builder()
-        .layer(Layer::Client(CountingLayer::<ClientTag>::new()))
+        .layer(Layer::Client(counting_layer::<ClientTag>()))
         .layer(Layer::Client(record("client-1")))
         .layer(Layer::Client(record("client-2")))
-        .layer(Layer::Content(CountingLayer::<ContentTag>::new()))
+        .layer(Layer::Content(counting_layer::<ContentTag>()))
         .layer(Layer::Content(record("content-1")))
         .layer(Layer::Content(record("content-2")))
-        .layer(Layer::Exchange(CountingLayer::<ExchangeTag>::new()))
+        .layer(Layer::Exchange(counting_layer::<ExchangeTag>()))
         .layer(Layer::Exchange(record("exchange-1")))
         .layer(Layer::Exchange(record("exchange-2")))
         .no_proxy()
@@ -409,7 +380,7 @@ async fn client_content_and_exchange_layers_count_plain_bodies_and_preserve_orde
 
     // Single inner-stage configurations (no Client layer) preserve count and content_length.
     let content_only = Client::builder()
-        .layer(Layer::Content(CountingLayer::<ContentTag>::new()))
+        .layer(Layer::Content(counting_layer::<ContentTag>()))
         .no_proxy()
         .build()
         .unwrap();
@@ -424,7 +395,7 @@ async fn client_content_and_exchange_layers_count_plain_bodies_and_preserve_orde
     assert_eq!(content_count.load(), expected_len);
 
     let exchange_only = Client::builder()
-        .layer(Layer::Exchange(CountingLayer::<ExchangeTag>::new()))
+        .layer(Layer::Exchange(counting_layer::<ExchangeTag>()))
         .no_proxy()
         .build()
         .unwrap();
@@ -452,7 +423,16 @@ async fn client_layer_can_short_circuit_response() {
     });
 
     let client = Client::builder()
-        .layer(Layer::Client(ShortCircuitLayer { body: "cached" }))
+        .layer(Layer::Client(layer_fn(|_inner| {
+            service_fn(|_req: http::Request<Body>| async {
+                Ok::<_, tower::BoxError>(
+                    http::Response::builder()
+                        .header("x-short-circuit", "1")
+                        .body(Body::from("cached"))
+                        .unwrap(),
+                )
+            })
+        })))
         .no_proxy()
         .build()
         .unwrap();
@@ -489,9 +469,9 @@ async fn assert_encoded_vs_decoded_count(
     });
 
     let client = Client::builder()
-        .layer(Layer::Client(CountingLayer::<ClientTag>::new()))
-        .layer(Layer::Content(CountingLayer::<ContentTag>::new()))
-        .layer(Layer::Exchange(CountingLayer::<ExchangeTag>::new()))
+        .layer(Layer::Client(counting_layer::<ClientTag>()))
+        .layer(Layer::Content(counting_layer::<ContentTag>()))
+        .layer(Layer::Exchange(counting_layer::<ExchangeTag>()))
         .no_proxy()
         .build()
         .unwrap();
@@ -549,9 +529,9 @@ async fn content_and_exchange_layers_count_gzip_chunked_truncated_corrupt_and_ea
     assert_encoded_vs_decoded_count("gzip", plaintext.clone(), wire.clone()).await;
 
     let client = Client::builder()
-        .layer(Layer::Client(CountingLayer::<ClientTag>::new()))
-        .layer(Layer::Content(CountingLayer::<ContentTag>::new()))
-        .layer(Layer::Exchange(CountingLayer::<ExchangeTag>::new()))
+        .layer(Layer::Client(counting_layer::<ClientTag>()))
+        .layer(Layer::Content(counting_layer::<ContentTag>()))
+        .layer(Layer::Exchange(counting_layer::<ExchangeTag>()))
         .no_proxy()
         .build()
         .unwrap();
@@ -652,6 +632,10 @@ async fn content_and_exchange_layers_count_gzip_chunked_truncated_corrupt_and_ea
         .clone();
     let err = res.bytes().await.unwrap_err();
     assert!(err.is_decode(), "expected decode error, got {err:?}");
+    assert!(
+        err.source().is_some_and(|src| !src.is::<wreq::Error>()),
+        "expected single wreq::Error wrapper, got {err:?}"
+    );
     let seen = content_count.load();
     assert!(
         seen > 0 && seen < wire_len,
@@ -773,95 +757,6 @@ struct LastHop {
     attempt: Option<String>,
 }
 
-#[derive(Clone)]
-struct HopTrackLayer;
-
-impl<S> tower::Layer<S> for HopTrackLayer {
-    type Service = HopTrackService<S>;
-
-    fn layer(&self, inner: S) -> Self::Service {
-        HopTrackService { inner }
-    }
-}
-
-#[derive(Clone)]
-struct HopTrackService<S> {
-    inner: S,
-}
-
-impl<S> tower::Service<http::Request<Body>> for HopTrackService<S>
-where
-    S: tower::Service<
-            http::Request<Body>,
-            Response = http::Response<Body>,
-            Error = tower::BoxError,
-        > + Send
-        + 'static,
-    S::Future: Send + 'static,
-{
-    type Response = http::Response<TrackedBody>;
-    type Error = tower::BoxError;
-    type Future = std::pin::Pin<
-        Box<dyn std::future::Future<Output = Result<Self::Response, Self::Error>> + Send>,
-    >;
-
-    fn poll_ready(&mut self, cx: &mut Context<'_>) -> Poll<Result<(), Self::Error>> {
-        self.inner.poll_ready(cx)
-    }
-
-    fn call(&mut self, req: http::Request<Body>) -> Self::Future {
-        let path = req.uri().path().to_owned();
-        let tracker = req.extensions().get::<HopTracker>().cloned();
-        if let Some(ref tracker) = tracker {
-            tracker.hops.lock().unwrap().push(path.clone());
-        }
-        let fut = self.inner.call(req);
-        Box::pin(async move {
-            let mut res = fut.await?;
-            let attempt = res
-                .headers()
-                .get("x-attempt")
-                .and_then(|v| v.to_str().ok())
-                .map(str::to_owned);
-            res.extensions_mut().insert(LastHop { path, attempt });
-            let total = tracker.map(|t| t.total_bytes);
-            Ok(res.map(|body| TrackedBody { body, total }))
-        })
-    }
-}
-
-struct TrackedBody {
-    body: Body,
-    total: Option<Arc<AtomicU64>>,
-}
-
-impl http_body::Body for TrackedBody {
-    type Data = bytes::Bytes;
-    type Error = wreq::Error;
-
-    fn poll_frame(
-        mut self: std::pin::Pin<&mut Self>,
-        cx: &mut Context<'_>,
-    ) -> Poll<Option<Result<http_body::Frame<Self::Data>, Self::Error>>> {
-        let frame = std::task::ready!(std::pin::Pin::new(&mut self.body).poll_frame(cx));
-        if let Some(Ok(ref frame)) = frame
-            && let Some(data) = frame.data_ref()
-            && let Some(ref total) = self.total
-        {
-            total.fetch_add(data.len() as u64, Ordering::Release);
-        }
-        Poll::Ready(frame)
-    }
-
-    fn size_hint(&self) -> http_body::SizeHint {
-        self.body.size_hint()
-    }
-
-    fn is_end_stream(&self) -> bool {
-        self.body.is_end_stream()
-    }
-}
-
 #[tokio::test]
 async fn content_and_exchange_layers_differ_across_redirect_and_retry() {
     let attempts = Arc::new(AtomicUsize::new(0));
@@ -904,20 +799,49 @@ async fn content_and_exchange_layers_differ_across_redirect_and_retry() {
             }
         });
 
+    let hop_track_layer = layer_fn(
+        |inner: tower::util::BoxCloneSyncService<
+            http::Request<Body>,
+            http::Response<Body>,
+            tower::BoxError,
+        >| {
+            service_fn(move |req: http::Request<Body>| {
+                let inner = inner.clone();
+                async move {
+                    let path = req.uri().path().to_owned();
+                    let tracker = req.extensions().get::<HopTracker>().cloned();
+                    if let Some(ref tracker) = tracker {
+                        tracker.hops.lock().unwrap().push(path.clone());
+                    }
+                    let mut res = inner.oneshot(req).await?;
+                    let attempt = res
+                        .headers()
+                        .get("x-attempt")
+                        .and_then(|v| v.to_str().ok())
+                        .map(str::to_owned);
+                    res.extensions_mut().insert(LastHop { path, attempt });
+                    let total =
+                        tracker.map_or_else(|| Arc::new(AtomicU64::new(0)), |t| t.total_bytes);
+                    Ok::<_, tower::BoxError>(res.map(|body| CountingBody::new(body, total)))
+                }
+            })
+        },
+    );
+
     let content_calls = Arc::new(AtomicUsize::new(0));
     let content_calls_hook = content_calls.clone();
     let client = Client::builder()
         .redirect(wreq::redirect::Policy::default())
         .retry(retry_policy)
-        .layer(Layer::Content(CountingLayer::<ContentTag>::new()))
+        .layer(Layer::Content(counting_layer::<ContentTag>()))
         .layer(Layer::Content(tower::util::MapRequestLayer::new(
             move |req: http::Request<Body>| {
                 content_calls_hook.fetch_add(1, Ordering::Relaxed);
                 req
             },
         )))
-        .layer(Layer::Exchange(HopTrackLayer))
-        .layer(Layer::Exchange(CountingLayer::<ExchangeTag>::new()))
+        .layer(Layer::Exchange(hop_track_layer))
+        .layer(Layer::Exchange(counting_layer::<ExchangeTag>()))
         .no_proxy()
         .build()
         .unwrap();
@@ -983,4 +907,51 @@ async fn content_and_exchange_layers_differ_across_redirect_and_retry() {
     assert_eq!(content_count.load(), 9);
     assert_eq!(exchange_count.load(), 9);
     assert_eq!(retry_tracker.total_bytes.load(Ordering::Acquire), 9);
+
+    // Truncated plain response read directly inside a Client layer reports a decode error
+    // without misclassifying as a request error or double-wrapping wreq::Error.
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let (mut socket, _) = listener.accept().await.unwrap();
+        let mut buf = [0u8; 256];
+        let _ = socket.read(&mut buf).await;
+        socket
+            .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 32\r\nConnection: close\r\n\r\nhalf")
+            .await
+            .unwrap();
+        let _ = socket.shutdown().await;
+    });
+
+    let inspect_layer = layer_fn(
+        |inner: tower::util::BoxCloneSyncService<
+            http::Request<Body>,
+            http::Response<Body>,
+            tower::BoxError,
+        >| {
+            service_fn(move |req: http::Request<Body>| {
+                let inner = inner.clone();
+                async move {
+                    let mut res = inner.oneshot(req).await?;
+                    let err = res.body_mut().collect().await.unwrap_err();
+                    assert!(err.is_decode() && !err.is_request(), "unexpected {err:?}");
+                    Err::<http::Response<Body>, tower::BoxError>(err.into())
+                }
+            })
+        },
+    );
+    let inspect_client = Client::builder()
+        .layer(Layer::Exchange(counting_layer::<ExchangeTag>()))
+        .layer(Layer::Client(inspect_layer))
+        .no_proxy()
+        .build()
+        .unwrap();
+    let err = inspect_client
+        .get(format!("http://{addr}/truncated-plain"))
+        .send()
+        .await
+        .unwrap_err();
+    assert!(err.is_decode() && !err.is_request(), "unexpected {err:?}");
+    assert!(err.source().is_some_and(|src| !src.is::<wreq::Error>()));
 }

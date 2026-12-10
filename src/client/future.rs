@@ -5,14 +5,9 @@ use std::{
 
 use http::{Request, Uri};
 use pin_project_lite::pin_project;
-use tower::util::Oneshot;
+use tower::util::{Either, Oneshot};
 
 use super::{Body, BoxedClientService, ClientService, Error, Response};
-
-pub(super) enum ResponseFuture {
-    Direct(Pin<Box<Oneshot<ClientService, Request<Body>>>>),
-    Boxed(Pin<Box<Oneshot<BoxedClientService, Request<Body>>>>),
-}
 
 pin_project! {
     /// [`Pending`] is a future representing the state of an HTTP request, which may be either
@@ -22,7 +17,7 @@ pin_project! {
     pub enum Pending {
         Request {
             uri: Option<Uri>,
-            fut: ResponseFuture,
+            fut: Pin<Box<Oneshot<Either<ClientService, BoxedClientService>, Request<Body>>>>,
         },
         Error {
             error: Option<Error>,
@@ -35,16 +30,7 @@ impl Future for Pending {
 
     fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
         let (uri, res) = match self.project() {
-            PendingProj::Request { uri, fut } => {
-                let res =
-                    match fut {
-                        ResponseFuture::Direct(fut) => ready!(fut.as_mut().poll(cx))
-                            .map(|res| Response::new(res, take_uri(uri))),
-                        ResponseFuture::Boxed(fut) => ready!(fut.as_mut().poll(cx))
-                            .map(|res| Response::new(res, take_uri(uri))),
-                    };
-                (uri, res)
-            }
+            PendingProj::Request { uri, fut } => (uri, fut.as_mut().poll(cx)),
             PendingProj::Error { error } => {
                 let err = error
                     .take()
@@ -53,25 +39,25 @@ impl Future for Pending {
             }
         };
 
-        let res = res.map_err(|err| {
-            let uri = take_uri(uri);
-            let mut err = err
-                .downcast::<Error>()
-                .map_or_else(Error::request, |err| *err);
-            if err.uri().is_none() {
-                err = err.with_uri(uri);
+        let res = ready!(res);
+        let uri = uri
+            .take()
+            .expect("Pending::Request polled after completion");
+        let res = match res {
+            Ok(res) => Ok(Response::new(res, uri)),
+            Err(err) => {
+                let mut err = err
+                    .downcast::<Error>()
+                    .map_or_else(Error::request, |err| *err);
+                if err.uri().is_none() {
+                    err = err.with_uri(uri);
+                }
+                Err(err)
             }
-            err
-        });
+        };
 
         Poll::Ready(res)
     }
-}
-
-#[inline]
-fn take_uri(uri: &mut Option<Uri>) -> Uri {
-    uri.take()
-        .expect("Pending::Request polled after completion")
 }
 
 #[cfg(test)]

@@ -6,7 +6,7 @@ use std::{
 
 use pretty_env_logger::env_logger;
 use support::{
-    layer::{CountingLayer, DelayBodyLayer, DelayLayer},
+    layer::{DelayLayer, counting_layer, delay_body_layer},
     server,
 };
 use wreq::{Client, Layer};
@@ -357,12 +357,12 @@ async fn timeout_classification_preserved_with_body_wrapping_layers() {
 
     for stage in ["client", "content", "exchange"] {
         let mut builder = Client::builder()
-            .layer(Layer::Client(CountingLayer::<ClientTag>::new()))
-            .layer(Layer::Content(CountingLayer::<ContentTag>::new()))
-            .layer(Layer::Exchange(CountingLayer::<ExchangeTag>::new()))
+            .layer(Layer::Client(counting_layer::<ClientTag>()))
+            .layer(Layer::Content(counting_layer::<ContentTag>()))
+            .layer(Layer::Exchange(counting_layer::<ExchangeTag>()))
             .read_timeout(Duration::from_millis(100))
             .no_proxy();
-        let delay = DelayBodyLayer::new(Duration::from_millis(300));
+        let delay = delay_body_layer(Duration::from_millis(300));
         builder = match stage {
             "client" => builder.layer(Layer::Client(delay)),
             "content" => builder.layer(Layer::Content(delay)),
@@ -382,9 +382,9 @@ async fn timeout_classification_preserved_with_body_wrapping_layers() {
         http::Response::default()
     });
     let client = Client::builder()
-        .layer(Layer::Client(CountingLayer::<ClientTag>::new()))
-        .layer(Layer::Content(CountingLayer::<ContentTag>::new()))
-        .layer(Layer::Exchange(CountingLayer::<ExchangeTag>::new()))
+        .layer(Layer::Client(counting_layer::<ClientTag>()))
+        .layer(Layer::Content(counting_layer::<ContentTag>()))
+        .layer(Layer::Exchange(counting_layer::<ExchangeTag>()))
         .timeout(Duration::from_millis(100))
         .no_proxy()
         .build()

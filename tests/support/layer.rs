@@ -15,7 +15,7 @@ use futures::future::BoxFuture;
 use http_body::{Body as HttpBody, Frame, SizeHint};
 use pin_project_lite::pin_project;
 use tokio::time::Sleep;
-use tower::{BoxError, Layer, Service};
+use tower::{BoxError, Layer, Service, util::MapResponseLayer};
 
 /// This tower layer injects an arbitrary delay before calling downstream layers.
 #[derive(Clone)]
@@ -190,7 +190,7 @@ where
     }
 }
 
-/// Shared byte count stored in response extensions by [`CountingLayer`].
+/// Shared byte count stored in response extensions by [`counting_layer`].
 #[allow(unused)]
 pub struct ByteCount<Tag>(pub Arc<AtomicU64>, PhantomData<fn() -> Tag>);
 
@@ -207,94 +207,18 @@ impl<Tag> Clone for ByteCount<Tag> {
     }
 }
 
-/// Tower layer that wraps response bodies to count yielded payload bytes without altering metadata.
+/// Returns a layer that wraps response bodies in [`CountingBody`] and records a [`ByteCount<Tag>`]
+/// handle in response extensions.
 #[allow(unused)]
-pub struct CountingLayer<Tag>(PhantomData<fn() -> Tag>);
-
-#[allow(unused)]
-impl<Tag> CountingLayer<Tag> {
-    pub const fn new() -> Self {
-        Self(PhantomData)
-    }
-}
-
-impl<Tag> Clone for CountingLayer<Tag> {
-    fn clone(&self) -> Self {
-        Self(PhantomData)
-    }
-}
-
-impl<S, Tag> Layer<S> for CountingLayer<Tag> {
-    type Service = CountingService<S, Tag>;
-
-    fn layer(&self, inner: S) -> Self::Service {
-        CountingService {
-            inner,
-            _tag: PhantomData,
-        }
-    }
-}
-
-#[allow(dead_code)]
-pub struct CountingService<S, Tag> {
-    inner: S,
-    _tag: PhantomData<fn() -> Tag>,
-}
-
-impl<S: Clone, Tag> Clone for CountingService<S, Tag> {
-    fn clone(&self) -> Self {
-        Self {
-            inner: self.inner.clone(),
-            _tag: PhantomData,
-        }
-    }
-}
-
-impl<S, Req, B, Tag> Service<Req> for CountingService<S, Tag>
-where
-    S: Service<Req, Response = http::Response<B>>,
-    B: HttpBody<Data = Bytes>,
-    Tag: 'static,
-{
-    type Response = http::Response<CountingBody<B>>;
-    type Error = S::Error;
-    type Future = CountingResponseFuture<S::Future, Tag>;
-
-    fn poll_ready(&mut self, cx: &mut Context<'_>) -> Poll<Result<(), Self::Error>> {
-        self.inner.poll_ready(cx)
-    }
-
-    fn call(&mut self, req: Req) -> Self::Future {
-        CountingResponseFuture {
-            future: self.inner.call(req),
-            _tag: PhantomData,
-        }
-    }
-}
-
-pin_project! {
-    pub struct CountingResponseFuture<F, Tag> {
-        #[pin]
-        future: F,
-        _tag: PhantomData<fn() -> Tag>,
-    }
-}
-
-impl<F, B, E, Tag> Future for CountingResponseFuture<F, Tag>
-where
-    F: Future<Output = Result<http::Response<B>, E>>,
-    B: HttpBody<Data = Bytes>,
-    Tag: 'static,
-{
-    type Output = Result<http::Response<CountingBody<B>>, E>;
-
-    fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
-        let mut res = ready!(self.project().future.poll(cx))?;
+pub fn counting_layer<Tag: 'static>() -> MapResponseLayer<
+    impl Fn(http::Response<wreq::Body>) -> http::Response<CountingBody<wreq::Body>> + Clone,
+> {
+    MapResponseLayer::new(|mut res: http::Response<wreq::Body>| {
         let count = Arc::new(AtomicU64::new(0));
         res.extensions_mut()
             .insert(ByteCount::<Tag>(count.clone(), PhantomData));
-        Poll::Ready(Ok(res.map(|body| CountingBody { body, count })))
-    }
+        res.map(|body| CountingBody::new(body, count))
+    })
 }
 
 pin_project! {
@@ -302,6 +226,13 @@ pin_project! {
         #[pin]
         body: B,
         count: Arc<AtomicU64>,
+    }
+}
+
+#[allow(unused)]
+impl<B> CountingBody<B> {
+    pub fn new(body: B, count: Arc<AtomicU64>) -> Self {
+        Self { body, count }
     }
 }
 
@@ -335,84 +266,20 @@ where
     }
 }
 
-/// Tower layer that delays each frame yielded by the response body.
+/// Returns a layer that delays each frame yielded by the response body.
 #[allow(unused)]
-#[derive(Clone)]
-pub struct DelayBodyLayer {
+pub fn delay_body_layer(
     delay: Duration,
-}
-
-#[allow(unused)]
-impl DelayBodyLayer {
-    pub const fn new(delay: Duration) -> Self {
-        Self { delay }
-    }
-}
-
-impl<S> Layer<S> for DelayBodyLayer {
-    type Service = DelayBodyService<S>;
-
-    fn layer(&self, inner: S) -> Self::Service {
-        DelayBodyService {
-            inner,
-            delay: self.delay,
-        }
-    }
-}
-
-#[derive(Clone)]
-#[allow(dead_code)]
-pub struct DelayBodyService<S> {
-    inner: S,
-    delay: Duration,
-}
-
-impl<S, Req, B> Service<Req> for DelayBodyService<S>
-where
-    S: Service<Req, Response = http::Response<B>>,
-    B: HttpBody<Data = Bytes>,
-{
-    type Response = http::Response<DelayBody<B>>;
-    type Error = S::Error;
-    type Future = DelayBodyResponseFuture<S::Future>;
-
-    fn poll_ready(&mut self, cx: &mut Context<'_>) -> Poll<Result<(), Self::Error>> {
-        self.inner.poll_ready(cx)
-    }
-
-    fn call(&mut self, req: Req) -> Self::Future {
-        DelayBodyResponseFuture {
-            future: self.inner.call(req),
-            delay: self.delay,
-        }
-    }
-}
-
-pin_project! {
-    pub struct DelayBodyResponseFuture<F> {
-        #[pin]
-        future: F,
-        delay: Duration,
-    }
-}
-
-impl<F, B, E> Future for DelayBodyResponseFuture<F>
-where
-    F: Future<Output = Result<http::Response<B>, E>>,
-    B: HttpBody<Data = Bytes>,
-{
-    type Output = Result<http::Response<DelayBody<B>>, E>;
-
-    fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
-        let this = self.project();
-        let response = ready!(this.future.poll(cx))?;
-        let delay = *this.delay;
-        Poll::Ready(Ok(response.map(|body| DelayBody {
+) -> MapResponseLayer<
+    impl Fn(http::Response<wreq::Body>) -> http::Response<DelayBody<wreq::Body>> + Clone,
+> {
+    MapResponseLayer::new(move |res: http::Response<wreq::Body>| {
+        res.map(|body| DelayBody {
             body,
             delay,
             sleep: None,
-        })))
-    }
+        })
+    })
 }
 
 pin_project! {
