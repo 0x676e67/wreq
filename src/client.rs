@@ -40,7 +40,7 @@ use self::{
     emulate::IntoEmulation,
     future::Pending,
     layer::{
-        BoxedClientLayer, BoxedClientService, ClientService, Layer,
+        BoxedClientService, ClientService, Layer, Layers,
         client::HttpClient,
         config::ConfigServiceLayer,
         redirect::FollowRedirectLayer,
@@ -151,7 +151,7 @@ struct Config {
     dns_resolver: Option<Arc<dyn Resolve>>,
     http_version_pref: HttpVersionPref,
     https_only: bool,
-    layers: Vec<Layer<BoxedClientLayer>>,
+    layers: Layers,
     connector_layers: Vec<BoxedConnectorLayer>,
     tls_sni: bool,
     tls_info: bool,
@@ -242,7 +242,7 @@ impl Client {
                 http1_options: None,
                 #[cfg(feature = "http2")]
                 http2_options: None,
-                layers: Vec::new(),
+                layers: Layers::default(),
                 connector_layers: Vec::new(),
                 tls_sni: true,
                 tls_info: false,
@@ -517,6 +517,7 @@ impl ClientBuilder {
             }
 
             builder
+                .https_only(config.https_only)
                 .http1_options(config.http1_options)
                 .pool_timer(config.timer.clone())
                 .pool_idle_timeout(config.pool_idle_timeout)
@@ -525,11 +526,15 @@ impl ClientBuilder {
                 .build(connector)
         };
 
-        // Configured client service with layers
-        let client = layer::Pipeline {
-            timeout: TimeoutLayer::new(config.timer, config.timeout_options),
-            config: ConfigServiceLayer::new(config.https_only, config.headers, config.orig_headers),
-            decompression: cfg_select! {
+        let client = layer::builder(service, config.layers)
+            .layer(TimeoutLayer::new(config.timer, config.timeout_options))
+            .with_client_layers()
+            .layer(ConfigServiceLayer::new(
+                config.https_only,
+                config.headers,
+                config.orig_headers,
+            ))
+            .layer(cfg_select! {
                 any(
                     feature = "gzip",
                     feature = "zstd",
@@ -537,15 +542,16 @@ impl ClientBuilder {
                     feature = "deflate",
                 ) => DecompressionLayer::new(config.accept_encoding),
                 _ => tower::layer::util::Identity::new(),
-            },
-            retry: RetryLayer::new(RetryPolicy::new(config.retry_policy)),
-            redirect: FollowRedirectLayer::with_policy(
+            })
+            .with_content_layers()
+            .layer(RetryLayer::new(RetryPolicy::new(config.retry_policy)))
+            .layer(FollowRedirectLayer::with_policy(
                 FollowRedirectPolicy::new(config.redirect_policy)
                     .with_referer(config.referer)
                     .with_https_only(config.https_only),
-            ),
-        }
-        .build(service, config.layers);
+            ))
+            .with_exchange_layers()
+            .build();
 
         Ok(Client(Arc::new(client)))
     }
@@ -986,7 +992,7 @@ impl ClientBuilder {
         self
     }
 
-    /// Restrict the Client to be used with HTTPS only requests.
+    /// Requires HTTPS for outgoing requests, including destinations selected by middleware.
     ///
     /// Defaults to false.
     #[inline]
@@ -1479,27 +1485,21 @@ impl ClientBuilder {
 
     // Tower middleware options
 
-    /// Adds a Tower [`Layer`](https://docs.rs/tower/latest/tower/trait.Layer.html) at the stage
-    /// selected by [`Layer`].
+    /// Adds Tower middleware at the given [`Layer`] stage.
     ///
-    /// Wrapped services receive `http::Request<Body>` and an inner service producing
-    /// `http::Response<Body>`, and may return any `http::Response<B>` whose body implements
-    /// `http_body::Body + Send + Sync + 'static` (matching [`Body::wrap`]). Returned response
-    /// bodies are erased back into [`Body`], allowing layers to wrap the response body or
-    /// short-circuit with a synthetic `http::Response<Body>`.
+    /// Within a stage, the last layer added receives the request first. Its inner service
+    /// accepts `http::Request<Body>` and returns `http::Response<Body>`. A layer may return
+    /// its own response or wrap the inner service's body. The client converts the returned
+    /// body to [`Body`] using the same bounds as [`Body::wrap`]. A raw error while
+    /// reading that body is reported as a [decode error](Error::is_decode).
     ///
-    /// Within the same [`Layer`] stage, each subsequent call wraps layers added earlier. The exact
-    /// composition and ordering of built-in middlewares between stages are not guaranteed to remain
-    /// fixed across releases; rely only on the stage contracts documented on [`Layer`].
+    /// A wrapper that only observes body frames should forward `size_hint()` and
+    /// `is_end_stream()` so [`Response::content_length`] and empty-body checks stay accurate.
+    /// Body reads can stop before EOF on cancellation or timeout. A decoder can also read
+    /// ahead, so a [`Layer::Content`] wrapper may observe more input than the caller consumes.
     ///
-    /// Custom response body wrappers should forward `size_hint()` and `is_end_stream()` to preserve
-    /// [`Response::content_length`] and empty-body fast paths. If the outermost client timeout
-    /// aborts a body read early, inner body wrappers are dropped before EOF just like caller
-    /// cancellation. When automatic decompression is active, decoder read-ahead may pull slightly
-    /// more bytes through [`Layer::Content`] and [`Layer::Exchange`] than correspond to the decoded
-    /// prefix consumed before dropping a [`Response`].
+    /// # Example
     ///
-    /// Example usage:
     /// ```
     /// use std::time::Duration;
     /// use wreq::Layer;

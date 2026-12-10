@@ -32,6 +32,8 @@ struct Inner {
 enum Kind {
     Builder,
     Request,
+    /// An error from polling a request body that may later be returned as a response.
+    RequestBody,
     Tls,
     Redirect,
     Status(StatusCode, Option<ReasonPhrase>),
@@ -97,6 +99,21 @@ impl Error {
     #[inline]
     pub(crate) fn uri_bad_scheme(uri: Uri) -> Error {
         Error::new(Kind::Builder, Some(BadScheme)).with_uri(uri)
+    }
+
+    pub(crate) fn outgoing_body(err: BoxError) -> Error {
+        err.downcast::<Error>()
+            .map_or_else(|err| Error::new(Kind::RequestBody, Some(err)), |err| *err)
+    }
+
+    pub(crate) fn incoming_body(err: BoxError) -> Error {
+        err.downcast::<Error>()
+            .map_or_else(Error::decode, |mut err| {
+                if matches!(err.inner.kind, Kind::RequestBody) {
+                    err.inner.kind = Kind::Decode;
+                }
+                *err
+            })
     }
 }
 
@@ -198,7 +215,7 @@ impl Error {
     /// Returns true if the error is related to the request
     #[inline]
     pub fn is_request(&self) -> bool {
-        matches!(self.inner.kind, Kind::Request)
+        matches!(self.inner.kind, Kind::Request | Kind::RequestBody)
     }
 
     /// Returns true if the error is related to connect
@@ -386,7 +403,7 @@ impl fmt::Display for Error {
     fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
         match self.inner.kind {
             Kind::Builder => f.write_str("builder error")?,
-            Kind::Request => f.write_str("error sending request")?,
+            Kind::Request | Kind::RequestBody => f.write_str("error sending request")?,
             Kind::Body => f.write_str("request or response body error")?,
             Kind::Tls => f.write_str("tls error")?,
             Kind::Decode => f.write_str("error decoding response body")?,

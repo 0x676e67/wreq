@@ -41,7 +41,7 @@ use {
 
 use self::lazy::{Started as Lazy, lazy};
 use crate::{
-    client::layer::config::RequestOptions,
+    client::layer::config::{RequestOptions, validate_scheme},
     config::RequestConfig,
     conn::{
         Connected, Connection,
@@ -81,6 +81,7 @@ struct Builders {
 
 #[derive(Clone, Copy)]
 struct Config {
+    https_only: bool,
     retry_canceled_requests: bool,
     set_host: bool,
     ver: Ver,
@@ -186,6 +187,11 @@ where
                 return Box::pin(future::err(e!(UserAbsoluteUriRequired, err).into()));
             }
         };
+
+        // Middleware can change the destination after client defaults have been applied.
+        if let Err(err) = validate_scheme(req.uri(), self.inner.config.https_only) {
+            return Box::pin(future::err(err.into()));
+        }
 
         // Extract per-request options from the request extensions. Its own protocol options
         // apply to a connection opened for it.
@@ -876,6 +882,7 @@ impl Builder {
     pub fn new(exec: Executor) -> Self {
         Self {
             config: Config {
+                https_only: false,
                 retry_canceled_requests: true,
                 set_host: true,
                 ver: Ver::Auto,
@@ -893,6 +900,12 @@ impl Builder {
             #[cfg(feature = "cookies")]
             cookie_store: None,
         }
+    }
+
+    /// Restricts outgoing requests to HTTPS, including destinations selected by middleware.
+    pub fn https_only(mut self, enabled: bool) -> Self {
+        self.config.https_only = enabled;
+        self
     }
 
     /// Set an optional timeout for idle sockets being kept-alive.
@@ -1210,4 +1223,28 @@ fn is_schema_secure(uri: &Uri) -> bool {
     uri.scheme_str()
         .map(|scheme_str| matches!(scheme_str, "wss" | "https"))
         .unwrap_or_default()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn transport_validates_the_outgoing_scheme_before_connecting() {
+        for (https_only, uri) in [
+            (true, "http://example.invalid/path"),
+            (false, "ftp://example.invalid/path"),
+        ] {
+            let connector =
+                tower::service_fn(|_| future::err::<crate::conn::Conn, _>("unexpected connection"));
+            let client = HttpClient::builder(Executor::default())
+                .https_only(https_only)
+                .build(connector);
+            let req = Request::get(uri).body(crate::Body::empty()).unwrap();
+            let err = client.request(req).await.unwrap_err();
+            let err = err.downcast::<crate::Error>().unwrap();
+            assert!(err.is_builder());
+            assert_eq!(err.uri().unwrap(), uri);
+        }
+    }
 }

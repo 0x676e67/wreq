@@ -122,15 +122,27 @@ impl<B> Policy<Req, Response<B>, BoxError> for RetryPolicy {
     }
 }
 
-/// Determines whether the given error is considered retryable for HTTP/2 requests.
-///
-/// Returns `true` if the error type or content indicates that the request can be retried,
-/// otherwise returns `false`.
+/// Finds transport NACKs through middleware context without crossing public errors.
 #[cfg(feature = "http2")]
 fn is_retryable_error(err: &(dyn StdError + 'static)) -> bool {
     let mut source = Some(err);
     while let Some(cause) = source {
-        if let Some(err) = cause.downcast_ref::<http2::Error>() {
+        // Public errors can belong to another request made by middleware or a redirect policy.
+        if cause.is::<crate::Error>() {
+            return false;
+        }
+
+        if let Some(err) = cause.downcast_ref::<super::client::Error>() {
+            // Only the client's direct protocol error establishes a transport NACK.
+            let Some(err) = err
+                .source()
+                .and_then(|source| source.downcast_ref::<netty::Error>())
+                .and_then(StdError::source)
+                .and_then(|source| source.downcast_ref::<http2::Error>())
+            else {
+                return false;
+            };
+
             // They sent us a graceful shutdown, try with a new connection!
             if err.is_go_away() && err.is_remote() && err.reason() == Some(http2::Reason::NO_ERROR)
             {
@@ -145,8 +157,14 @@ fn is_retryable_error(err: &(dyn StdError + 'static)) -> bool {
             {
                 return true;
             }
+            return false;
         }
-        source = cause.source();
+        // io::Error::source() skips its inner error, which may be the public error boundary.
+        source = if let Some(err) = cause.downcast_ref::<std::io::Error>() {
+            err.get_ref().map(|inner| inner as _)
+        } else {
+            cause.source()
+        };
     }
     false
 }

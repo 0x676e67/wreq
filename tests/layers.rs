@@ -448,6 +448,86 @@ async fn client_layer_can_short_circuit_response() {
     assert_eq!(hits.load(Ordering::Relaxed), 0);
 }
 
+#[tokio::test]
+async fn layer_response_body_errors_are_decode() {
+    use std::io;
+
+    use bytes::Bytes;
+    use http_body::Frame;
+    use http_body_util::StreamBody;
+
+    fn failing_body() -> impl http_body::Body<Data = Bytes, Error = io::Error> + Send + Sync {
+        StreamBody::new(futures_util::stream::iter([Err::<Frame<Bytes>, _>(
+            io::Error::from(io::ErrorKind::UnexpectedEof),
+        )]))
+    }
+
+    fn client_with_body<B>(stage: &str, make_body: fn() -> B) -> Client
+    where
+        B: http_body::Body<Data = Bytes> + Send + Sync + 'static,
+        B::Error: Into<tower::BoxError>,
+    {
+        let layer = layer_fn(move |_inner| {
+            service_fn(move |_req: http::Request<Body>| async move {
+                Ok::<_, tower::BoxError>(http::Response::new(make_body()))
+            })
+        });
+        let layer = match stage {
+            "client" => Layer::Client(layer),
+            "content" => Layer::Content(layer),
+            "exchange" => Layer::Exchange(layer),
+            _ => unreachable!(),
+        };
+        Client::builder().layer(layer).no_proxy().build().unwrap()
+    }
+
+    for stage in ["client", "content", "exchange"] {
+        for (kind, client) in [
+            ("direct", client_with_body(stage, failing_body)),
+            (
+                "wrapped",
+                client_with_body(stage, || Body::wrap(failing_body())),
+            ),
+            (
+                "mapped",
+                client_with_body(stage, || {
+                    Body::wrap(failing_body()).map_frame(|frame| frame)
+                }),
+            ),
+            (
+                "boxed",
+                client_with_body(stage, || Body::wrap(failing_body()).boxed()),
+            ),
+            #[cfg(feature = "stream")]
+            (
+                "stream",
+                client_with_body(stage, || {
+                    Body::wrap_stream(futures_util::stream::iter([Err::<Bytes, _>(
+                        io::Error::from(io::ErrorKind::UnexpectedEof),
+                    )]))
+                }),
+            ),
+        ] {
+            let res = client
+                .get("http://example.invalid/synthetic")
+                .send()
+                .await
+                .unwrap();
+            let err = res.bytes().await.unwrap_err();
+            assert!(
+                err.is_decode() && !err.is_request(),
+                "{stage}/{kind}: expected decode error, got {err:?}"
+            );
+            let source = err.source().unwrap().downcast_ref::<io::Error>().unwrap();
+            assert_eq!(
+                source.kind(),
+                io::ErrorKind::UnexpectedEof,
+                "{stage}/{kind}"
+            );
+        }
+    }
+}
+
 #[cfg(any(feature = "gzip", feature = "brotli", feature = "zstd"))]
 async fn assert_encoded_vs_decoded_count(
     encoding: &'static str,

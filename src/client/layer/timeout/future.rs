@@ -64,12 +64,16 @@ where
 
         // Moving the running total timer preserves the original deadline.
         Poll::Ready(Ok(response.map(|body| {
-            Body::wrap_response(TimeoutBody::new(
-                body,
-                this.timer.clone(),
-                *this.read_timeout,
-                this.total_timeout_fut.take(),
-            ))
+            if this.read_timeout.is_none() && this.total_timeout_fut.is_none() {
+                Body::wrap_incoming(body)
+            } else {
+                Body::wrap_incoming(TimeoutBody::new(
+                    body,
+                    this.timer.clone(),
+                    *this.read_timeout,
+                    this.total_timeout_fut.take(),
+                ))
+            }
         })))
     }
 }
