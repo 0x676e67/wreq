@@ -292,7 +292,7 @@ pub mod tls;
 pub use self::client::multipart;
 pub use self::{
     client::{
-        Client, ClientBuilder,
+        Client, ClientBuilder, Layer,
         body::Body,
         emulate::{Emulation, EmulationBuilder, IntoEmulation},
         request::{Request, RequestBuilder},
