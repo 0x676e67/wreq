@@ -1,4 +1,6 @@
 use std::{
+    any::Any,
+    mem,
     pin::Pin,
     task::{Context, Poll, ready},
 };
@@ -39,12 +41,15 @@ impl Body {
     /// let body = Body::wrap(content);
     /// # }
     /// ```
-    pub fn wrap<B>(inner: B) -> Body
+    pub fn wrap<B>(mut inner: B) -> Body
     where
         B: HttpBody + Send + Sync + 'static,
         B::Data: Into<Bytes>,
         B::Error: Into<BoxError>,
     {
+        if let Some(body) = (&mut inner as &mut dyn Any).downcast_mut::<Body>() {
+            return mem::take(body);
+        }
         Body(Either::Right(
             IntoBytesBody { inner }.map_err(Into::into).boxed(),
         ))

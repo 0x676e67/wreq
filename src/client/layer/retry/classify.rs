@@ -1,8 +1,8 @@
 use std::{error::Error as StdError, sync::Arc};
 
-use http::{Method, StatusCode, Uri};
+use http::{Method, Response, StatusCode, Uri};
 
-use super::{Req, Res};
+use super::Req;
 use crate::error::BoxError;
 
 pub trait Classify: Send + Sync + 'static {
@@ -84,7 +84,7 @@ pub(crate) enum Classifier {
 
 impl Classifier {
     /// Classifies a request/response pair to determine the appropriate retry action.
-    pub(super) fn classify(&mut self, req: &Req, res: &Result<Res, BoxError>) -> Action {
+    pub(super) fn classify<B>(&mut self, req: &Req, res: &Result<Response<B>, BoxError>) -> Action {
         let req_rep = ReqRep(req, res.as_ref().map(|r| r.status()));
         match self {
             Classifier::Never => Action::Success,
