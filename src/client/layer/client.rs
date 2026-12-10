@@ -48,6 +48,7 @@ use crate::{
         descriptor::{ConnectionDescriptor, ConnectionId},
     },
     error::ProxyConnect,
+    ext::RequestUri,
     rt::{Executor, Timer},
 };
 
@@ -411,6 +412,7 @@ where
 
         // If the Connector included connection info, add to Response...
         res.extensions_mut().insert(pooled.conn_info.clone());
+        res.extensions_mut().insert(RequestUri(uri));
 
         // If pooled is HTTP/2, we can toss this reference immediately.
         //

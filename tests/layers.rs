@@ -26,7 +26,7 @@ use tower::{
     service_fn,
     timeout::TimeoutLayer,
 };
-use wreq::{Body, Client, Layer};
+use wreq::{Body, Client, Layer, ResponseBuilderExt};
 
 #[tokio::test]
 async fn non_op_layer() {
@@ -367,7 +367,59 @@ async fn client_content_and_exchange_layers_count_plain_bodies_and_preserve_orde
 }
 
 #[tokio::test]
-async fn client_layer_can_short_circuit_response() {
+async fn response_uri_tracks_the_request_forwarded_by_layers() {
+    let server = server::http(|req| async move {
+        assert_eq!(req.uri().path(), "/actual");
+        http::Response::builder()
+            .status(http::StatusCode::NOT_FOUND)
+            .body(Body::default())
+            .unwrap()
+    });
+    let rewrite = |from: &'static str, to: &str| {
+        let uri: http::Uri = format!("http://{}{to}", server.addr()).parse().unwrap();
+        tower::util::MapRequestLayer::new(move |mut req: http::Request<Body>| {
+            assert_eq!(req.uri().path(), from);
+            *req.uri_mut() = uri.clone();
+            req
+        })
+    };
+
+    let alias = format!("http://{}/alias", server.addr());
+    let actual: http::Uri = format!("http://{}/actual", server.addr()).parse().unwrap();
+    for builder in [
+        Client::builder().layer(Layer::Content(rewrite("/alias", "/actual"))),
+        Client::builder()
+            .layer(Layer::Content(rewrite("/alias", "/intermediate")))
+            .layer(Layer::Exchange(rewrite("/intermediate", "/actual"))),
+    ] {
+        let client = builder.no_proxy().build().unwrap();
+        let res = client.get(&alias).send().await.unwrap();
+        assert_eq!(res.uri(), &actual);
+        let err = res.error_for_status().unwrap_err();
+        assert_eq!(err.status(), Some(http::StatusCode::NOT_FOUND));
+        assert_eq!(err.uri(), Some(&actual));
+    }
+}
+
+#[tokio::test]
+async fn client_short_circuit_without_a_response_uri_uses_the_request_uri() {
+    let cached = layer_fn(|_| {
+        service_fn(|_: http::Request<Body>| async {
+            Ok::<_, tower::BoxError>(http::Response::new(Body::default()))
+        })
+    });
+    let client = Client::builder()
+        .no_proxy()
+        .layer(Layer::Client(cached))
+        .build()
+        .unwrap();
+    let uri = "http://cache.test/lookup?key=42";
+    let res = client.get(uri).send().await.unwrap();
+    assert_eq!(res.uri(), uri);
+}
+
+#[tokio::test]
+async fn layers_preserve_the_uri_of_a_short_circuit_response() {
     let hits = Arc::new(AtomicUsize::new(0));
     let server_hits = hits.clone();
     let server = server::http(move |_req| {
@@ -378,30 +430,87 @@ async fn client_layer_can_short_circuit_response() {
         }
     });
 
-    let client = Client::builder()
-        .layer(Layer::Client(layer_fn(|_inner| {
-            service_fn(|_req: http::Request<Body>| async {
-                Ok::<_, tower::BoxError>(
-                    http::Response::builder()
-                        .header("x-short-circuit", "1")
-                        .body(Body::from("cached"))
-                        .unwrap(),
-                )
-            })
-        })))
-        .no_proxy()
-        .build()
-        .unwrap();
+    let cached = layer_fn(|_inner| {
+        service_fn(|_req: http::Request<Body>| async {
+            Ok::<_, tower::BoxError>(
+                http::Response::builder()
+                    .uri(http::Uri::from_static("http://cache.test/cached"))
+                    .header("x-short-circuit", "1")
+                    .body(Body::from("cached"))
+                    .unwrap(),
+            )
+        })
+    });
 
-    let res = client
-        .get(format!("http://{}", server.addr()))
-        .send()
-        .await
-        .unwrap();
-    assert_eq!(res.headers()["x-short-circuit"], "1");
-    assert_eq!(res.content_length(), Some(6));
-    assert_eq!(res.text().await.unwrap(), "cached");
+    for layer in [Layer::Client(cached), Layer::Exchange(cached)] {
+        let client = Client::builder()
+            .redirect(wreq::redirect::Policy::default())
+            .layer(Layer::Client(Identity::new()))
+            .layer(Layer::Content(tower::util::MapRequestLayer::new(
+                |mut req: http::Request<Body>| {
+                    *req.uri_mut() = http::Uri::from_static("http://cache.test/lookup");
+                    req
+                },
+            )))
+            .layer(layer)
+            .no_proxy()
+            .build()
+            .unwrap();
+        let res = client
+            .get(format!("http://{}", server.addr()))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(res.uri(), "http://cache.test/cached");
+        assert_eq!(res.headers()["x-short-circuit"], "1");
+        assert_eq!(res.content_length(), Some(6));
+        assert_eq!(res.text().await.unwrap(), "cached");
+    }
     assert_eq!(hits.load(Ordering::Relaxed), 0);
+}
+
+#[tokio::test]
+async fn short_circuit_uses_the_uri_of_the_selected_inner_call() {
+    const FIRST: &str = "http://cache.test/first";
+    const SECOND: &str = "http://cache.test/second";
+
+    let lookup = layer_fn(|inner: tower::util::BoxCloneSyncService<_, _, _>| {
+        service_fn(move |req: http::Request<Body>| {
+            let (parts, _) = req.into_parts();
+            let send = |uri| {
+                let mut parts = parts.clone();
+                parts.uri = http::Uri::from_static(uri);
+                inner
+                    .clone()
+                    .oneshot(http::Request::from_parts(parts, Body::default()))
+            };
+            let first = send(FIRST);
+            let second = send(SECOND);
+            async move {
+                let (first, _) = tokio::try_join!(biased; first, second)?;
+                assert_eq!(wreq::ResponseExt::uri(&first).unwrap(), FIRST);
+                Ok::<_, tower::BoxError>(first)
+            }
+        })
+    });
+    let cached = layer_fn(|_| {
+        service_fn(|req: http::Request<Body>| async move {
+            // Let both inner calls start before either response is ready.
+            tokio::task::yield_now().await;
+            Ok::<_, tower::BoxError>(http::Response::new(Body::from(req.uri().to_string())))
+        })
+    });
+    for cache in [Layer::Exchange(cached), Layer::Content(cached)] {
+        let client = Client::builder()
+            .layer(cache)
+            .layer(Layer::Content(lookup))
+            .no_proxy()
+            .build()
+            .unwrap();
+        let res = client.get("http://cache.test/alias").send().await.unwrap();
+        assert_eq!(res.uri(), FIRST);
+        assert_eq!(res.text().await.unwrap(), FIRST);
+    }
 }
 
 #[tokio::test]

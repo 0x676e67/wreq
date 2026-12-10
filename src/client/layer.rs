@@ -17,19 +17,27 @@ pub mod redirect;
 pub mod retry;
 pub mod timeout;
 
+use std::{
+    mem,
+    pin::Pin,
+    task::{Context, Poll},
+};
+
 use bytes::Bytes;
+use http::{Request, Response, Uri};
+use pin_project_lite::pin_project;
 use tower::{
-    BoxError, Service, ServiceBuilder, ServiceExt,
+    BoxError, Service, ServiceExt,
     layer::util::{Identity, Stack},
     retry::Retry,
-    util::{BoxCloneSyncService, BoxCloneSyncServiceLayer, Either},
+    util::{BoxCloneSyncService, Either},
 };
 
 use self::{
     client::HttpClient, config::ConfigService, redirect::FollowRedirect, retry::RetryPolicy,
     timeout::Timeout,
 };
-use crate::{Body, conn::connector::Connector, error};
+use crate::{Body, conn::connector::Connector, error, ext::RequestUri};
 
 cfg_select! {
     any(
@@ -58,22 +66,17 @@ pub(super) type ClientService = Timeout<
 pub(super) type BoxedClientService =
     BoxCloneSyncService<http::Request<Body>, http::Response<Body>, BoxError>;
 
-/// Erased user layer accepting and returning the shared boundary service type.
-pub(super) type BoxedClientLayer = BoxCloneSyncServiceLayer<
-    BoxedClientService,
-    http::Request<Body>,
-    http::Response<Body>,
-    BoxError,
->;
+/// Builds a user service, optionally supplying the response URI to an outer sibling.
+pub(super) type BoxedClientLayer =
+    Box<dyn Fn(BoxedClientService, bool) -> BoxedClientService + Send + Sync>;
 
 /// Starts a concrete or custom middleware stack according to the registered stages.
 pub(super) fn builder<S>(service: S, layers: Layers) -> Builder<S, Identity, Identity> {
-    let stack =
-        if layers.client.is_empty() && layers.content.is_empty() && layers.exchange.is_empty() {
-            Either::Left(Identity::new())
-        } else {
-            Either::Right((Identity::new(), layers))
-        };
+    let stack = if layers.is_empty() {
+        Either::Left(Identity::new())
+    } else {
+        Either::Right((Identity::new(), layers))
+    };
     Builder { service, stack }
 }
 
@@ -81,7 +84,9 @@ pub(super) fn builder<S>(service: S, layers: Layers) -> Builder<S, Identity, Ide
 ///
 /// Requests pass through [`Client`](Self::Client), [`Content`](Self::Content), then
 /// [`Exchange`](Self::Exchange). Responses pass back through them in reverse order.
-/// A layer can skip the inner stages by returning a response directly.
+/// A layer that returns a response directly can set its URI with
+/// [`ResponseBuilderExt::uri`](crate::ResponseBuilderExt::uri). Otherwise the response
+/// uses the URI passed to that layer.
 ///
 /// For non-`CONNECT` requests, forward an absolute HTTP or HTTPS URI with a host,
 /// such as `https://example.com/health`. When [`https_only`](crate::ClientBuilder::https_only)
@@ -105,8 +110,10 @@ pub enum Layer<L> {
     /// [`Response`](crate::Response) carries extensions from the final hop.
     ///
     /// When following redirects, preserve the URI of the hop you forward. Relative `Location`
-    /// values resolve against the URI that entered this stage. To change that destination,
-    /// rewrite the URI in [`Client`](Self::Client) or [`Content`](Self::Content).
+    /// values resolve against the URI that entered this stage. Make one-time URI, method,
+    /// or body changes in [`Client`](Self::Client) or [`Content`](Self::Content) so redirects
+    /// see them. A 307 or 308 can only replay the body available before `Exchange`.
+    /// Each followed hop runs the exchange layers again.
     Exchange(L),
 }
 
@@ -130,7 +137,21 @@ pub(super) struct Builder<S, P, C> {
 /// No stage value remains in the returned service, response future, or body.
 pub(super) struct Stage<L> {
     layers: Vec<BoxedClientLayer>,
+    has_inner_layers: bool,
     outer: L,
+}
+
+/// Supplies the forwarded URI when an inner service returns a response without one.
+#[derive(Clone)]
+struct WithRequestUri<S>(S);
+
+pin_project! {
+    /// Carries the URI forwarded by this stage until its inner service returns a response.
+    struct ResponseUriFuture<F> {
+        #[pin]
+        inner: F,
+        uri: Uri,
+    }
 }
 
 // ===== impl Layer =====
@@ -151,12 +172,17 @@ impl<L> Layer<L> {
         B::Data: Into<Bytes>,
         B::Error: Into<BoxError>,
     {
-        self.map(|layer| {
-            BoxCloneSyncServiceLayer::new(
-                ServiceBuilder::new()
-                    .map_response(|res: http::Response<B>| res.map(Body::wrap_incoming))
-                    .layer(layer),
-            )
+        self.map(|layer| -> BoxedClientLayer {
+            Box::new(move |inner, has_outer_sibling| {
+                let service = layer
+                    .layer(inner)
+                    .map_response(|res| res.map(Body::wrap_incoming));
+                if has_outer_sibling {
+                    BoxedClientService::new(WithRequestUri(service))
+                } else {
+                    BoxedClientService::new(service)
+                }
+            })
         })
     }
 
@@ -174,6 +200,10 @@ impl<L> Layer<L> {
 // ===== impl Layers =====
 
 impl Layers {
+    fn is_empty(&self) -> bool {
+        self.client.is_empty() && self.content.is_empty() && self.exchange.is_empty()
+    }
+
     /// Registers a layer at its selected boundary.
     pub(super) fn push(&mut self, layer: Layer<BoxedClientLayer>) {
         match layer {
@@ -224,6 +254,7 @@ impl<S, P, C> Builder<S, P, C> {
             Either::Right((outer, mut layers)) => {
                 let stage = Stage {
                     layers: std::mem::take(select(&mut layers)),
+                    has_inner_layers: !layers.is_empty(),
                     outer,
                 };
                 Either::Right((stage, layers))
@@ -268,17 +299,61 @@ where
     type Service = BoxedClientService;
 
     fn layer(&self, service: S) -> Self::Service {
-        if self.layers.is_empty() {
+        let Some((outermost, inner_layers)) = self.layers.split_last() else {
             return self.outer.layer(service).into();
-        }
+        };
 
-        let service = self.layers.iter().fold(
-            BoxedClientService::new(
-                service.map_response(|res: http::Response<B>| res.map(Body::wrap_incoming)),
-            ),
-            |service, layer| layer.layer(service),
-        );
-        self.outer.layer(service).into()
+        let service = service.map_response(|res: Response<B>| res.map(Body::wrap_incoming));
+        // The transport supplies its own URI. Only deeper user layers can short-circuit.
+        let service = if self.has_inner_layers {
+            BoxedClientService::new(WithRequestUri(service))
+        } else {
+            BoxedClientService::new(service)
+        };
+        let service = inner_layers
+            .iter()
+            .fold(service, |inner, layer| layer(inner, true));
+        self.outer.layer(outermost(service, false)).into()
+    }
+}
+
+// ===== impl WithRequestUri =====
+
+impl<S> Service<Request<Body>> for WithRequestUri<S>
+where
+    S: Service<Request<Body>, Response = Response<Body>>,
+{
+    type Response = Response<Body>;
+    type Error = S::Error;
+    type Future = ResponseUriFuture<S::Future>;
+
+    fn poll_ready(&mut self, cx: &mut Context<'_>) -> Poll<Result<(), Self::Error>> {
+        self.0.poll_ready(cx)
+    }
+
+    fn call(&mut self, req: Request<Body>) -> Self::Future {
+        ResponseUriFuture {
+            uri: req.uri().clone(),
+            inner: self.0.call(req),
+        }
+    }
+}
+
+// ===== impl ResponseUriFuture =====
+
+impl<F, E> Future for ResponseUriFuture<F>
+where
+    F: Future<Output = Result<Response<Body>, E>>,
+{
+    type Output = Result<Response<Body>, E>;
+
+    fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
+        let this = self.project();
+        this.inner.poll(cx).map_ok(|mut res| {
+            res.extensions_mut()
+                .get_or_insert_with(|| RequestUri(mem::take(this.uri)));
+            res
+        })
     }
 }
 

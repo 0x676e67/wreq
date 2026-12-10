@@ -97,12 +97,9 @@ where
                 }
 
                 // Poll the current future to get the response
-                let mut res = {
-                    let mut res = ready!(future.as_mut().poll(cx)?);
-                    res.extensions_mut()
-                        .insert(RequestUri(request.uri().clone()));
-                    res
-                };
+                let mut res = ready!(future.as_mut().poll(cx)?);
+                res.extensions_mut()
+                    .get_or_insert_with(|| RequestUri(request.uri().clone()));
 
                 // Determine if the response is a redirect
                 match res.status() {
