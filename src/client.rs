@@ -544,13 +544,13 @@ impl ClientBuilder {
                 _ => tower::layer::util::Identity::new(),
             })
             .with_content_layers()
-            .layer(RetryLayer::new(RetryPolicy::new(config.retry_policy)))
             .layer(FollowRedirectLayer::with_policy(
                 FollowRedirectPolicy::new(config.redirect_policy)
                     .with_referer(config.referer)
                     .with_https_only(config.https_only),
             ))
             .with_exchange_layers()
+            .layer(RetryLayer::new(RetryPolicy::new(config.retry_policy)))
             .build();
 
         Ok(Client(Arc::new(client)))
@@ -871,7 +871,7 @@ impl ClientBuilder {
 
     // Retry options
 
-    /// Set a request retry policy.
+    /// Sets the retry policy for each request sent to the transport, including redirect hops.
     pub fn retry(mut self, policy: retry::Policy) -> ClientBuilder {
         self.config.retry_policy = policy;
         self

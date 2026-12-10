@@ -192,7 +192,7 @@ where
 
 /// Shared byte count stored in response extensions by [`counting_layer`].
 #[allow(unused)]
-pub struct ByteCount<Tag>(pub Arc<AtomicU64>, PhantomData<fn() -> Tag>);
+pub struct ByteCount<Tag>(Arc<AtomicU64>, PhantomData<fn() -> Tag>);
 
 #[allow(unused)]
 impl<Tag> ByteCount<Tag> {
@@ -205,6 +205,21 @@ impl<Tag> Clone for ByteCount<Tag> {
     fn clone(&self) -> Self {
         Self(self.0.clone(), PhantomData)
     }
+}
+
+pub struct ClientTag;
+pub struct ContentTag;
+pub struct ExchangeTag;
+
+#[allow(unused)]
+pub fn counting_client() -> wreq::ClientBuilder {
+    use wreq::Layer;
+
+    wreq::Client::builder()
+        .layer(Layer::Client(counting_layer::<ClientTag>()))
+        .layer(Layer::Content(counting_layer::<ContentTag>()))
+        .layer(Layer::Exchange(counting_layer::<ExchangeTag>()))
+        .no_proxy()
 }
 
 /// Returns a layer that wraps response bodies in [`CountingBody`] and records a [`ByteCount<Tag>`]
@@ -255,70 +270,6 @@ where
             this.count.fetch_add(data.len() as u64, Ordering::Release);
         }
         Poll::Ready(frame)
-    }
-
-    fn size_hint(&self) -> SizeHint {
-        self.body.size_hint()
-    }
-
-    fn is_end_stream(&self) -> bool {
-        self.body.is_end_stream()
-    }
-}
-
-/// Returns a layer that delays each frame yielded by the response body.
-#[allow(unused)]
-pub fn delay_body_layer(
-    delay: Duration,
-) -> MapResponseLayer<
-    impl Fn(http::Response<wreq::Body>) -> http::Response<DelayBody<wreq::Body>> + Clone,
-> {
-    MapResponseLayer::new(move |res: http::Response<wreq::Body>| {
-        res.map(|body| DelayBody {
-            body,
-            delay,
-            sleep: None,
-        })
-    })
-}
-
-pin_project! {
-    pub struct DelayBody<B> {
-        #[pin]
-        body: B,
-        delay: Duration,
-        #[pin]
-        sleep: Option<Sleep>,
-    }
-}
-
-impl<B> HttpBody for DelayBody<B>
-where
-    B: HttpBody<Data = Bytes>,
-{
-    type Data = Bytes;
-    type Error = B::Error;
-
-    fn poll_frame(
-        self: Pin<&mut Self>,
-        cx: &mut Context<'_>,
-    ) -> Poll<Option<Result<Frame<Self::Data>, Self::Error>>> {
-        let mut this = self.project();
-        if this.sleep.is_none() {
-            this.sleep.set(Some(tokio::time::sleep(*this.delay)));
-        }
-        if let Some(sleep) = this.sleep.as_mut().as_pin_mut()
-            && sleep.poll(cx).is_pending()
-        {
-            return Poll::Pending;
-        }
-        match this.body.poll_frame(cx) {
-            Poll::Ready(Some(frame)) => {
-                this.sleep.set(None);
-                Poll::Ready(Some(frame))
-            }
-            other => other,
-        }
     }
 
     fn size_hint(&self) -> SizeHint {

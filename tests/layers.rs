@@ -13,7 +13,10 @@ use futures_util::future::join_all;
 use http_body_util::BodyExt;
 use pretty_env_logger::env_logger;
 use support::{
-    layer::{ByteCount, CountingBody, DelayLayer, SharedConcurrencyLimitLayer, counting_layer},
+    layer::{
+        ByteCount, ClientTag, ContentTag, CountingBody, DelayLayer, ExchangeTag,
+        SharedConcurrencyLimitLayer, counting_client, counting_layer,
+    },
     server,
 };
 use tower::{
@@ -24,10 +27,6 @@ use tower::{
     timeout::TimeoutLayer,
 };
 use wreq::{Body, Client, Layer};
-
-struct ClientTag;
-struct ContentTag;
-struct ExchangeTag;
 
 #[tokio::test]
 async fn non_op_layer() {
@@ -282,15 +281,31 @@ async fn no_generic_bounds_required_for_client_new() {
     assert!(res.is_ok());
 }
 
+fn count<Tag: 'static>(res: &wreq::Response) -> ByteCount<Tag> {
+    res.extensions().get::<ByteCount<Tag>>().unwrap().clone()
+}
+
+fn assert_counts(extensions: &http::Extensions, decoded: u64, encoded: u64) {
+    assert_eq!(
+        extensions.get::<ByteCount<ClientTag>>().unwrap().load(),
+        decoded
+    );
+    assert_eq!(
+        extensions.get::<ByteCount<ContentTag>>().unwrap().load(),
+        encoded
+    );
+    assert_eq!(
+        extensions.get::<ByteCount<ExchangeTag>>().unwrap().load(),
+        encoded
+    );
+}
+
 #[tokio::test]
 async fn client_content_and_exchange_layers_count_plain_bodies_and_preserve_order() {
-    let payload = b"hello world from streaming and buffered responses".to_vec();
-    let expected_len = payload.len() as u64;
-    let server_payload = payload.clone();
-    let server = server::http(move |_req| {
-        let body = server_payload.clone();
-        async move { http::Response::new(Body::from(body)) }
-    });
+    const PAYLOAD: &str = "hello world";
+    let len = PAYLOAD.len() as u64;
+    let server = server::http(|_| async { http::Response::new(PAYLOAD.into()) });
+    let url = format!("http://{}", server.addr());
 
     let order = Arc::new(Mutex::new(Vec::new()));
     let record = |label: &'static str| {
@@ -300,114 +315,55 @@ async fn client_content_and_exchange_layers_count_plain_bodies_and_preserve_orde
             req
         })
     };
-
-    let client = Client::builder()
-        .layer(Layer::Client(counting_layer::<ClientTag>()))
+    let client = counting_client()
         .layer(Layer::Client(record("client-1")))
         .layer(Layer::Client(record("client-2")))
-        .layer(Layer::Content(counting_layer::<ContentTag>()))
         .layer(Layer::Content(record("content-1")))
         .layer(Layer::Content(record("content-2")))
-        .layer(Layer::Exchange(counting_layer::<ExchangeTag>()))
         .layer(Layer::Exchange(record("exchange-1")))
         .layer(Layer::Exchange(record("exchange-2")))
-        .no_proxy()
         .build()
         .unwrap();
 
-    let url = format!("http://{}", server.addr());
-
     let res = client.get(&url).send().await.unwrap();
-    assert_eq!(res.content_length(), Some(expected_len));
-    let client_count = res
-        .extensions()
-        .get::<ByteCount<ClientTag>>()
-        .unwrap()
-        .clone();
-    let content_count = res
-        .extensions()
-        .get::<ByteCount<ContentTag>>()
-        .unwrap()
-        .clone();
-    let exchange_count = res
-        .extensions()
-        .get::<ByteCount<ExchangeTag>>()
-        .unwrap()
-        .clone();
-    assert_eq!(res.bytes().await.unwrap().as_ref(), payload.as_slice());
-    assert_eq!(client_count.load(), expected_len);
-    assert_eq!(content_count.load(), expected_len);
-    assert_eq!(exchange_count.load(), expected_len);
+    assert_eq!(res.content_length(), Some(len));
+    let counts = res.extensions().clone();
+    assert_eq!(res.bytes().await.unwrap(), PAYLOAD);
+    assert_counts(&counts, len, len);
     assert_eq!(
         *order.lock().unwrap(),
-        vec![
+        [
             "client-2",
             "client-1",
             "content-2",
             "content-1",
             "exchange-2",
-            "exchange-1",
+            "exchange-1"
         ]
     );
 
     let mut res = client.get(&url).send().await.unwrap();
-    assert_eq!(res.content_length(), Some(expected_len));
-    let client_count = res
-        .extensions()
-        .get::<ByteCount<ClientTag>>()
-        .unwrap()
-        .clone();
-    let content_count = res
-        .extensions()
-        .get::<ByteCount<ContentTag>>()
-        .unwrap()
-        .clone();
-    let exchange_count = res
-        .extensions()
-        .get::<ByteCount<ExchangeTag>>()
-        .unwrap()
-        .clone();
+    assert_eq!(res.content_length(), Some(len));
     let mut collected = Vec::new();
     while let Some(frame) = res.frame().await {
-        if let Some(data) = frame.unwrap().data_ref() {
-            collected.extend_from_slice(data);
+        if let Ok(data) = frame.unwrap().into_data() {
+            collected.extend_from_slice(&data);
         }
     }
-    assert_eq!(collected, payload);
-    assert_eq!(client_count.load(), expected_len);
-    assert_eq!(content_count.load(), expected_len);
-    assert_eq!(exchange_count.load(), expected_len);
+    assert_eq!(collected, PAYLOAD.as_bytes());
+    assert_counts(res.extensions(), len, len);
 
-    // Single inner-stage configurations (no Client layer) preserve count and content_length.
-    let content_only = Client::builder()
-        .layer(Layer::Content(counting_layer::<ContentTag>()))
-        .no_proxy()
-        .build()
-        .unwrap();
-    let res = content_only.get(&url).send().await.unwrap();
-    assert_eq!(res.content_length(), Some(expected_len));
-    let content_count = res
-        .extensions()
-        .get::<ByteCount<ContentTag>>()
-        .unwrap()
-        .clone();
-    assert_eq!(res.bytes().await.unwrap().as_ref(), payload.as_slice());
-    assert_eq!(content_count.load(), expected_len);
-
-    let exchange_only = Client::builder()
-        .layer(Layer::Exchange(counting_layer::<ExchangeTag>()))
-        .no_proxy()
-        .build()
-        .unwrap();
-    let res = exchange_only.get(&url).send().await.unwrap();
-    assert_eq!(res.content_length(), Some(expected_len));
-    let exchange_count = res
-        .extensions()
-        .get::<ByteCount<ExchangeTag>>()
-        .unwrap()
-        .clone();
-    assert_eq!(res.bytes().await.unwrap().as_ref(), payload.as_slice());
-    assert_eq!(exchange_count.load(), expected_len);
+    for layer in [
+        Layer::Content(counting_layer::<()>()),
+        Layer::Exchange(counting_layer::<()>()),
+    ] {
+        let client = Client::builder().no_proxy().layer(layer).build().unwrap();
+        let res = client.get(&url).send().await.unwrap();
+        assert_eq!(res.content_length(), Some(len));
+        let bytes = count::<()>(&res);
+        assert_eq!(res.bytes().await.unwrap(), PAYLOAD);
+        assert_eq!(bytes.load(), len);
+    }
 }
 
 #[tokio::test]
@@ -453,70 +409,37 @@ async fn layer_response_body_errors_are_decode() {
     use std::io;
 
     use bytes::Bytes;
+    use futures_util::stream;
     use http_body::Frame;
     use http_body_util::StreamBody;
 
-    fn failing_body() -> impl http_body::Body<Data = Bytes, Error = io::Error> + Send + Sync {
-        StreamBody::new(futures_util::stream::iter([Err::<Frame<Bytes>, _>(
-            io::Error::from(io::ErrorKind::UnexpectedEof),
-        )]))
+    fn failing_body() -> impl http_body::Body<Data = Bytes, Error = io::Error> {
+        StreamBody::new(stream::iter([Err::<Frame<Bytes>, _>(io::Error::from(
+            io::ErrorKind::UnexpectedEof,
+        ))]))
     }
 
-    fn client_with_body<B>(stage: &str, make_body: fn() -> B) -> Client
+    async fn assert_decode<B>(kind: &str, make_body: fn() -> B)
     where
         B: http_body::Body<Data = Bytes> + Send + Sync + 'static,
         B::Error: Into<tower::BoxError>,
     {
-        let layer = layer_fn(move |_inner| {
-            service_fn(move |_req: http::Request<Body>| async move {
+        let layer = layer_fn(move |_| {
+            service_fn(move |_: http::Request<Body>| async move {
                 Ok::<_, tower::BoxError>(http::Response::new(make_body()))
             })
         });
-        let layer = match stage {
-            "client" => Layer::Client(layer),
-            "content" => Layer::Content(layer),
-            "exchange" => Layer::Exchange(layer),
-            _ => unreachable!(),
-        };
-        Client::builder().layer(layer).no_proxy().build().unwrap()
-    }
-
-    for stage in ["client", "content", "exchange"] {
-        for (kind, client) in [
-            ("direct", client_with_body(stage, failing_body)),
-            (
-                "wrapped",
-                client_with_body(stage, || Body::wrap(failing_body())),
-            ),
-            (
-                "mapped",
-                client_with_body(stage, || {
-                    Body::wrap(failing_body()).map_frame(|frame| frame)
-                }),
-            ),
-            (
-                "boxed",
-                client_with_body(stage, || Body::wrap(failing_body()).boxed()),
-            ),
-            #[cfg(feature = "stream")]
-            (
-                "stream",
-                client_with_body(stage, || {
-                    Body::wrap_stream(futures_util::stream::iter([Err::<Bytes, _>(
-                        io::Error::from(io::ErrorKind::UnexpectedEof),
-                    )]))
-                }),
-            ),
+        for (stage, layer) in [
+            ("client", Layer::Client(layer)),
+            ("content", Layer::Content(layer)),
+            ("exchange", Layer::Exchange(layer)),
         ] {
-            let res = client
-                .get("http://example.invalid/synthetic")
-                .send()
-                .await
-                .unwrap();
+            let client = Client::builder().no_proxy().layer(layer).build().unwrap();
+            let res = client.get("http://example.invalid").send().await.unwrap();
             let err = res.bytes().await.unwrap_err();
             assert!(
                 err.is_decode() && !err.is_request(),
-                "{stage}/{kind}: expected decode error, got {err:?}"
+                "{stage}/{kind}: {err:?}"
             );
             let source = err.source().unwrap().downcast_ref::<io::Error>().unwrap();
             assert_eq!(
@@ -526,303 +449,211 @@ async fn layer_response_body_errors_are_decode() {
             );
         }
     }
+
+    assert_decode("direct", failing_body).await;
+    assert_decode("wrapped", || Body::wrap(failing_body())).await;
+    assert_decode("mapped", || {
+        Body::wrap(failing_body()).map_frame(|frame| frame)
+    })
+    .await;
+    assert_decode("boxed", || Body::wrap(failing_body()).boxed()).await;
+    #[cfg(feature = "stream")]
+    assert_decode("stream", || {
+        Body::wrap_stream(stream::iter([Err::<Bytes, _>(io::Error::from(
+            io::ErrorKind::UnexpectedEof,
+        ))]))
+    })
+    .await;
+}
+
+fn truncated_server(headers: &str, prefix: &[u8]) -> server::Server {
+    use tokio::io::AsyncWriteExt;
+
+    let head = format!("HTTP/1.1 200 OK\r\n{headers}\r\nConnection: close\r\n\r\n");
+    let response = [head.as_bytes(), prefix].concat();
+    server::low_level_with_response(move |_, socket| {
+        let response = response.clone();
+        Box::new(async move {
+            socket.write_all(&response).await.unwrap();
+            socket.shutdown().await.unwrap();
+        })
+    })
 }
 
 #[cfg(any(feature = "gzip", feature = "brotli", feature = "zstd"))]
-async fn assert_encoded_vs_decoded_count(
-    encoding: &'static str,
-    plaintext: Vec<u8>,
-    wire: Vec<u8>,
-) {
-    assert!(wire.len() < plaintext.len());
-    let wire_len = wire.len() as u64;
-    let plain_len = plaintext.len() as u64;
-    let server = server::http(move |_req| {
-        let body = wire.clone();
-        async move {
-            http::Response::builder()
-                .header(http::header::CONTENT_ENCODING, encoding)
-                .header(http::header::CONTENT_LENGTH, body.len())
-                .body(Body::from(body))
-                .unwrap()
-        }
-    });
-
-    let client = Client::builder()
-        .layer(Layer::Client(counting_layer::<ClientTag>()))
-        .layer(Layer::Content(counting_layer::<ContentTag>()))
-        .layer(Layer::Exchange(counting_layer::<ExchangeTag>()))
-        .no_proxy()
-        .build()
-        .unwrap();
-
-    let res = client
-        .get(format!("http://{}", server.addr()))
-        .send()
-        .await
-        .unwrap();
-    assert!(!res.headers().contains_key(http::header::CONTENT_ENCODING));
-    assert!(!res.headers().contains_key(http::header::CONTENT_LENGTH));
-    let client_count = res
-        .extensions()
-        .get::<ByteCount<ClientTag>>()
-        .unwrap()
-        .clone();
-    let content_count = res
-        .extensions()
-        .get::<ByteCount<ContentTag>>()
-        .unwrap()
-        .clone();
-    let exchange_count = res
-        .extensions()
-        .get::<ByteCount<ExchangeTag>>()
-        .unwrap()
-        .clone();
-    assert_eq!(res.bytes().await.unwrap().as_ref(), plaintext.as_slice());
-    assert_eq!(content_count.load(), wire_len);
-    assert_eq!(exchange_count.load(), wire_len);
-    assert_eq!(client_count.load(), plain_len);
-}
-
-#[cfg(feature = "gzip")]
-fn gzip_compress(input: &[u8]) -> Vec<u8> {
+mod compression {
+    use std::convert::Infallible;
+    #[cfg(any(feature = "gzip", feature = "brotli"))]
     use std::io::Write;
 
-    let mut encoder = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
-    encoder.write_all(input).unwrap();
-    encoder.finish().unwrap()
-}
+    use bytes::Bytes;
+    use futures_util::stream;
+    use http::header::{CONTENT_ENCODING, CONTENT_LENGTH};
+    use http_body::Frame;
+    use http_body_util::StreamBody;
 
-#[cfg(feature = "gzip")]
-#[tokio::test]
-async fn content_and_exchange_layers_count_gzip_chunked_truncated_corrupt_and_early_drop() {
-    use tokio::{
-        io::{AsyncReadExt, AsyncWriteExt},
-        net::TcpListener,
-    };
+    use super::*;
 
-    let plaintext = b"compressible-wreq-payload-".repeat(2048);
-    let wire = gzip_compress(&plaintext);
-    let wire_len = wire.len() as u64;
-    let plain_len = plaintext.len() as u64;
+    #[cfg(feature = "gzip")]
+    fn gzip(input: &[u8]) -> Vec<u8> {
+        let mut encoder = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
+        encoder.write_all(input).unwrap();
+        encoder.finish().unwrap()
+    }
 
-    assert_encoded_vs_decoded_count("gzip", plaintext.clone(), wire.clone()).await;
+    #[tokio::test]
+    async fn layers_count_encoded_and_decoded_bytes() {
+        let plaintext = b"compressible-wreq-payload-".repeat(2048);
+        let client = counting_client().build().unwrap();
+        for (encoding, wire) in [
+            #[cfg(feature = "gzip")]
+            ("gzip", gzip(&plaintext)),
+            #[cfg(feature = "brotli")]
+            ("br", {
+                let mut wire = Vec::new();
+                brotli::CompressorWriter::new(&mut wire, 4096, 5, 22)
+                    .write_all(&plaintext)
+                    .unwrap();
+                wire
+            }),
+            #[cfg(feature = "zstd")]
+            ("zstd", zstd::stream::encode_all(&plaintext[..], 3).unwrap()),
+        ] {
+            let wire = Bytes::from(wire);
+            let wire_len = wire.len();
+            assert!(wire_len < plaintext.len());
+            let server = server::http(move |req| {
+                let mut wire = wire.clone();
+                async move {
+                    let body = if req.uri().path() == "/chunked" {
+                        let first = wire.split_to(wire.len() / 2);
+                        let frames =
+                            [first, wire].map(|part| Ok::<_, Infallible>(Frame::data(part)));
+                        Body::wrap(StreamBody::new(stream::iter(frames)))
+                    } else {
+                        Body::from(wire)
+                    };
+                    http::Response::builder()
+                        .header(CONTENT_ENCODING, encoding)
+                        .body(body)
+                        .unwrap()
+                }
+            });
+            for path in ["length", "chunked"] {
+                let res = client
+                    .get(format!("http://{}/{path}", server.addr()))
+                    .send()
+                    .await
+                    .unwrap();
+                assert!(!res.headers().contains_key(CONTENT_ENCODING));
+                assert!(!res.headers().contains_key(CONTENT_LENGTH));
+                let counts = res.extensions().clone();
+                assert_eq!(
+                    res.bytes().await.unwrap().as_ref(),
+                    plaintext,
+                    "{encoding}/{path}"
+                );
+                assert_counts(&counts, plaintext.len() as u64, wire_len as u64);
+            }
+        }
+    }
 
-    let client = Client::builder()
-        .layer(Layer::Client(counting_layer::<ClientTag>()))
-        .layer(Layer::Content(counting_layer::<ContentTag>()))
-        .layer(Layer::Exchange(counting_layer::<ExchangeTag>()))
-        .no_proxy()
-        .build()
-        .unwrap();
+    #[cfg(feature = "gzip")]
+    #[tokio::test]
+    async fn layers_preserve_identity_encoding_for_range_requests() {
+        use http::header::{ACCEPT_ENCODING, RANGE};
 
-    // Chunked gzip response without Content-Length.
-    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let addr = listener.local_addr().unwrap();
-    let chunked_wire = wire.clone();
-    tokio::spawn(async move {
-        let (mut socket, _) = listener.accept().await.unwrap();
-        let mut buf = [0u8; 1024];
-        let _ = socket.read(&mut buf).await;
-        socket
-            .write_all(
-                b"HTTP/1.1 200 OK\r\nContent-Encoding: gzip\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n",
-            )
+        let server = server::http(|req| async move {
+            assert_eq!(req.headers()[ACCEPT_ENCODING], "identity");
+            http::Response::new("abcd".into())
+        });
+        let res = counting_client()
+            .build()
+            .unwrap()
+            .get(format!("http://{}", server.addr()))
+            .header(RANGE, "bytes=0-3")
+            .send()
             .await
             .unwrap();
-        for part in chunked_wire.chunks(64) {
-            socket
-                .write_all(format!("{:x}\r\n", part.len()).as_bytes())
+        assert_eq!(res.text().await.unwrap(), "abcd");
+    }
+
+    #[cfg(feature = "gzip")]
+    #[tokio::test]
+    async fn failed_gzip_bodies_keep_encoded_counts() {
+        let wire = gzip(&b"compressible-wreq-payload-".repeat(2048));
+        let prefix = &wire[..wire.len() / 2];
+        let truncated = truncated_server(
+            &format!("Content-Encoding: gzip\r\nContent-Length: {}", wire.len()),
+            prefix,
+        );
+        const CORRUPT: &str = "not-a-valid-gzip-stream";
+        let corrupt = server::http(|_| async {
+            http::Response::builder()
+                .header(CONTENT_ENCODING, "gzip")
+                .body(CORRUPT.into())
+                .unwrap()
+        });
+
+        let client = counting_client().build().unwrap();
+        for (server, sent) in [(truncated, prefix.len()), (corrupt, CORRUPT.len())] {
+            let res = client
+                .get(format!("http://{}", server.addr()))
+                .send()
                 .await
                 .unwrap();
-            socket.write_all(part).await.unwrap();
-            socket.write_all(b"\r\n").await.unwrap();
+            let content = count::<ContentTag>(&res);
+            let exchange = count::<ExchangeTag>(&res);
+            let err = res.bytes().await.unwrap_err();
+            assert!(err.is_decode(), "{err:?}");
+            assert!(
+                err.source().is_some_and(|src| !src.is::<wreq::Error>()),
+                "{err:?}"
+            );
+            assert_eq!(content.load(), sent as u64);
+            assert_eq!(exchange.load(), sent as u64);
         }
-        socket.write_all(b"0\r\n\r\n").await.unwrap();
-    });
-
-    let res = client
-        .get(format!("http://{addr}/chunked"))
-        .send()
-        .await
-        .unwrap();
-    let client_count = res
-        .extensions()
-        .get::<ByteCount<ClientTag>>()
-        .unwrap()
-        .clone();
-    let content_count = res
-        .extensions()
-        .get::<ByteCount<ContentTag>>()
-        .unwrap()
-        .clone();
-    let exchange_count = res
-        .extensions()
-        .get::<ByteCount<ExchangeTag>>()
-        .unwrap()
-        .clone();
-    assert_eq!(res.bytes().await.unwrap().as_ref(), plaintext.as_slice());
-    assert_eq!(content_count.load(), wire_len);
-    assert_eq!(exchange_count.load(), wire_len);
-    assert_eq!(client_count.load(), plain_len);
-
-    // Range requests still negotiate identity encoding with Content and Exchange layers attached.
-    let range_server = server::http(move |req| async move {
-        assert_eq!(req.headers()[http::header::ACCEPT_ENCODING], "identity");
-        http::Response::new(Body::from("abcd"))
-    });
-    let range_res = client
-        .get(format!("http://{}/range", range_server.addr()))
-        .header(http::header::RANGE, "bytes=0-3")
-        .send()
-        .await
-        .unwrap();
-    assert_eq!(range_res.text().await.unwrap(), "abcd");
-
-    // Truncated gzip response keeps the encoded byte counts read before disconnect.
-    let truncated_prefix = wire[..wire.len() / 2].to_vec();
-    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let addr = listener.local_addr().unwrap();
-    tokio::spawn(async move {
-        let (mut socket, _) = listener.accept().await.unwrap();
-        let mut buf = [0u8; 1024];
-        let _ = socket.read(&mut buf).await;
-        let head = format!(
-            "HTTP/1.1 200 OK\r\nContent-Encoding: gzip\r\nContent-Length: {wire_len}\r\nConnection: close\r\n\r\n"
-        );
-        socket.write_all(head.as_bytes()).await.unwrap();
-        socket.write_all(&truncated_prefix).await.unwrap();
-        let _ = socket.shutdown().await;
-    });
-
-    let res = client
-        .get(format!("http://{addr}/truncated"))
-        .send()
-        .await
-        .unwrap();
-    let content_count = res
-        .extensions()
-        .get::<ByteCount<ContentTag>>()
-        .unwrap()
-        .clone();
-    let exchange_count = res
-        .extensions()
-        .get::<ByteCount<ExchangeTag>>()
-        .unwrap()
-        .clone();
-    let err = res.bytes().await.unwrap_err();
-    assert!(err.is_decode(), "expected decode error, got {err:?}");
-    assert!(
-        err.source().is_some_and(|src| !src.is::<wreq::Error>()),
-        "expected single wreq::Error wrapper, got {err:?}"
-    );
-    let seen = content_count.load();
-    assert!(
-        seen > 0 && seen < wire_len,
-        "unexpected count {seen} of {wire_len}"
-    );
-    assert_eq!(exchange_count.load(), seen);
-
-    // Corrupt gzip payload retains pulled encoded bytes.
-    let corrupt_server = server::http(move |_req| async move {
-        let corrupt = b"not-a-valid-gzip-stream";
-        http::Response::builder()
-            .header(http::header::CONTENT_ENCODING, "gzip")
-            .header(http::header::CONTENT_LENGTH, corrupt.len())
-            .body(Body::from(corrupt.as_slice()))
-            .unwrap()
-    });
-    let res = client
-        .get(format!("http://{}", corrupt_server.addr()))
-        .send()
-        .await
-        .unwrap();
-    let content_count = res
-        .extensions()
-        .get::<ByteCount<ContentTag>>()
-        .unwrap()
-        .clone();
-    let exchange_count = res
-        .extensions()
-        .get::<ByteCount<ExchangeTag>>()
-        .unwrap()
-        .clone();
-    let err = res.bytes().await.unwrap_err();
-    assert!(err.is_decode(), "expected decode error, got {err:?}");
-    assert!(content_count.load() > 0);
-    assert_eq!(exchange_count.load(), content_count.load());
-
-    // Dropping a streaming response early retains the encoded bytes already pulled.
-    let large_plain: Vec<u8> = (0..131_072u32)
-        .flat_map(|n| n.wrapping_mul(2_654_435_761).to_le_bytes())
-        .collect();
-    let large_wire = gzip_compress(&large_plain);
-    let split = large_wire.len() / 2;
-    let first_half = large_wire[..split].to_vec();
-    let second_half = large_wire[split..].to_vec();
-    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let addr = listener.local_addr().unwrap();
-    let (gate_tx, gate_rx) = tokio::sync::oneshot::channel::<()>();
-    tokio::spawn(async move {
-        let (mut socket, _) = listener.accept().await.unwrap();
-        let mut buf = [0u8; 1024];
-        let _ = socket.read(&mut buf).await;
-        let head = format!(
-            "HTTP/1.1 200 OK\r\nContent-Encoding: gzip\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
-            first_half.len() + second_half.len()
-        );
-        socket.write_all(head.as_bytes()).await.unwrap();
-        socket.write_all(&first_half).await.unwrap();
-        let _ = socket.flush().await;
-        let _ = gate_rx.await;
-        let _ = socket.write_all(&second_half).await;
-    });
-
-    let mut res = client
-        .get(format!("http://{addr}/early-drop"))
-        .send()
-        .await
-        .unwrap();
-    let content_count = res
-        .extensions()
-        .get::<ByteCount<ContentTag>>()
-        .unwrap()
-        .clone();
-    let exchange_count = res
-        .extensions()
-        .get::<ByteCount<ExchangeTag>>()
-        .unwrap()
-        .clone();
-    let first_frame = res.frame().await.expect("expected decoded frame").unwrap();
-    assert!(!first_frame.data_ref().unwrap().is_empty());
-    let seen = content_count.load();
-    assert!(seen > 0);
-    drop(res);
-    let _ = gate_tx.send(());
-    assert!(content_count.load() >= seen);
-    assert_eq!(exchange_count.load(), content_count.load());
-}
-
-#[cfg(feature = "brotli")]
-#[tokio::test]
-async fn content_and_exchange_layers_count_compressed_brotli_payload() {
-    use std::io::Write;
-
-    let plaintext = b"compressible-wreq-brotli-".repeat(2048);
-    let mut wire = Vec::new();
-    {
-        let mut encoder = brotli::CompressorWriter::new(&mut wire, 4096, 5, 22);
-        encoder.write_all(&plaintext).unwrap();
     }
-    assert_encoded_vs_decoded_count("br", plaintext, wire).await;
-}
 
-#[cfg(feature = "zstd")]
-#[tokio::test]
-async fn content_and_exchange_layers_count_compressed_zstd_payload() {
-    let plaintext = b"compressible-wreq-zstd-".repeat(2048);
-    let wire = zstd::stream::encode_all(plaintext.as_slice(), 3).unwrap();
-    assert_encoded_vs_decoded_count("zstd", plaintext, wire).await;
+    #[cfg(feature = "gzip")]
+    #[tokio::test]
+    async fn dropping_a_gzip_body_keeps_partial_counts() {
+        use futures_util::StreamExt;
+
+        let plaintext = b"compressible-wreq-payload-".repeat(2048);
+        let wire = gzip(&plaintext);
+        let wire_len = wire.len();
+        let prefix = Bytes::copy_from_slice(&wire[..wire_len / 2]);
+        let server = server::http(move |_| {
+            let first = Ok::<_, Infallible>(Frame::data(prefix.clone()));
+            async move {
+                // Leave the second half pending until the client drops the body.
+                let frames = stream::iter([first]).chain(stream::pending());
+                http::Response::builder()
+                    .header(CONTENT_ENCODING, "gzip")
+                    .header(CONTENT_LENGTH, wire_len)
+                    .body(Body::wrap(StreamBody::new(frames)))
+                    .unwrap()
+            }
+        });
+        let mut res = counting_client()
+            .timeout(Duration::from_secs(5))
+            .build()
+            .unwrap()
+            .get(format!("http://{}", server.addr()))
+            .send()
+            .await
+            .unwrap();
+        let content = count::<ContentTag>(&res);
+        let exchange = count::<ExchangeTag>(&res);
+        let frame = res.frame().await.unwrap().unwrap();
+        assert!(!frame.data_ref().unwrap().is_empty());
+        let seen = content.load();
+        assert!(seen > 0 && seen < wire_len as u64);
+        drop(res);
+        assert_eq!(content.load(), seen);
+        assert_eq!(exchange.load(), seen);
+    }
 }
 
 #[derive(Clone, Default)]
@@ -834,38 +665,28 @@ struct HopTracker {
 #[derive(Clone)]
 struct LastHop {
     path: String,
-    attempt: Option<String>,
+    status: http::StatusCode,
 }
 
 #[tokio::test]
-async fn content_and_exchange_layers_differ_across_redirect_and_retry() {
-    let attempts = Arc::new(AtomicUsize::new(0));
-    let server_attempts = attempts.clone();
+async fn exchange_runs_once_per_redirect_hop_and_observes_the_final_retry_response() {
+    let requests = Arc::new(AtomicUsize::new(0));
+    let server_requests = requests.clone();
     let server = server::http(move |req| {
-        let server_attempts = server_attempts.clone();
+        let request = server_requests.fetch_add(1, Ordering::Relaxed);
         async move {
-            match req.uri().path() {
-                "/start" => http::Response::builder()
+            match (req.uri().path(), request) {
+                ("/start", 0) => http::Response::builder()
                     .status(http::StatusCode::FOUND)
                     .header(http::header::LOCATION, "/final")
                     .body(Body::from("redirect-body"))
                     .unwrap(),
-                "/final" => http::Response::new(Body::from("final-ok")),
-                "/retry" => {
-                    let n = server_attempts.fetch_add(1, Ordering::Relaxed) + 1;
-                    let status = if n == 1 {
-                        http::StatusCode::SERVICE_UNAVAILABLE
-                    } else {
-                        http::StatusCode::OK
-                    };
-                    let payload = if n == 1 { "busy" } else { "recovered" };
-                    http::Response::builder()
-                        .status(status)
-                        .header("x-attempt", n.to_string())
-                        .body(Body::from(payload))
-                        .unwrap()
-                }
-                other => panic!("unexpected path {other}"),
+                ("/final", 1) => http::Response::builder()
+                    .status(http::StatusCode::SERVICE_UNAVAILABLE)
+                    .body(Body::from("busy"))
+                    .unwrap(),
+                ("/final", 2) => http::Response::new(Body::from("recovered")),
+                other => panic!("unexpected request {other:?}"),
             }
         }
     });
@@ -889,20 +710,14 @@ async fn content_and_exchange_layers_differ_across_redirect_and_retry() {
                 let inner = inner.clone();
                 async move {
                     let path = req.uri().path().to_owned();
-                    let tracker = req.extensions().get::<HopTracker>().cloned();
-                    if let Some(ref tracker) = tracker {
-                        tracker.hops.lock().unwrap().push(path.clone());
-                    }
+                    let tracker = req.extensions().get::<HopTracker>().unwrap().clone();
+                    tracker.hops.lock().unwrap().push(path.clone());
                     let mut res = inner.oneshot(req).await?;
-                    let attempt = res
-                        .headers()
-                        .get("x-attempt")
-                        .and_then(|v| v.to_str().ok())
-                        .map(str::to_owned);
-                    res.extensions_mut().insert(LastHop { path, attempt });
-                    let total =
-                        tracker.map_or_else(|| Arc::new(AtomicU64::new(0)), |t| t.total_bytes);
-                    Ok::<_, tower::BoxError>(res.map(|body| CountingBody::new(body, total)))
+                    let status = res.status();
+                    res.extensions_mut().insert(LastHop { path, status });
+                    Ok::<_, tower::BoxError>(
+                        res.map(|body| CountingBody::new(body, tracker.total_bytes)),
+                    )
                 }
             })
         },
@@ -926,112 +741,48 @@ async fn content_and_exchange_layers_differ_across_redirect_and_retry() {
         .build()
         .unwrap();
 
-    // Redirect: Content runs once while Exchange runs per hop; shared request extension flows
-    // across hops; unconsumed 302 body counts 0 bytes; final extensions reflect the final hop.
-    let redirect_tracker = HopTracker::default();
+    let tracker = HopTracker::default();
     let mut req = client
         .get(format!("http://{}/start", server.addr()))
         .build()
         .unwrap();
-    req.extensions_mut().insert(redirect_tracker.clone());
+    req.extensions_mut().insert(tracker.clone());
     let res = client.execute(req).await.unwrap();
-    let last = res.extensions().get::<LastHop>().unwrap().clone();
-    let content_count = res
-        .extensions()
-        .get::<ByteCount<ContentTag>>()
-        .unwrap()
-        .clone();
-    let exchange_count = res
-        .extensions()
-        .get::<ByteCount<ExchangeTag>>()
-        .unwrap()
-        .clone();
-    assert_eq!(res.bytes().await.unwrap().as_ref(), b"final-ok");
+    assert_eq!(res.status(), http::StatusCode::OK);
+    assert_eq!(requests.load(Ordering::Relaxed), 3);
     assert_eq!(content_calls.load(Ordering::Relaxed), 1);
-    assert_eq!(
-        *redirect_tracker.hops.lock().unwrap(),
-        vec!["/start", "/final"]
-    );
+    assert_eq!(*tracker.hops.lock().unwrap(), ["/start", "/final"]);
+    let last = res.extensions().get::<LastHop>().unwrap();
     assert_eq!(last.path, "/final");
-    assert_eq!(content_count.load(), 8);
-    assert_eq!(exchange_count.load(), 8);
-    assert_eq!(redirect_tracker.total_bytes.load(Ordering::Acquire), 8);
-
-    // Retry: Content runs once while Exchange runs per retry attempt; shared request extension is
-    // cloned across retry attempts; final extensions reflect the succeeding attempt.
-    let retry_tracker = HopTracker::default();
-    let mut req = client
-        .get(format!("http://{}/retry", server.addr()))
-        .build()
-        .unwrap();
-    req.extensions_mut().insert(retry_tracker.clone());
-    let res = client.execute(req).await.unwrap();
-    let last = res.extensions().get::<LastHop>().unwrap().clone();
-    let content_count = res
-        .extensions()
-        .get::<ByteCount<ContentTag>>()
-        .unwrap()
-        .clone();
-    let exchange_count = res
-        .extensions()
-        .get::<ByteCount<ExchangeTag>>()
-        .unwrap()
-        .clone();
+    assert_eq!(last.status, http::StatusCode::OK);
+    let content_count = count::<ContentTag>(&res);
+    let exchange_count = count::<ExchangeTag>(&res);
     assert_eq!(res.bytes().await.unwrap().as_ref(), b"recovered");
-    assert_eq!(content_calls.load(Ordering::Relaxed), 2);
-    assert_eq!(
-        *retry_tracker.hops.lock().unwrap(),
-        vec!["/retry", "/retry"]
-    );
-    assert_eq!(last.attempt.as_deref(), Some("2"));
     assert_eq!(content_count.load(), 9);
     assert_eq!(exchange_count.load(), 9);
-    assert_eq!(retry_tracker.total_bytes.load(Ordering::Acquire), 9);
+    assert_eq!(tracker.total_bytes.load(Ordering::Acquire), 9);
+}
 
-    // Truncated plain response read directly inside a Client layer reports a decode error
-    // without misclassifying as a request error or double-wrapping wreq::Error.
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let addr = listener.local_addr().unwrap();
-    tokio::spawn(async move {
-        use tokio::io::{AsyncReadExt, AsyncWriteExt};
-        let (mut socket, _) = listener.accept().await.unwrap();
-        let mut buf = [0u8; 256];
-        let _ = socket.read(&mut buf).await;
-        socket
-            .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 32\r\nConnection: close\r\n\r\nhalf")
-            .await
-            .unwrap();
-        let _ = socket.shutdown().await;
-    });
-
-    let inspect_layer = layer_fn(
-        |inner: tower::util::BoxCloneSyncService<
-            http::Request<Body>,
-            http::Response<Body>,
-            tower::BoxError,
-        >| {
-            service_fn(move |req: http::Request<Body>| {
-                let inner = inner.clone();
-                async move {
-                    let mut res = inner.oneshot(req).await?;
-                    let err = res.body_mut().collect().await.unwrap_err();
-                    assert!(err.is_decode() && !err.is_request(), "unexpected {err:?}");
-                    Err::<http::Response<Body>, tower::BoxError>(err.into())
-                }
-            })
-        },
-    );
-    let inspect_client = Client::builder()
+#[tokio::test]
+async fn client_layer_reading_a_truncated_response_preserves_the_decode_error() {
+    let server = truncated_server("Content-Length: 32", b"half");
+    let inspect_layer =
+        tower::ServiceBuilder::new().and_then(|mut res: http::Response<Body>| async move {
+            let err = res.body_mut().collect().await.unwrap_err();
+            assert!(err.is_decode() && !err.is_request(), "{err:?}");
+            Err::<http::Response<Body>, tower::BoxError>(err.into())
+        });
+    let client = Client::builder()
         .layer(Layer::Exchange(counting_layer::<ExchangeTag>()))
         .layer(Layer::Client(inspect_layer))
         .no_proxy()
         .build()
         .unwrap();
-    let err = inspect_client
-        .get(format!("http://{addr}/truncated-plain"))
+    let err = client
+        .get(format!("http://{}", server.addr()))
         .send()
         .await
         .unwrap_err();
-    assert!(err.is_decode() && !err.is_request(), "unexpected {err:?}");
+    assert!(err.is_decode() && !err.is_request(), "{err:?}");
     assert!(err.source().is_some_and(|src| !src.is::<wreq::Error>()));
 }

@@ -6,48 +6,87 @@ use std::sync::{
 };
 
 use support::server;
-use wreq::Client;
+use wreq::{Client, StatusCode, retry::Policy};
 
-#[tokio::test]
-async fn retries_apply_in_scope() {
-    let _ = pretty_env_logger::try_init();
-
-    let cnt = Arc::new(AtomicUsize::new(0));
-    let server = server::http(move |_req| {
-        let cnt = cnt.clone();
-        async move {
-            if cnt.fetch_add(1, Ordering::Relaxed) == 0 {
-                // first req is bad
-                http::Response::builder()
-                    .status(http::StatusCode::SERVICE_UNAVAILABLE)
-                    .body(Default::default())
-                    .unwrap()
-            } else {
-                http::Response::default()
-            }
-        }
-    });
-
-    let scope = server.addr().ip().to_string();
-    let policy = wreq::retry::Policy::for_host(scope).classify_fn(|req_rep| {
-        if req_rep.status() == Some(http::StatusCode::SERVICE_UNAVAILABLE) {
+fn retry_503_for_host(host: String) -> Policy {
+    Policy::for_host(host).classify_fn(|req_rep| {
+        if req_rep.status() == Some(StatusCode::SERVICE_UNAVAILABLE) {
             req_rep.retryable()
         } else {
             req_rep.success()
         }
+    })
+}
+
+#[tokio::test]
+async fn retries_apply_only_to_hosts_in_scope() {
+    let requests = Arc::new(AtomicUsize::new(0));
+    let count = requests.clone();
+    let server = server::http(move |_| {
+        let status = match count.fetch_add(1, Ordering::Relaxed) {
+            0 => StatusCode::SERVICE_UNAVAILABLE,
+            _ => StatusCode::OK,
+        };
+        async move {
+            http::Response::builder()
+                .status(status)
+                .body(Default::default())
+                .unwrap()
+        }
     });
 
-    let url = format!("http://{}", server.addr());
-    let resp = Client::builder()
-        .retry(policy)
+    for (scope, expected_status, expected_requests) in [
+        (server.addr().ip().to_string(), StatusCode::OK, 2),
+        ("other.test".to_owned(), StatusCode::SERVICE_UNAVAILABLE, 1),
+    ] {
+        requests.store(0, Ordering::Relaxed);
+        let response = Client::builder()
+            .retry(retry_503_for_host(scope))
+            .no_proxy()
+            .build()
+            .unwrap()
+            .get(format!("http://{}", server.addr()))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), expected_status);
+        assert_eq!(requests.load(Ordering::Relaxed), expected_requests);
+    }
+}
+
+#[tokio::test]
+async fn exchange_generated_503_does_not_retry_the_post() {
+    use tower::util::MapResponseLayer;
+    use wreq::{Body, Layer};
+
+    let posts = Arc::new(AtomicUsize::new(0));
+    let count = posts.clone();
+    let server = server::http(move |request| {
+        assert_eq!(request.method(), http::Method::POST);
+        count.fetch_add(1, Ordering::Relaxed);
+        async { http::Response::default() }
+    });
+    let client = Client::builder()
+        .retry(retry_503_for_host(server.addr().ip().to_string()))
+        .layer(Layer::Exchange(MapResponseLayer::new(
+            |mut response: http::Response<Body>| {
+                assert_eq!(response.status(), StatusCode::OK);
+                *response.status_mut() = StatusCode::SERVICE_UNAVAILABLE;
+                response
+            },
+        )))
+        .no_proxy()
         .build()
-        .unwrap()
-        .get(url)
+        .unwrap();
+
+    let response = client
+        .post(format!("http://{}/operation", server.addr()))
+        .body("payload")
         .send()
         .await
         .unwrap();
-
-    assert_eq!(resp.status(), 200);
+    assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(posts.load(Ordering::Relaxed), 1);
 }
 
 // NOTE: using the default "current_thread" runtime here would cause the test to
@@ -118,7 +157,7 @@ async fn highly_concurrent_requests_to_slow_http2_server_with_low_max_concurrent
 
 #[cfg(feature = "http2")]
 mod protocol_nacks {
-    use std::{error::Error as _, fmt, net::SocketAddr};
+    use std::{error::Error as _, iter, net::SocketAddr};
 
     use tower::{BoxError, ServiceExt, layer::layer_fn, service_fn, util::BoxCloneSyncService};
     use wreq::{Body, Layer};
@@ -126,36 +165,6 @@ mod protocol_nacks {
     use super::*;
 
     type Service = BoxCloneSyncService<http::Request<Body>, http::Response<Body>, BoxError>;
-
-    #[derive(Debug)]
-    struct ContextError(BoxError);
-
-    #[derive(Clone, Copy, Debug)]
-    enum Wrapper {
-        Context,
-        Io,
-    }
-
-    impl Wrapper {
-        fn wrap(self, error: BoxError) -> BoxError {
-            match self {
-                Self::Context => Box::new(ContextError(error)),
-                Self::Io => Box::new(std::io::Error::other(error)),
-            }
-        }
-    }
-
-    impl fmt::Display for ContextError {
-        fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-            f.write_str("middleware operation failed")
-        }
-    }
-
-    impl std::error::Error for ContextError {
-        fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
-            Some(self.0.as_ref())
-        }
-    }
 
     async fn http2_server(
         respond: impl Fn(http::Request<http2::RecvStream>) -> Option<http::Response<()>>
@@ -201,12 +210,14 @@ mod protocol_nacks {
 
     #[tokio::test]
     async fn protocol_retries_respect_the_request_limit() {
-        use wreq::retry::Policy;
-
         for (policy, attempts) in [
             (Policy::default(), 3),
             (Policy::default().max_retries_per_request(1), 2),
             (Policy::never(), 1),
+            (
+                Policy::default().classify_fn(|req_rep| req_rep.success()),
+                1,
+            ),
         ] {
             let (addr, requests, server) = refusing_server(usize::MAX).await;
             let error = Client::builder()
@@ -225,38 +236,49 @@ mod protocol_nacks {
         }
     }
 
-    async fn auxiliary_nack(client: &Client, addr: SocketAddr, raw_http2: bool) -> BoxError {
-        let url = format!("http://{addr}/auxiliary");
-        if raw_http2 {
-            let socket = tokio::net::TcpStream::connect(addr).await.unwrap();
-            let (sender, connection) = http2::client::handshake(socket).await.unwrap();
-            let task = tokio::spawn(connection);
-            let mut sender = sender.ready().await.unwrap();
-            let request = http::Request::builder().uri(url).body(()).unwrap();
-            let (response, _) = sender.send_request(request, true).unwrap();
-            let error = response.await.unwrap_err();
-            assert!(error.is_remote() && error.is_reset());
-            assert_eq!(error.reason(), Some(http2::Reason::REFUSED_STREAM));
-            task.abort();
-            error.into()
-        } else {
-            let error = client.get(url).send().await.unwrap_err();
-            assert!(error.is_request());
-            error.into()
-        }
-    }
-
     #[tokio::test]
-    async fn current_exchange_nacks_retry_through_error_wrappers() {
-        for wrapper in [None, Some(Wrapper::Context), Some(Wrapper::Io)] {
-            let (addr, requests, server) = refusing_server(1).await;
+    async fn nack_after_successful_post_retries_only_the_refused_request() {
+        for redirect in [false, true] {
+            let posts = Arc::new(AtomicUsize::new(0));
+            let gets = Arc::new(AtomicUsize::new(0));
+            let post_count = posts.clone();
+            let get_count = gets.clone();
+            let (addr, server) = http2_server(move |request| {
+                assert_eq!(request.uri().path(), "/operation");
+                match *request.method() {
+                    http::Method::POST => {
+                        post_count.fetch_add(1, Ordering::Relaxed);
+                        let response = if redirect {
+                            http::Response::builder()
+                                .status(http::StatusCode::SEE_OTHER)
+                                .header(http::header::LOCATION, "/operation")
+                                .body(())
+                                .unwrap()
+                        } else {
+                            http::Response::default()
+                        };
+                        Some(response)
+                    }
+                    http::Method::GET => (get_count.fetch_add(1, Ordering::Relaxed) > 0)
+                        .then(http::Response::default),
+                    _ => panic!("unexpected method {}", request.method()),
+                }
+            })
+            .await;
             let builder = Client::builder().http2_only().no_proxy();
-            let builder = if let Some(wrapper) = wrapper {
-                builder.layer(Layer::Exchange(layer_fn(move |inner: Service| {
-                    inner.map_err(move |error| wrapper.wrap(error))
-                })))
+            let builder = if redirect {
+                builder.redirect(wreq::redirect::Policy::default())
             } else {
-                builder
+                builder.layer(Layer::Exchange(layer_fn(|inner: Service| {
+                    service_fn(move |request: http::Request<Body>| {
+                        let inner = inner.clone();
+                        async move {
+                            let get = http::Request::get(request.uri()).body(Body::default())?;
+                            inner.clone().oneshot(request).await?;
+                            inner.oneshot(get).await
+                        }
+                    })
+                })))
             };
             let response = builder
                 .build()
@@ -267,83 +289,102 @@ mod protocol_nacks {
                 .await
                 .unwrap();
             assert_eq!(response.status(), http::StatusCode::OK);
-            assert_eq!(requests.load(Ordering::Relaxed), 2, "wrapper={wrapper:?}");
+            assert_eq!(posts.load(Ordering::Relaxed), 1, "redirect={redirect}");
+            assert_eq!(gets.load(Ordering::Relaxed), 2, "redirect={redirect}");
             server.abort();
         }
     }
 
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn auxiliary_nacks_do_not_retry_completed_posts() {
-        let (auxiliary_addr, _, auxiliary_server) = refusing_server(usize::MAX).await;
+    #[tokio::test]
+    async fn protocol_retry_recovers_before_exchange_maps_errors() {
+        let (addr, requests, server) = refusing_server(1).await;
+        let response = Client::builder()
+            .http2_only()
+            .no_proxy()
+            .layer(Layer::Exchange(layer_fn(|inner: Service| {
+                inner.map_err(|_| BoxError::from("exchange replaced the transport error"))
+            })))
+            .build()
+            .unwrap()
+            .post(format!("http://{addr}/operation"))
+            .body("payload")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), http::StatusCode::OK);
+        assert_eq!(requests.load(Ordering::Relaxed), 2);
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn auxiliary_nacks_from_exchange_or_redirect_policy_do_not_retry_completed_posts() {
+        let (addr, auxiliary_requests, auxiliary_server) = refusing_server(usize::MAX).await;
         let auxiliary = Client::builder()
             .http2_only()
             .no_proxy()
-            .retry(wreq::retry::Policy::never())
+            .retry(Policy::never())
             .build()
             .unwrap();
 
-        for (raw_http2, wrapper) in [
-            (false, Wrapper::Context),
-            (false, Wrapper::Io),
-            (true, Wrapper::Context),
-        ] {
-            for redirect in [false, true] {
-                let posts = Arc::new(AtomicUsize::new(0));
-                let count = posts.clone();
-                let server = server::http(move |request| {
-                    assert_eq!(request.method(), http::Method::POST);
-                    count.fetch_add(1, Ordering::Relaxed);
-                    async move {
-                        http::Response::builder()
-                            .status(if redirect { 303 } else { 200 })
-                            .header(http::header::LOCATION, "/completed")
-                            .body(Body::from(""))
-                            .unwrap()
-                    }
-                });
-                let builder = Client::builder().no_proxy();
-                let builder = if redirect {
-                    let auxiliary = auxiliary.clone();
-                    builder.redirect(wreq::redirect::Policy::custom(move |attempt| {
-                        let auxiliary = auxiliary.clone();
-                        attempt.pending(move |attempt| async move {
-                            let error = auxiliary_nack(&auxiliary, auxiliary_addr, raw_http2).await;
-                            attempt.error(wrapper.wrap(error))
-                        })
-                    }))
+        for redirect in [false, true] {
+            let posts = Arc::new(AtomicUsize::new(0));
+            let count = posts.clone();
+            let server = server::http(move |request| {
+                assert_eq!(request.method(), http::Method::POST);
+                count.fetch_add(1, Ordering::Relaxed);
+                async move {
+                    http::Response::builder()
+                        .status(if redirect { 303 } else { 200 })
+                        .header(http::header::LOCATION, "/completed")
+                        .body(Body::default())
+                        .unwrap()
+                }
+            });
+            let policy = Policy::for_host(server.addr().ip().to_string()).classify_fn(|req_rep| {
+                if req_rep.error().is_some() {
+                    req_rep.retryable()
                 } else {
-                    let auxiliary = auxiliary.clone();
-                    builder.layer(Layer::Exchange(layer_fn(move |inner: Service| {
-                        let auxiliary = auxiliary.clone();
-                        service_fn(move |request| {
-                            let inner = inner.clone();
-                            let auxiliary = auxiliary.clone();
-                            async move {
-                                let response = inner.oneshot(request).await?;
-                                drop(response);
-                                let error =
-                                    auxiliary_nack(&auxiliary, auxiliary_addr, raw_http2).await;
-                                Err::<http::Response<Body>, BoxError>(wrapper.wrap(error))
-                            }
-                        })
-                    })))
-                };
-                let error = builder
-                    .build()
-                    .unwrap()
-                    .post(format!("http://{}/operation", server.addr()))
-                    .body("payload")
-                    .send()
-                    .await
-                    .unwrap_err();
-                assert!(error.source().is_some());
-                assert_eq!(
-                    posts.load(Ordering::Relaxed),
-                    1,
-                    "raw_http2={raw_http2}, wrapper={wrapper:?}, redirect={redirect}"
-                );
-            }
+                    req_rep.success()
+                }
+            });
+            let builder = Client::builder().retry(policy).no_proxy();
+            let auxiliary = auxiliary.clone();
+            let nack = move || {
+                let request = auxiliary.get(format!("http://{addr}/auxiliary")).send();
+                async move {
+                    let error = request.await.unwrap_err();
+                    assert!(error.is_request());
+                    std::io::Error::other(error)
+                }
+            };
+            let builder = if redirect {
+                builder.redirect(wreq::redirect::Policy::custom(move |attempt| {
+                    let error = nack();
+                    attempt.pending(move |attempt| async move { attempt.error(error.await) })
+                }))
+            } else {
+                builder.layer(Layer::Exchange(tower::ServiceBuilder::new().and_then(
+                    move |_| {
+                        let error = nack();
+                        async move { Err::<http::Response<Body>, BoxError>(error.await.into()) }
+                    },
+                )))
+            };
+            let error = builder
+                .build()
+                .unwrap()
+                .post(format!("http://{}/operation", server.addr()))
+                .body("payload")
+                .send()
+                .await
+                .unwrap_err();
+            let nack = iter::successors(error.source(), |&cause| cause.source())
+                .find_map(|cause| cause.downcast_ref::<http2::Error>())
+                .expect("the auxiliary request's HTTP/2 error");
+            assert_eq!(nack.reason(), Some(http2::Reason::REFUSED_STREAM));
+            assert_eq!(posts.load(Ordering::Relaxed), 1, "redirect={redirect}");
         }
+        assert_eq!(auxiliary_requests.load(Ordering::Relaxed), 2);
         auxiliary_server.abort();
     }
 }

@@ -6,7 +6,7 @@ use std::{
 
 use pretty_env_logger::env_logger;
 use support::{
-    layer::{DelayLayer, counting_layer, delay_body_layer},
+    layer::{DelayLayer, counting_client},
     server,
 };
 use wreq::{Client, Layer};
@@ -23,17 +23,14 @@ async fn client_timeout() {
         }
     });
 
-    let client = Client::builder()
-        .timeout(Duration::from_millis(100))
-        .no_proxy()
-        .build()
-        .unwrap();
-
     let url = format!("http://{}/slow", server.addr());
-    let err = client.get(&url).send().await.unwrap_err();
+    for builder in [Client::builder().no_proxy(), counting_client()] {
+        let client = builder.timeout(Duration::from_millis(100)).build().unwrap();
+        let err = client.get(&url).send().await.unwrap_err();
 
-    assert!(err.is_timeout());
-    assert_eq!(err.uri().map(|u| u.to_string()), Some(url));
+        assert!(err.is_request() && err.is_timeout(), "{err:?}");
+        assert_eq!(err.uri().unwrap(), url.as_str());
+    }
 }
 
 #[tokio::test]
@@ -344,55 +341,38 @@ async fn response_body_timeout_forwards_size_hint() {
 }
 
 #[tokio::test]
-async fn timeout_classification_preserved_with_body_wrapping_layers() {
-    struct ClientTag;
-    struct ContentTag;
-    struct ExchangeTag;
+async fn read_timeout_applies_to_layer_response_bodies() {
+    use futures_util::StreamExt;
+    use http_body_util::{BodyStream, StreamBody};
+    use tower::util::MapResponseLayer;
 
     let _ = env_logger::try_init();
 
-    // Body read timeout triggered via DelayBodyLayer at Client, Content, and Exchange stages.
-    let server = server::http(move |_req| async { http::Response::new(b"Hello".to_vec().into()) });
+    let server = server::http(|_| async { http::Response::new("Hello".into()) });
     let url = format!("http://{}/slow", server.addr());
-
-    for stage in ["client", "content", "exchange"] {
-        let mut builder = Client::builder()
-            .layer(Layer::Client(counting_layer::<ClientTag>()))
-            .layer(Layer::Content(counting_layer::<ContentTag>()))
-            .layer(Layer::Exchange(counting_layer::<ExchangeTag>()))
+    let delay = MapResponseLayer::new(|res: http::Response<wreq::Body>| {
+        res.map(|body| {
+            StreamBody::new(BodyStream::new(body).then(|frame| async move {
+                tokio::time::sleep(Duration::from_millis(300)).await;
+                frame
+            }))
+        })
+    });
+    for (stage, layer) in [
+        ("client", Layer::Client(delay.clone())),
+        ("content", Layer::Content(delay.clone())),
+        ("exchange", Layer::Exchange(delay)),
+    ] {
+        let client = counting_client()
+            .layer(layer)
             .read_timeout(Duration::from_millis(100))
-            .no_proxy();
-        let delay = delay_body_layer(Duration::from_millis(300));
-        builder = match stage {
-            "client" => builder.layer(Layer::Client(delay)),
-            "content" => builder.layer(Layer::Content(delay)),
-            _ => builder.layer(Layer::Exchange(delay)),
-        };
-        let res = builder.build().unwrap().get(&url).send().await.unwrap();
+            .build()
+            .unwrap();
+        let res = client.get(&url).send().await.unwrap();
         let err = res.text().await.unwrap_err();
         assert!(
             err.is_body() && err.is_timeout(),
             "{stage}: expected body timeout, got {err:?}"
         );
     }
-
-    // Request header timeout with body-wrapping layers mounted at all stages.
-    let slow_head = server::http(move |_req| async {
-        tokio::time::sleep(Duration::from_millis(300)).await;
-        http::Response::default()
-    });
-    let client = Client::builder()
-        .layer(Layer::Client(counting_layer::<ClientTag>()))
-        .layer(Layer::Content(counting_layer::<ContentTag>()))
-        .layer(Layer::Exchange(counting_layer::<ExchangeTag>()))
-        .timeout(Duration::from_millis(100))
-        .no_proxy()
-        .build()
-        .unwrap();
-    let err = client
-        .get(format!("http://{}", slow_head.addr()))
-        .send()
-        .await
-        .unwrap_err();
-    assert!(err.is_timeout(), "expected request timeout, got {err:?}");
 }

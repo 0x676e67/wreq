@@ -50,7 +50,7 @@ cfg_select! {
 /// Concrete service stack used when no custom middleware is configured.
 pub(super) type ClientService = Timeout<
     ConfigService<
-        MaybeDecompression<Retry<RetryPolicy, FollowRedirect<HttpClient<Connector, Body>>>>,
+        MaybeDecompression<FollowRedirect<Retry<RetryPolicy, HttpClient<Connector, Body>>>>,
     >,
 >;
 
@@ -94,15 +94,11 @@ pub enum Layer<L> {
     /// Use this stage to inspect or count bytes with their original
     /// [content encoding](https://www.rfc-editor.org/rfc/rfc9110.html#section-8.4).
     Content(L),
-    /// Wraps a single HTTP request-response exchange inside retries and redirects, directly above
-    /// the protocol client.
+    /// Wraps the initial request and each redirect hop before transport retries.
     ///
-    /// Runs on every redirect hop and retry attempt with the raw wire payload. Request extensions
-    /// inserted outside retries and redirects are cloned onto each attempt, unconsumed `3xx` or
-    /// retried response bodies only account for bytes actually pulled via `poll_frame`, and the
-    /// returned [`Response`](crate::Response) carries extensions from the final exchange. Custom
-    /// error wrappers here should preserve [`std::error::Error::source`] so protocol retry
-    /// classification continues to recognize retryable errors.
+    /// Each call to the inner service retries its own request and returns the encoded response
+    /// body. The retry policy only sees responses and errors from the transport. The final
+    /// [`Response`](crate::Response) carries extensions from the final hop.
     Exchange(L),
 }
 
@@ -205,7 +201,7 @@ impl<S, P, C> Builder<S, P, C> {
         self.stage(|layers| &mut layers.content)
     }
 
-    /// Inserts middleware that wraps each transport attempt.
+    /// Inserts middleware that wraps each redirect hop and its transport retries.
     pub(super) fn with_exchange_layers(self) -> Builder<S, P, Stage<C>> {
         self.stage(|layers| &mut layers.exchange)
     }
