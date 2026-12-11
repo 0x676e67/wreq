@@ -125,9 +125,24 @@ impl<B> Policy<Req, Response<B>, BoxError> for RetryPolicy {
 /// Recognizes protocol rejections that guarantee no application processing.
 #[cfg(any(feature = "http2", feature = "http3"))]
 fn is_retryable_error(err: &(dyn StdError + 'static)) -> bool {
+    let Some(err) = err.downcast_ref::<crate::client::error::Error>() else {
+        return false;
+    };
+
+    #[cfg(feature = "http3")]
+    if err.is_proxy_connect() {
+        use netty::proxy::masque::MasqueError;
+
+        // A rejected CONNECT-UDP stream never carried the origin request.
+        return std::iter::successors(err.source(), |&source| source.source())
+            .find_map(|cause| cause.downcast_ref::<MasqueError>())
+            .is_some_and(
+                |cause| matches!(cause, MasqueError::Request(err) if err.is_h3_request_rejected()),
+            );
+    }
+
     let Some(transport) = err
-        .downcast_ref::<crate::client::error::Error>()
-        .and_then(StdError::source)
+        .source()
         .and_then(|source| source.downcast_ref::<netty::Error>())
     else {
         return false;
