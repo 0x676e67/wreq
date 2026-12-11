@@ -97,8 +97,8 @@ pub(super) fn builder<L>(layers: Layers<L>) -> Builder<L, Identity, Identity> {
 /// [`Exchange`](Self::Exchange) may also forward an authority-form URI such as `example.com:443`.
 /// In that form the transport infers HTTPS for port 443 and HTTP otherwise.
 /// With [`https_only`](crate::ClientBuilder::https_only) enabled, the destination must use HTTPS.
-/// To follow relative redirects, a [`Content`](Self::Content) layer must forward `CONNECT`
-/// with an absolute URI, such as `https://example.com/`.
+/// To follow redirects, a [`Content`](Self::Content) layer must forward `CONNECT` with an
+/// absolute HTTP or HTTPS URI, such as `https://example.com/`.
 #[derive(Debug, Clone)]
 #[non_exhaustive]
 #[must_use = "register this middleware with ClientBuilder::layer"]
