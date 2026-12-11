@@ -24,7 +24,7 @@ use super::layer::decoder::AcceptEncoding;
 use super::{
     Body, Client, IntoEmulation, Pending, Response,
     emulate::Emulation,
-    layer::{config::DefaultHeaders, timeout::TimeoutOptions},
+    layer::{config::DefaultHeaders, timeout::Timeouts},
     upgrade::Upgrade,
 };
 #[cfg(feature = "cookies")]
@@ -389,7 +389,7 @@ impl RequestBuilder {
     /// the timeout configured using `ClientBuilder::timeout()`.
     pub fn timeout(mut self, timeout: Duration) -> RequestBuilder {
         if let Ok(ref mut req) = self.request {
-            req.config_mut::<TimeoutOptions>()
+            req.config_mut::<Timeouts>()
                 .get_or_insert_default()
                 .total_timeout(timeout);
         }
@@ -403,7 +403,7 @@ impl RequestBuilder {
     /// overrides `ClientBuilder::read_timeout()`.
     pub fn read_timeout(mut self, timeout: Duration) -> RequestBuilder {
         if let Ok(ref mut req) = self.request {
-            req.config_mut::<TimeoutOptions>()
+            req.config_mut::<Timeouts>()
                 .get_or_insert_default()
                 .read_timeout(timeout);
         }

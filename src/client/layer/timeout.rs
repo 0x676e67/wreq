@@ -17,22 +17,22 @@ use crate::{
     rt::{DynRuntime, Timer as _},
 };
 
-/// Options for configuring timeouts.
+/// Request total and read timeouts.
 #[derive(Clone, Copy, Default)]
-pub struct TimeoutOptions {
+pub struct Timeouts {
     read_timeout: Option<Duration>,
     total_timeout: Option<Duration>,
 }
 
-impl TimeoutOptions {
-    /// Sets the read timeout for the options.
+impl Timeouts {
+    /// Sets the read timeout.
     #[inline]
     pub fn read_timeout(&mut self, read_timeout: Duration) -> &mut Self {
         self.read_timeout = Some(read_timeout);
         self
     }
 
-    /// Sets the total timeout for the options.
+    /// Sets the total timeout.
     #[inline]
     pub fn total_timeout(&mut self, total_timeout: Duration) -> &mut Self {
         self.total_timeout = Some(total_timeout);
@@ -40,22 +40,22 @@ impl TimeoutOptions {
     }
 }
 
-impl_request_config_value!(TimeoutOptions);
+impl_request_config_value!(Timeouts);
 
 /// [`Layer`] that applies a [`Timeout`] middleware to a service.
 // This layer allows you to set a total timeout and a read timeout for requests.
 #[derive(Clone)]
 pub struct TimeoutLayer {
     runtime: DynRuntime,
-    timeout: RequestConfig<TimeoutOptions>,
+    timeouts: RequestConfig<Timeouts>,
 }
 
 impl TimeoutLayer {
     /// Create a new [`TimeoutLayer`].
-    pub fn new(runtime: DynRuntime, options: TimeoutOptions) -> Self {
+    pub fn new(runtime: DynRuntime, timeouts: Timeouts) -> Self {
         TimeoutLayer {
             runtime,
-            timeout: RequestConfig::new(options),
+            timeouts: RequestConfig::new(timeouts),
         }
     }
 }
@@ -68,7 +68,7 @@ impl<S> Layer<S> for TimeoutLayer {
         Timeout {
             inner: service,
             runtime: self.runtime.clone(),
-            timeout: self.timeout,
+            timeouts: self.timeouts,
         }
     }
 }
@@ -78,7 +78,7 @@ impl<S> Layer<S> for TimeoutLayer {
 pub struct Timeout<T> {
     inner: T,
     runtime: DynRuntime,
-    timeout: RequestConfig<TimeoutOptions>,
+    timeouts: RequestConfig<Timeouts>,
 }
 
 impl<ReqBody, ResBody, S> Service<Request<ReqBody>> for Timeout<S>
@@ -96,7 +96,7 @@ where
 
     #[inline(always)]
     fn call(&mut self, req: Request<ReqBody>) -> Self::Future {
-        let (total_timeout, read_timeout) = fetch_timeout_options(&self.timeout, req.extensions());
+        let (total_timeout, read_timeout) = fetch_timeouts(&self.timeouts, req.extensions());
         ResponseFuture {
             fut: self.inner.call(req),
             runtime: self.runtime.clone(),
@@ -107,8 +107,8 @@ where
     }
 }
 
-fn fetch_timeout_options(
-    opts: &RequestConfig<TimeoutOptions>,
+fn fetch_timeouts(
+    opts: &RequestConfig<Timeouts>,
     extensions: &http::Extensions,
 ) -> (Option<Duration>, Option<Duration>) {
     match (opts.as_ref(), opts.fetch(extensions)) {
