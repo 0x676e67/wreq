@@ -76,6 +76,16 @@ pub(super) type BoxedClientLayer = BoxCloneSyncServiceLayer<
     BoxError,
 >;
 
+/// Converts a Tower middleware layer or staged [`Layer`] for [`ClientBuilder::layer`].
+///
+/// Bare Tower layers default to [`Layer::Client`]. Wrap a layer in [`Layer::Content`] or
+/// [`Layer::Exchange`] to insert it at an inner stage.
+///
+/// This trait is sealed and cannot be implemented outside `wreq`.
+///
+/// [`ClientBuilder::layer`]: crate::ClientBuilder::layer
+pub trait IntoLayer: sealed::IntoLayerSealed {}
+
 /// Starts building a service stack from the registered middleware.
 /// With no user layers, the transport and built-in layers keep their concrete types.
 pub(super) fn builder<L>(layers: Layers<L>) -> Builder<L, Identity, Identity> {
@@ -86,16 +96,6 @@ pub(super) fn builder<L>(layers: Layers<L>) -> Builder<L, Identity, Identity> {
     };
     Builder { stack }
 }
-
-/// Converts a Tower middleware layer or staged [`Layer`] for [`ClientBuilder::layer`].
-///
-/// Bare Tower layers default to [`Layer::Client`]. Wrap a layer in [`Layer::Content`] or
-/// [`Layer::Exchange`] to insert it at an inner stage.
-///
-/// This trait is sealed and cannot be implemented outside `wreq`.
-///
-/// [`ClientBuilder::layer`]: crate::ClientBuilder::layer
-pub trait IntoLayer: sealed::IntoLayerSealed {}
 
 /// Selects where Tower middleware runs during a client request.
 ///
