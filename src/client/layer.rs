@@ -62,9 +62,11 @@ pub(super) fn builder<L>(layers: &Layers<L>) -> Builder<'_, L, DispatchLayer> {
 /// [`ResponseBuilderExt::uri`](crate::ResponseBuilderExt::uri). Otherwise the response
 /// uses the URI passed to that layer.
 ///
-/// For non-`CONNECT` requests, forward an absolute HTTP or HTTPS URI with a host,
-/// such as `https://example.com/health`. When [`https_only`](crate::ClientBuilder::https_only)
-/// is enabled, the destination must use HTTPS.
+/// Forward an absolute HTTP or HTTPS URI with a host, including for `CONNECT` in
+/// [`Client`](Self::Client). For `CONNECT`, [`Content`](Self::Content) and
+/// [`Exchange`](Self::Exchange) may also forward an authority-form URI such as `example.com:443`.
+/// In that form the transport infers HTTPS for port 443 and HTTP otherwise.
+/// When [`https_only`](crate::ClientBuilder::https_only) is enabled, the destination must use HTTPS.
 #[derive(Debug, Clone)]
 #[non_exhaustive]
 pub enum Layer<L> {
