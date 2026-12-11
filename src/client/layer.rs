@@ -151,8 +151,8 @@ pub(super) struct Builder<L, Plain, Custom> {
 #[must_use = "apply the stage to an inner service to install its middleware"]
 struct Stage<L> {
     layers: Vec<L>,
-    /// A deeper user stage can short-circuit before the transport supplies a response URI.
-    has_inner_layers: bool,
+    /// Keep the forwarded URI as a fallback when a deeper stage can return its own response.
+    uri_fallback: bool,
 }
 
 /// Applies the enclosing layers to either the original service or the wrapped stage.
@@ -303,7 +303,7 @@ impl<L, Plain, Custom> Builder<L, Plain, Custom> {
             Either::Right((outer, mut layers)) => {
                 let stage = Stage {
                     layers: mem::take(select(&mut layers)),
-                    has_inner_layers: !layers.is_empty(),
+                    uri_fallback: !layers.is_empty(),
                 };
                 Either::Right((AtStage { stage, outer }, layers))
             }
@@ -383,7 +383,7 @@ where
 
     fn layer(&self, service: S) -> Self::Service {
         let service = service.map_response(|res: Response<B>| res.map(Body::wrap_incoming));
-        let service = if self.has_inner_layers {
+        let service = if self.uri_fallback {
             BoxedClientService::new(WithRequestUri(service))
         } else {
             BoxedClientService::new(service)
@@ -430,6 +430,7 @@ where
 {
     type Output = Result<Response<Body>, E>;
 
+    #[inline]
     fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
         let this = self.project();
         this.inner.poll(cx).map_ok(|mut res| {
