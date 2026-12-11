@@ -3,11 +3,14 @@ use std::{
     task::{Context, Poll, ready},
 };
 
-use http::{Request, Uri};
+use futures_util::future::BoxFuture;
+use http::Uri;
 use pin_project_lite::pin_project;
-use tower::util::{Either, Oneshot};
 
-use super::{Body, BoxedClientService, ClientService, Error, Response};
+use super::{Body, Error, Response};
+
+/// Waits for the service to become ready and completes one request.
+pub(super) type ClientFuture = BoxFuture<'static, Result<http::Response<Body>, tower::BoxError>>;
 
 pin_project! {
     /// [`Pending`] is a future representing the state of an HTTP request, which may be either
@@ -17,7 +20,7 @@ pin_project! {
     pub enum Pending {
         Request {
             uri: Option<Uri>,
-            fut: Pin<Box<Oneshot<Either<ClientService, BoxedClientService>, Request<Body>>>>,
+            fut: ClientFuture,
         },
         Error {
             error: Option<Error>,

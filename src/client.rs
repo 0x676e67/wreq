@@ -22,11 +22,7 @@ use std::{
 
 use bytes::Bytes;
 use http::header::{HeaderMap, HeaderValue, USER_AGENT};
-use tower::{
-    BoxError, Service,
-    retry::RetryLayer,
-    util::{BoxCloneSyncServiceLayer, Either, Oneshot},
-};
+use tower::{BoxError, Service, retry::RetryLayer, util::BoxCloneSyncServiceLayer};
 
 #[cfg(any(
     feature = "gzip",
@@ -38,9 +34,9 @@ use self::layer::decoder::{AcceptEncoding, DecompressionLayer};
 use self::{
     body::Body,
     emulate::IntoEmulation,
-    future::Pending,
+    future::{ClientFuture, Pending},
     layer::{
-        BoxedClientService, ClientService, Layer, Layers,
+        BoxedClientLayer, BoxedClientService, Layer, Layers,
         client::HttpClient,
         config::ConfigServiceLayer,
         redirect::FollowRedirectLayer,
@@ -92,7 +88,7 @@ use crate::{
 ///
 /// [`Rc`]: std::rc::Rc
 #[derive(Clone)]
-pub struct Client(Arc<Either<ClientService, BoxedClientService>>);
+pub struct Client(Arc<dyn Fn(http::Request<Body>) -> ClientFuture + Send + Sync>);
 
 /// A [`ClientBuilder`] can be used to create a [`Client`] with custom configuration.
 #[must_use]
@@ -151,7 +147,7 @@ struct Config {
     dns_resolver: Option<Arc<dyn Resolve>>,
     http_version_pref: HttpVersionPref,
     https_only: bool,
-    layers: Layers,
+    layers: Layers<BoxedClientLayer>,
     connector_layers: Vec<BoxedConnectorLayer>,
     tls_sni: bool,
     tls_info: bool,
@@ -360,7 +356,7 @@ impl Client {
         let req = http::Request::<Body>::from(request);
         Pending::Request {
             uri: Some(req.uri().clone()),
-            fut: Box::pin(Oneshot::new((*self.0).clone(), req)),
+            fut: (self.0)(req),
         }
     }
 }
@@ -418,7 +414,6 @@ impl ClientBuilder {
             config.proxies.push(ProxyMatcher::system());
         }
 
-        // Create base client service
         let service = {
             let resolver = {
                 let mut resolver: Arc<dyn Resolve> = match config.dns_resolver {
@@ -518,6 +513,7 @@ impl ClientBuilder {
 
             builder
                 .https_only(config.https_only)
+                .response_uri(!config.layers.is_empty())
                 .http1_options(config.http1_options)
                 .pool_timer(config.timer.clone())
                 .pool_idle_timeout(config.pool_idle_timeout)
@@ -526,7 +522,7 @@ impl ClientBuilder {
                 .build(connector)
         };
 
-        let client = layer::builder(service, config.layers)
+        let client = layer::builder(&config.layers)
             .layer(TimeoutLayer::new(config.timer, config.timeout_options))
             .with_client_layers()
             .layer(ConfigServiceLayer::new(
@@ -551,9 +547,9 @@ impl ClientBuilder {
             ))
             .with_exchange_layers()
             .layer(RetryLayer::new(RetryPolicy::new(config.retry_policy)))
-            .build();
+            .build(service);
 
-        Ok(Client(Arc::new(client)))
+        Ok(client)
     }
 
     // Higher-level options

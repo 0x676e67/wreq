@@ -20,47 +20,18 @@ pub mod timeout;
 use std::{
     mem,
     pin::Pin,
+    sync::Arc,
     task::{Context, Poll},
 };
 
 use bytes::Bytes;
+use futures_util::TryFutureExt;
 use http::{Request, Response, Uri};
 use pin_project_lite::pin_project;
-use tower::{
-    BoxError, Service, ServiceExt,
-    layer::util::{Identity, Stack},
-    retry::Retry,
-    util::{BoxCloneSyncService, Either},
-};
+use tower::{BoxError, Service, ServiceExt, layer::util::Stack, util::BoxCloneSyncService};
 
-use self::{
-    client::HttpClient, config::ConfigService, redirect::FollowRedirect, retry::RetryPolicy,
-    timeout::Timeout,
-};
-use crate::{Body, conn::connector::Connector, error, ext::RequestUri};
-
-cfg_select! {
-    any(
-        feature = "gzip",
-        feature = "zstd",
-        feature = "brotli",
-        feature = "deflate",
-    ) => {
-        /// Response decompression around an inner service.
-        type MaybeDecompression<T> = self::decoder::Decompression<T>;
-    }
-    _ => {
-        /// The inner service when response decompression is disabled.
-        type MaybeDecompression<T> = T;
-    }
-}
-
-/// Concrete service stack used when no custom middleware is configured.
-pub(super) type ClientService = Timeout<
-    ConfigService<
-        MaybeDecompression<FollowRedirect<Retry<RetryPolicy, HttpClient<Connector, Body>>>>,
-    >,
->;
+use super::Client;
+use crate::{Body, ext::RequestUri};
 
 /// Erased service with a uniform response body at custom middleware boundaries.
 pub(super) type BoxedClientService =
@@ -70,20 +41,23 @@ pub(super) type BoxedClientService =
 pub(super) type BoxedClientLayer =
     Box<dyn Fn(BoxedClientService, bool) -> BoxedClientService + Send + Sync>;
 
-/// Starts a concrete or custom middleware stack according to the registered stages.
-pub(super) fn builder<S>(service: S, layers: Layers) -> Builder<S, Identity, Identity> {
-    let stack = if layers.is_empty() {
-        Either::Left(Identity::new())
-    } else {
-        Either::Right((Identity::new(), layers))
-    };
-    Builder { service, stack }
+/// Borrows the registered middleware for assembly. The finished client owns its service.
+pub(super) fn builder<L>(layers: &Layers<L>) -> Builder<'_, L, DispatchLayer> {
+    Builder {
+        outer: DispatchLayer {
+            has_layers: !layers.is_empty(),
+        },
+        layers,
+    }
 }
 
 /// Selects where Tower middleware runs during a client request.
 ///
 /// Requests pass through [`Client`](Self::Client), [`Content`](Self::Content), then
-/// [`Exchange`](Self::Exchange). Responses pass back through them in reverse order.
+/// [`Exchange`](Self::Exchange). Within a stage, each layer added with
+/// [`ClientBuilder::layer`](crate::ClientBuilder::layer) wraps the earlier ones.
+/// Responses pass back through the layers in reverse request order.
+///
 /// A layer that returns a response directly can set its URI with
 /// [`ResponseBuilderExt::uri`](crate::ResponseBuilderExt::uri). Otherwise the response
 /// uses the URI passed to that layer.
@@ -117,28 +91,35 @@ pub enum Layer<L> {
     Exchange(L),
 }
 
-/// User middleware in registration order within each stage.
-#[derive(Default)]
-pub(super) struct Layers {
-    client: Vec<BoxedClientLayer>,
-    content: Vec<BoxedClientLayer>,
-    exchange: Vec<BoxedClientLayer>,
+/// Groups registered middleware by stage, preserving insertion order within each stage.
+pub(super) struct Layers<L> {
+    client: Vec<L>,
+    content: Vec<L>,
+    exchange: Vec<L>,
 }
 
 /// Records layers in request order. Only the selected stack is constructed.
-pub(super) struct Builder<S, P, C> {
-    service: S,
-    stack: Either<P, (C, Layers)>,
+pub(super) struct Builder<'a, L, Outer> {
+    outer: Outer,
+    layers: &'a Layers<L>,
 }
 
-/// Selects a stage's concrete or boxed input during construction.
-///
-/// Both branches finish assembling the remaining outer layers into [`BoxedClientService`].
-/// No stage value remains in the returned service, response future, or body.
-pub(super) struct Stage<L> {
-    layers: Vec<BoxedClientLayer>,
+/// Converts the assembled service into the client's per-request dispatcher.
+pub(super) struct DispatchLayer {
+    has_layers: bool,
+}
+
+/// User middleware at one boundary, from the innermost layer out.
+struct Stage<'a, L> {
+    layers: &'a [L],
+    /// A deeper user stage can short-circuit before the transport supplies a response URI.
     has_inner_layers: bool,
-    outer: L,
+}
+
+/// Passes the input service directly to the enclosing layers when this stage is empty.
+pub(super) struct AtStage<'a, L, Outer> {
+    stage: Stage<'a, L>,
+    outer: Outer,
 }
 
 /// Supplies the forwarded URI when an inner service returns a response without one.
@@ -199,13 +180,24 @@ impl<L> Layer<L> {
 
 // ===== impl Layers =====
 
-impl Layers {
-    fn is_empty(&self) -> bool {
+impl<L> Default for Layers<L> {
+    fn default() -> Self {
+        Self {
+            client: Vec::new(),
+            content: Vec::new(),
+            exchange: Vec::new(),
+        }
+    }
+}
+
+impl<L> Layers<L> {
+    /// Returns whether all three stages are empty.
+    pub(super) fn is_empty(&self) -> bool {
         self.client.is_empty() && self.content.is_empty() && self.exchange.is_empty()
     }
 
     /// Registers a layer at its selected boundary.
-    pub(super) fn push(&mut self, layer: Layer<BoxedClientLayer>) {
+    pub(super) fn push(&mut self, layer: Layer<L>) {
         match layer {
             Layer::Client(layer) => self.client.push(layer),
             Layer::Content(layer) => self.content.push(layer),
@@ -216,75 +208,110 @@ impl Layers {
 
 // ===== impl Builder =====
 
-impl<S, P, C> Builder<S, P, C> {
+impl<'a, L, Outer> Builder<'a, L, Outer> {
     /// Adds an inner layer. Earlier layers receive requests first.
-    pub(super) fn layer<T>(self, layer: T) -> Builder<S, Stack<T, P>, Stack<T, C>> {
-        let stack = match self.stack {
-            Either::Left(outer) => Either::Left(Stack::new(layer, outer)),
-            Either::Right((outer, layers)) => Either::Right((Stack::new(layer, outer), layers)),
-        };
+    pub(super) fn layer<T>(self, layer: T) -> Builder<'a, L, Stack<T, Outer>> {
         Builder {
-            service: self.service,
-            stack,
+            outer: Stack::new(layer, self.outer),
+            layers: self.layers,
         }
     }
 
     /// Inserts middleware that wraps a logical client call.
-    pub(super) fn with_client_layers(self) -> Builder<S, P, Stage<C>> {
-        self.stage(|layers| &mut layers.client)
+    pub(super) fn with_client_layers(self) -> Builder<'a, L, AtStage<'a, L, Outer>> {
+        let layers = self.layers;
+        self.stage(
+            &layers.client,
+            !layers.content.is_empty() || !layers.exchange.is_empty(),
+        )
     }
 
     /// Inserts middleware that observes the encoded response body.
-    pub(super) fn with_content_layers(self) -> Builder<S, P, Stage<C>> {
-        self.stage(|layers| &mut layers.content)
+    pub(super) fn with_content_layers(self) -> Builder<'a, L, AtStage<'a, L, Outer>> {
+        let layers = self.layers;
+        self.stage(&layers.content, !layers.exchange.is_empty())
     }
 
     /// Inserts middleware that wraps each redirect hop and its transport retries.
-    pub(super) fn with_exchange_layers(self) -> Builder<S, P, Stage<C>> {
-        self.stage(|layers| &mut layers.exchange)
+    pub(super) fn with_exchange_layers(self) -> Builder<'a, L, AtStage<'a, L, Outer>> {
+        let layers = self.layers;
+        self.stage(&layers.exchange, false)
     }
 
-    /// Moves the registered layers into the custom stack at this boundary.
     fn stage(
         self,
-        select: impl FnOnce(&mut Layers) -> &mut Vec<BoxedClientLayer>,
-    ) -> Builder<S, P, Stage<C>> {
-        let stack = match self.stack {
-            Either::Left(outer) => Either::Left(outer),
-            Either::Right((outer, mut layers)) => {
-                let stage = Stage {
-                    layers: std::mem::take(select(&mut layers)),
-                    has_inner_layers: !layers.is_empty(),
-                    outer,
-                };
-                Either::Right((stage, layers))
-            }
-        };
+        layers: &'a [L],
+        has_inner_layers: bool,
+    ) -> Builder<'a, L, AtStage<'a, L, Outer>> {
         Builder {
-            service: self.service,
-            stack,
+            outer: AtStage {
+                stage: Stage {
+                    layers,
+                    has_inner_layers,
+                },
+                outer: self.outer,
+            },
+            layers: self.layers,
         }
     }
 
-    /// Applies the recorded layers to the service and consumes the construction state.
-    /// Stage choices are resolved before the returned service handles requests.
-    pub(super) fn build(self) -> Either<P::Service, C::Service>
+    /// Applies the recorded layers to the transport.
+    pub(super) fn build<S>(self, service: S) -> Outer::Service
     where
-        P: tower::Layer<S>,
-        C: tower::Layer<S>,
+        Outer: tower::Layer<S>,
     {
-        match self.stack {
-            Either::Left(layers) => Either::Left(layers.layer(self.service)),
-            Either::Right((layers, _)) => Either::Right(layers.layer(self.service)),
+        self.outer.layer(service)
+    }
+}
+
+// ===== impl DispatchLayer =====
+
+impl<S> tower::Layer<S> for DispatchLayer
+where
+    S: Service<Request<Body>, Response = Response<Body>, Error = BoxError, Future: Send + 'static>
+        + Clone
+        + Send
+        + Sync
+        + 'static,
+{
+    type Service = Client;
+
+    fn layer(&self, service: S) -> Client {
+        let send = move |req| service.clone().oneshot(req);
+        if self.has_layers {
+            Client(Arc::new(move |req| {
+                Box::pin(send(req).map_err(crate::error::map_timeout_to_request_error))
+            }))
+        } else {
+            Client(Arc::new(move |req| Box::pin(send(req))))
+        }
+    }
+}
+
+// ===== impl AtStage =====
+
+impl<'a, S, L, Outer, T> tower::Layer<S> for AtStage<'a, L, Outer>
+where
+    Stage<'a, L>: tower::Layer<S, Service = BoxedClientService>,
+    Outer: tower::Layer<S, Service = T> + tower::Layer<BoxedClientService, Service = T>,
+{
+    type Service = T;
+
+    fn layer(&self, service: S) -> T {
+        if self.stage.layers.is_empty() {
+            self.outer.layer(service)
+        } else {
+            self.outer.layer(self.stage.layer(service))
         }
     }
 }
 
 // ===== impl Stage =====
 
-impl<S, B, L> tower::Layer<S> for Stage<L>
+impl<S, B, L> tower::Layer<S> for Stage<'_, L>
 where
-    S: Service<http::Request<Body>, Response = http::Response<B>, Error = BoxError>
+    L: Fn(BoxedClientService, bool) -> BoxedClientService,
+    S: Service<Request<Body>, Response = Response<B>, Error = BoxError>
         + Clone
         + Send
         + Sync
@@ -293,27 +320,22 @@ where
     B: http_body::Body + Send + Sync + 'static,
     B::Data: Into<Bytes>,
     B::Error: Into<BoxError>,
-    L: tower::Layer<S, Service: Into<BoxedClientService>>
-        + tower::Layer<BoxedClientService, Service: Into<BoxedClientService>>,
 {
     type Service = BoxedClientService;
 
     fn layer(&self, service: S) -> Self::Service {
-        let Some((outermost, inner_layers)) = self.layers.split_last() else {
-            return self.outer.layer(service).into();
-        };
-
         let service = service.map_response(|res: Response<B>| res.map(Body::wrap_incoming));
-        // The transport supplies its own URI. Only deeper user layers can short-circuit.
-        let service = if self.has_inner_layers {
+        let mut service = if self.has_inner_layers {
             BoxedClientService::new(WithRequestUri(service))
         } else {
             BoxedClientService::new(service)
         };
-        let service = inner_layers
-            .iter()
-            .fold(service, |inner, layer| layer(inner, true));
-        self.outer.layer(outermost(service, false)).into()
+        let mut remaining = self.layers;
+        while let Some((layer, outer)) = remaining.split_first() {
+            service = layer(service, !outer.is_empty());
+            remaining = outer;
+        }
+        service
     }
 }
 
@@ -354,26 +376,5 @@ where
                 .get_or_insert_with(|| RequestUri(mem::take(this.uri)));
             res
         })
-    }
-}
-
-// ===== impl BoxedClientService =====
-
-/// Boxes the completed custom stack and maps Tower timeouts to request errors.
-/// Inner stages receive this boxed service and use the identity conversion.
-impl<S> From<Timeout<S>> for BoxedClientService
-where
-    Timeout<S>: Service<
-            http::Request<Body>,
-            Response = http::Response<Body>,
-            Error = BoxError,
-            Future: Send + 'static,
-        > + Clone
-        + Send
-        + Sync
-        + 'static,
-{
-    fn from(service: Timeout<S>) -> Self {
-        Self::new(service.map_err(error::map_timeout_to_request_error))
     }
 }

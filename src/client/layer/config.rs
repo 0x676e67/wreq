@@ -121,19 +121,18 @@ where
             return Either::Right(future::err(err.into()));
         }
 
-        // check if the request ignores the default headers.
-        if self
-            .config
-            .default_headers
-            .fetch(req.extensions())
-            .copied()
-            .unwrap_or_default()
+        if !self.config.headers.is_empty()
+            && self
+                .config
+                .default_headers
+                .fetch(req.extensions())
+                .copied()
+                .unwrap_or_default()
         {
-            // insert default headers in the request headers
-            // without overwriting already appended headers.
-            let mut dest = self.config.headers.clone();
-            crate::util::replace_headers(&mut dest, std::mem::take(req.headers_mut()));
-            std::mem::swap(req.headers_mut(), &mut dest);
+            // Request headers take precedence, including repeated values.
+            let headers = req.headers_mut();
+            let request_headers = std::mem::replace(headers, self.config.headers.clone());
+            crate::util::replace_headers(headers, request_headers);
         }
 
         // store the original headers in request extensions

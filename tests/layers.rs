@@ -115,6 +115,37 @@ async fn with_connect_timeout_layer_slow() {
 }
 
 #[tokio::test]
+async fn timeout_while_waiting_for_layer_readiness() {
+    use std::task::{Context, Poll};
+
+    #[derive(Clone)]
+    struct Unready;
+
+    impl tower::Service<http::Request<Body>> for Unready {
+        type Response = http::Response<Body>;
+        type Error = tower::BoxError;
+        type Future = std::future::Ready<Result<Self::Response, Self::Error>>;
+
+        fn poll_ready(&mut self, _: &mut Context<'_>) -> Poll<Result<(), Self::Error>> {
+            Poll::Ready(Err(tower::timeout::error::Elapsed::new().into()))
+        }
+
+        fn call(&mut self, _: http::Request<Body>) -> Self::Future {
+            panic!("service called after readiness failed")
+        }
+    }
+
+    let client = Client::builder()
+        .layer(Layer::Client(layer_fn(|_| Unready)))
+        .build()
+        .unwrap();
+    let uri = "https://example.test/readiness";
+    let err = client.get(uri).send().await.unwrap_err();
+    assert!(err.is_request() && err.is_timeout());
+    assert_eq!(err.uri().unwrap(), uri);
+}
+
+#[tokio::test]
 async fn multiple_timeout_layers_under_threshold() {
     let _ = env_logger::try_init();
 
@@ -399,6 +430,27 @@ async fn response_uri_tracks_the_request_forwarded_by_layers() {
         assert_eq!(err.status(), Some(http::StatusCode::NOT_FOUND));
         assert_eq!(err.uri(), Some(&actual));
     }
+}
+
+#[tokio::test]
+async fn https_only_without_default_headers_rejects_http_before_content_layers() {
+    let cached = layer_fn(|_| {
+        service_fn(|_: http::Request<Body>| async {
+            Ok::<_, tower::BoxError>(http::Response::new(Body::default()))
+        })
+    });
+    let client = Client::builder()
+        .https_only(true)
+        .layer(Layer::Content(cached))
+        .build()
+        .unwrap();
+
+    let uri = "http://cache.test/";
+    let err = client.get(uri).send().await.unwrap_err();
+    assert!(err.is_builder());
+    assert_eq!(err.uri().unwrap(), uri);
+    let res = client.get("https://cache.test/").send().await.unwrap();
+    assert!(res.status().is_success());
 }
 
 #[tokio::test]
