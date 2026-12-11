@@ -97,9 +97,16 @@ where
                 }
 
                 // Poll the current future to get the response
-                let mut res = ready!(future.as_mut().poll(cx)?);
-                res.extensions_mut()
-                    .get_or_insert_with(|| RequestUri(request.uri().clone()));
+                let mut res = match future.as_mut().as_pin_mut() {
+                    Either::Left(initial) => ready!(initial.poll(cx)?),
+                    Either::Right(redirected) => {
+                        let mut res = ready!(redirected.poll(cx)?);
+                        // Outer layers only know the URI they forwarded before the redirect.
+                        res.extensions_mut()
+                            .get_or_insert_with(|| RequestUri(request.uri().clone()));
+                        res
+                    }
+                };
 
                 // Determine if the response is a redirect
                 match res.status() {

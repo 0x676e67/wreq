@@ -522,6 +522,54 @@ async fn layers_preserve_the_uri_of_a_short_circuit_response() {
 }
 
 #[tokio::test]
+async fn content_layer_observes_the_uri_of_a_short_circuited_redirect_hop() {
+    let cache = layer_fn(|_| {
+        service_fn(|req: http::Request<Body>| async move {
+            let mut response = http::Response::builder();
+            if let Some(location) = req.uri().path().strip_prefix("/redirect") {
+                response = response
+                    .status(http::StatusCode::FOUND)
+                    .header(http::header::LOCATION, location);
+            } else if req.uri().path() == "/explicit" {
+                response = response.uri(http::Uri::from_static("http://cache.test/stored"));
+            }
+            Ok::<_, tower::BoxError>(response.body(Body::default()).unwrap())
+        })
+    });
+    let content = tower::ServiceBuilder::new()
+        .map_request(|mut req: http::Request<Body>| {
+            let mut parts = req.uri().clone().into_parts();
+            parts.authority = Some(http::uri::Authority::from_static("cache.test"));
+            *req.uri_mut() = http::Uri::from_parts(parts).unwrap();
+            req
+        })
+        .map_response(|res: http::Response<Body>| {
+            http::Response::<Body>::from(wreq::Response::from(res))
+        })
+        .into_inner();
+    let client = Client::builder()
+        .no_proxy()
+        .redirect(wreq::redirect::Policy::default())
+        .layer(Layer::Content(content))
+        .layer(Layer::Exchange(cache))
+        .build()
+        .unwrap();
+
+    for (path, expected) in [
+        ("final", "final"),
+        ("redirect/final", "final"),
+        ("redirect/explicit", "stored"),
+    ] {
+        let res = client
+            .get(format!("http://alias.test/{path}"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(res.uri(), format!("http://cache.test/{expected}").as_str());
+    }
+}
+
+#[tokio::test]
 async fn short_circuit_uses_the_uri_of_the_selected_inner_call() {
     const FIRST: &str = "http://cache.test/first";
     const SECOND: &str = "http://cache.test/second";

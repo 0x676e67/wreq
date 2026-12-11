@@ -67,7 +67,8 @@ pub(super) type ClientService = Timeout<
 pub(super) type BoxedClientService =
     BoxCloneSyncService<http::Request<Body>, http::Response<Body>, BoxError>;
 
-/// Builds a user service. Inner siblings (right) preserve the URI forwarded by their caller.
+/// Builds a user service at its registered stage.
+/// The right input preserves the forwarded URI for an outer sibling in the same stage.
 pub(super) type BoxedClientLayer = BoxCloneSyncServiceLayer<
     Either<BoxedClientService, BoxedClientService>,
     Request<Body>,
@@ -75,12 +76,13 @@ pub(super) type BoxedClientLayer = BoxCloneSyncServiceLayer<
     BoxError,
 >;
 
-/// Takes the registered middleware and assembles it around the transport at build time.
-pub(super) fn builder<L>(layers: Layers<L>) -> Builder<L, Identity, DispatchLayer> {
+/// Starts building a service stack from the registered middleware.
+/// With no user layers, the transport and built-in layers keep their concrete types.
+pub(super) fn builder<L>(layers: Layers<L>) -> Builder<L, Identity, Identity> {
     let stack = if layers.is_empty() {
         Either::Left(Identity::new())
     } else {
-        Either::Right((DispatchLayer, layers))
+        Either::Right((Identity::new(), layers))
     };
     Builder { stack }
 }
@@ -103,6 +105,7 @@ pub(super) fn builder<L>(layers: Layers<L>) -> Builder<L, Identity, DispatchLaye
 /// With [`https_only`](crate::ClientBuilder::https_only) enabled, the destination must use HTTPS.
 #[derive(Debug, Clone)]
 #[non_exhaustive]
+#[must_use = "register this middleware with ClientBuilder::layer"]
 pub enum Layer<L> {
     /// Wraps the client call inside its timeout, before the client adds default headers.
     ///
@@ -127,41 +130,49 @@ pub enum Layer<L> {
     Exchange(L),
 }
 
-/// Groups registered middleware by stage, preserving insertion order within each stage.
+/// Holds the registered middleware until the builder reaches each stage.
+/// Within each stage, the last registered layer receives the request first.
+#[must_use = "pass the registered layers to the client middleware builder"]
 pub(super) struct Layers<L> {
     client: Vec<L>,
     content: Vec<L>,
     exchange: Vec<L>,
 }
 
-/// Records layers in request order. Only the selected stack is constructed.
+/// Records built-in layers and user stages in the order a request visits them.
+/// Only the custom stack carries the user layers still waiting to be inserted.
 #[must_use = "call build to assemble the client service"]
 pub(super) struct Builder<L, Plain, Custom> {
     stack: Either<Plain, (Custom, Layers<L>)>,
 }
 
-/// Boxes the completed custom stack and maps external timeout errors.
-pub(super) struct DispatchLayer;
-
-/// User middleware at one boundary, from the innermost layer out.
+/// Wraps an inner service with one stage's user layers in registration order.
+/// Each layer wraps the previous one, leaving the last registration on the outside.
+#[must_use = "apply the stage to an inner service to install its middleware"]
 struct Stage<L> {
     layers: Vec<L>,
     /// A deeper user stage can short-circuit before the transport supplies a response URI.
     has_inner_layers: bool,
 }
 
-/// Passes the input service directly to the enclosing layers when this stage is empty.
+/// Applies the enclosing layers to either the original service or the wrapped stage.
+/// An empty stage passes its service through without adding a box at that boundary.
+#[must_use = "apply this layer to connect the stage to its enclosing layers"]
 pub(super) struct AtStage<L, Outer> {
     stage: Stage<L>,
     outer: Outer,
 }
 
-/// Supplies the forwarded URI when an inner service returns a response without one.
+/// Saves the URI forwarded to an inner service that can return a response directly.
+/// An explicit URI on the response takes precedence over the saved URI.
 #[derive(Clone)]
+#[must_use = "use this service to supply the forwarded URI when a response omits it"]
 struct WithRequestUri<S>(S);
 
 pin_project! {
-    /// Carries the URI forwarded by this stage until its inner service returns a response.
+    /// Keeps the forwarded URI with the future for that particular call.
+    /// Concurrent calls through the same service can complete with different response URIs.
+    #[must_use = "futures do nothing unless polled"]
     struct ResponseUriFuture<F> {
         #[pin]
         inner: F,
@@ -172,9 +183,8 @@ pin_project! {
 // ===== impl Layer =====
 
 impl<L> Layer<L> {
-    /// Erases the wrapped layer's type and normalizes its response body, preserving its stage.
-    #[inline]
-    #[must_use]
+    /// Erases a user layer's type while keeping it in its registered stage.
+    /// Outer layers receive each response body wrapped as a [`Body`].
     pub(super) fn boxed<B>(self) -> Layer<BoxedClientLayer>
     where
         L: tower::Layer<BoxedClientService> + Send + Sync + 'static,
@@ -203,9 +213,8 @@ impl<L> Layer<L> {
         })
     }
 
-    /// Transforms the wrapped layer while preserving its stage.
-    #[inline]
-    #[must_use]
+    /// Passes ownership of the registered layer to the transformation.
+    /// The result keeps the same client, content, or exchange stage.
     fn map<U>(self, f: impl FnOnce(L) -> U) -> Layer<U> {
         match self {
             Layer::Client(layer) => Layer::Client(f(layer)),
@@ -219,8 +228,8 @@ impl<L> Layer<L> {
 
 impl<L> Layers<L> {
     /// Creates an empty list for each middleware stage.
+    /// A client with no registered layers allocates no storage for these lists.
     #[inline]
-    #[must_use]
     pub(super) const fn new() -> Self {
         Self {
             client: Vec::new(),
@@ -230,12 +239,14 @@ impl<L> Layers<L> {
     }
 
     /// Returns whether all three stages are empty.
+    /// During assembly this checks the registrations the builder has yet to take.
     #[must_use]
     pub(super) fn is_empty(&self) -> bool {
         self.client.is_empty() && self.content.is_empty() && self.exchange.is_empty()
     }
 
-    /// Registers a layer at its selected boundary.
+    /// Appends a layer to its selected stage.
+    /// At build time it wraps the layers previously registered at that stage.
     #[inline]
     pub(super) fn push(&mut self, layer: Layer<L>) {
         match layer {
@@ -249,7 +260,8 @@ impl<L> Layers<L> {
 // ===== impl Builder =====
 
 impl<L, Plain, Custom> Builder<L, Plain, Custom> {
-    /// Adds an inner layer. Earlier layers receive requests first.
+    /// Adds a built-in layer inside the layers already recorded.
+    /// Requests reach earlier layers first, and responses pass through them in reverse order.
     #[inline]
     pub(super) fn layer<T>(self, layer: T) -> Builder<L, Stack<T, Plain>, Stack<T, Custom>> {
         let stack = match self.stack {
@@ -259,24 +271,29 @@ impl<L, Plain, Custom> Builder<L, Plain, Custom> {
         Builder { stack }
     }
 
-    /// Inserts middleware that wraps a logical client call.
+    /// Inserts the client layers inside the request timeout and outside request configuration.
+    /// They see the final response after redirect handling and any automatic decompression.
     #[inline]
     pub(super) fn with_client_layers(self) -> Builder<L, Plain, AtStage<L, Custom>> {
         self.stage(|layers| &mut layers.client)
     }
 
-    /// Inserts middleware that observes the encoded response body.
+    /// Inserts the content layers around redirect handling.
+    /// They see the final response body before any automatic decompression.
     #[inline]
     pub(super) fn with_content_layers(self) -> Builder<L, Plain, AtStage<L, Custom>> {
         self.stage(|layers| &mut layers.content)
     }
 
-    /// Inserts middleware that wraps each redirect hop and its transport retries.
+    /// Inserts the exchange layers inside redirect handling and outside transport retries.
+    /// They run again for each followed hop and can forward a request that is retried internally.
     #[inline]
     pub(super) fn with_exchange_layers(self) -> Builder<L, Plain, AtStage<L, Custom>> {
         self.stage(|layers| &mut layers.exchange)
     }
 
+    /// Takes the registrations for this stage. Stages are visited from the outside in,
+    /// so any registrations left over belong to inner stages that may short-circuit.
     fn stage(
         self,
         select: impl FnOnce(&mut Layers<L>) -> &mut Vec<L>,
@@ -295,6 +312,7 @@ impl<L, Plain, Custom> Builder<L, Plain, Custom> {
     }
 
     /// Applies the recorded layers to the transport.
+    /// Returns the concrete built-in stack or the boxed stack containing user middleware.
     #[must_use]
     pub(super) fn build<S>(self, service: S) -> Either<Plain::Service, Custom::Service>
     where
@@ -308,37 +326,40 @@ impl<L, Plain, Custom> Builder<L, Plain, Custom> {
     }
 }
 
-// ===== impl DispatchLayer =====
+// ===== impl BoxedClientService =====
 
-impl<S> tower::Layer<S> for DispatchLayer
+/// Boxes the completed custom stack at its outermost timeout.
+/// Maps Tower's `Elapsed` from readiness or a call into the timeout recognized by wreq.
+impl<S> From<Timeout<S>> for BoxedClientService
 where
-    S: Service<Request<Body>, Response = Response<Body>, Error = BoxError, Future: Send + 'static>
+    Timeout<S>: Service<Request<Body>, Response = Response<Body>, Error = BoxError, Future: Send + 'static>
         + Clone
         + Send
         + Sync
         + 'static,
 {
-    type Service = BoxedClientService;
-
-    fn layer(&self, service: S) -> Self::Service {
-        BoxedClientService::new(service.map_err(crate::error::map_timeout_to_request_error))
+    #[inline]
+    fn from(service: Timeout<S>) -> Self {
+        BoxedClientService::new(service.map_err(crate::error::map_tower_timeout))
     }
 }
 
 // ===== impl AtStage =====
 
-impl<S, L, Outer, T> tower::Layer<S> for AtStage<L, Outer>
+impl<S, L, Outer, Direct, Layered> tower::Layer<S> for AtStage<L, Outer>
 where
     Stage<L>: tower::Layer<S, Service = BoxedClientService>,
-    Outer: tower::Layer<S, Service = T> + tower::Layer<BoxedClientService, Service = T>,
+    Outer: tower::Layer<S, Service = Direct>,
+    Outer: tower::Layer<BoxedClientService, Service = Layered>,
+    BoxedClientService: From<Direct> + From<Layered>,
 {
-    type Service = T;
+    type Service = BoxedClientService;
 
-    fn layer(&self, service: S) -> T {
+    fn layer(&self, service: S) -> Self::Service {
         if self.stage.layers.is_empty() {
-            self.outer.layer(service)
+            Self::Service::from(self.outer.layer(service))
         } else {
-            self.outer.layer(self.stage.layer(service))
+            Self::Service::from(self.outer.layer(self.stage.layer(service)))
         }
     }
 }
@@ -387,12 +408,12 @@ where
     type Error = S::Error;
     type Future = ResponseUriFuture<S::Future>;
 
-    #[inline(always)]
+    #[inline]
     fn poll_ready(&mut self, cx: &mut Context<'_>) -> Poll<Result<(), Self::Error>> {
         self.0.poll_ready(cx)
     }
 
-    #[inline(always)]
+    #[inline]
     fn call(&mut self, req: Request<Body>) -> Self::Future {
         ResponseUriFuture {
             uri: req.uri().clone(),

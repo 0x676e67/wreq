@@ -32,7 +32,6 @@ struct Inner {
 enum Kind {
     Builder,
     Request,
-    /// An error from polling a request body that may later be returned as a response.
     RequestBody,
     Tls,
     Redirect,
@@ -357,25 +356,12 @@ impl Error {
     }
 }
 
-/// Maps external timeout errors (such as `tower::timeout::error::Elapsed`)
-/// to the internal `TimedOut` error type used for connector operations.
-/// Returns the original error if it is not a timeout.
+/// Converts a directly returned Tower `Elapsed` into the timeout recognized by wreq.
+/// Other errors pass through with their original source chains.
 #[inline]
-pub(crate) fn map_timeout_to_connector_error(error: BoxError) -> BoxError {
+pub(crate) fn map_tower_timeout(error: BoxError) -> BoxError {
     if error.is::<tower::timeout::error::Elapsed>() {
         Box::new(TimedOut)
-    } else {
-        error
-    }
-}
-
-/// Maps external timeout errors (such as `tower::timeout::error::Elapsed`)
-/// to the internal request-level `Error` type.
-/// Returns the original error if it is not a timeout.
-#[inline]
-pub(crate) fn map_timeout_to_request_error(error: BoxError) -> BoxError {
-    if error.is::<tower::timeout::error::Elapsed>() {
-        Box::new(Error::request(TimedOut))
     } else {
         error
     }
