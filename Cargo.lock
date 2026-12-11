@@ -309,7 +309,7 @@ dependencies = [
 [[package]]
 name = "btls"
 version = "0.5.6"
-source = "git+https://github.com/0x676e67/btls?branch=main#d88da9f11b2cc0384aae816f4aab103b783ca336"
+source = "git+https://github.com/0x676e67/btls?branch=main#bfa08724cc51908c0697129ae73951361ec1a662"
 dependencies = [
  "bitflags",
  "btls-sys",
@@ -321,7 +321,7 @@ dependencies = [
 [[package]]
 name = "btls-sys"
 version = "0.5.6"
-source = "git+https://github.com/0x676e67/btls?branch=main#d88da9f11b2cc0384aae816f4aab103b783ca336"
+source = "git+https://github.com/0x676e67/btls?branch=main#bfa08724cc51908c0697129ae73951361ec1a662"
 dependencies = [
  "bindgen",
  "cmake",
@@ -1517,7 +1517,7 @@ dependencies = [
 [[package]]
 name = "http2"
 version = "0.5.20"
-source = "git+https://github.com/0x676e67/http2?branch=master#3219d38910c22105ea7fc5464696f26589432e9c"
+source = "git+https://github.com/0x676e67/http2?branch=master#ddb99c6db7222b1c3b9c72d1286b22b1dfb32918"
 dependencies = [
  "atomic-waker",
  "bytes",
@@ -2095,7 +2095,7 @@ checksum = "27b02d87554356db9e9a873add8782d4ea6e3e58ea071a9adb9a2e8ddb884a8b"
 [[package]]
 name = "netty"
 version = "0.2.5"
-source = "git+https://github.com/0x676e67/netty?branch=main#69b1e15faa036bacdebe320d15ef877e40299b09"
+source = "git+https://github.com/0x676e67/netty?branch=main#921432bf5d3a7531d9764c4c0e81f9e5a29e5d0f"
 dependencies = [
  "bytes",
  "futures-channel",
@@ -3302,7 +3302,7 @@ dependencies = [
 [[package]]
 name = "tokio-btls"
 version = "0.5.6"
-source = "git+https://github.com/0x676e67/btls?branch=main#d88da9f11b2cc0384aae816f4aab103b783ca336"
+source = "git+https://github.com/0x676e67/btls?branch=main#bfa08724cc51908c0697129ae73951361ec1a662"
 dependencies = [
  "btls",
  "btls-sys",
