@@ -24,7 +24,7 @@ An ergonomic and modular Rust HTTP Client for high-fidelity protocol matching, f
 - Tower Middleware
 - HTTP/2 over TLS
 - HTTP/3 over QUIC
-- WebSocket Upgrade
+- HTTP Upgrade
 - HTTPS via BoringSSL
 - Certificate Store (CAs & mTLS)
 

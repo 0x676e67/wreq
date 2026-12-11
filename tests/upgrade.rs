@@ -3,7 +3,10 @@
 mod support;
 use support::server;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
-use wreq::Client;
+use wreq::{
+    Client,
+    upgrade::{Protocol, Upgrade},
+};
 
 async fn reply(upgrade: hyper::upgrade::OnUpgrade, expected: &[u8], reply: &[u8]) {
     let mut io = hyper_util::rt::TokioIo::new(upgrade.await.unwrap());
@@ -21,7 +24,6 @@ async fn assert_exchange(response: wreq::Response, message: &[u8], expected: &[u
     assert_eq!(buf, expected);
 }
 
-#[cfg(any(feature = "http2", feature = "ws"))]
 fn count_connections(server: &mut server::Server) -> impl FnMut() -> usize + '_ {
     let mut accepted = 0;
     move || {
@@ -35,39 +37,36 @@ fn count_connections(server: &mut server::Server) -> impl FnMut() -> usize + '_ 
     }
 }
 
-#[cfg(feature = "ws")]
-fn websocket_handshake(key: &http::HeaderValue) -> http::Response<wreq::Body> {
+fn http1_upgrade(client: &Client, url: &str) -> wreq::RequestBuilder {
+    use http::header::{CONNECTION, SEC_WEBSOCKET_KEY, UPGRADE};
+
+    client
+        .get(url)
+        .header(CONNECTION, "upgrade")
+        .header(UPGRADE, Protocol::WEBSOCKET.as_str())
+        .header(SEC_WEBSOCKET_KEY, "dGhlIHNhbXBsZSBub25jZQ==")
+}
+
+fn switching_protocols() -> http::Response<wreq::Body> {
     use http::header::{CONNECTION, SEC_WEBSOCKET_ACCEPT, UPGRADE};
-    use tokio_tungstenite::tungstenite::handshake::derive_accept_key;
 
     http::Response::builder()
         .status(http::StatusCode::SWITCHING_PROTOCOLS)
-        .header(UPGRADE, "websocket")
+        .header(UPGRADE, Protocol::WEBSOCKET.as_str())
         .header(CONNECTION, "upgrade")
-        .header(SEC_WEBSOCKET_ACCEPT, derive_accept_key(key.as_bytes()))
+        .header(SEC_WEBSOCKET_ACCEPT, "s3pPLMBiTxaQ9kYGzzhZRbK+xOo=")
         .body(wreq::Body::default())
         .unwrap()
 }
 
-#[cfg(all(feature = "ws", any(feature = "http2", feature = "http3")))]
-async fn echo_websocket(io: impl tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin) {
-    use futures_util::{SinkExt, StreamExt};
-    use tokio_tungstenite::{WebSocketStream, tungstenite::protocol::Role};
-
-    let mut ws = WebSocketStream::from_raw_socket(io, Role::Server, None).await;
-    while let Some(Ok(message)) = ws.next().await {
-        if message.is_text() && ws.send(message).await.is_err() {
-            break;
-        }
-    }
-}
-
-#[cfg(all(feature = "ws", any(feature = "http2", feature = "http3")))]
-async fn assert_ws_ping(ws: &mut wreq::ws::WebSocket) {
-    use wreq::ws::message::Message;
-
-    ws.send(Message::text("ping")).await.unwrap();
-    assert_eq!(ws.recv().await.unwrap().unwrap(), Message::text("ping"));
+#[cfg(any(feature = "http2", feature = "http3"))]
+async fn ping(response: wreq::Response) -> wreq::Upgraded {
+    let mut io = response.upgrade().await.unwrap();
+    io.write_all(b"ping").await.unwrap();
+    let mut buf = [0; 4];
+    io.read_exact(&mut buf).await.unwrap();
+    assert_eq!(&buf, b"ping");
+    io
 }
 
 #[tokio::test]
@@ -106,7 +105,6 @@ async fn http_upgrade() {
 #[tokio::test]
 async fn adaptive_upgrade_rejects_http10_before_connecting() {
     use http::header::{CONNECTION, UPGRADE};
-    use wreq::upgrade::Upgrade;
 
     let mut server = server::http(|_| async { http::Response::default() });
     let client = Client::builder_tokio().no_proxy().build().unwrap();
@@ -138,7 +136,6 @@ async fn adaptive_and_extended_connect_custom_protocol() {
         header::{CONNECTION, UPGRADE},
     };
     use http_body_util::BodyExt;
-    use wreq::upgrade::{Protocol, Upgrade};
 
     const PROTO: Protocol = Protocol::from_static("foobar");
 
@@ -388,69 +385,50 @@ async fn connect_target_names_default_port() {
     }
 }
 
-#[cfg(feature = "ws")]
 #[tokio::test]
-async fn websocket_http1_reuses_idle_connection_only_with_explicit_version() {
+async fn adaptive_upgrade_leaves_idle_http1_connection_in_pool() {
+    use http::Version;
+
     let mut server = server::http(|req| async move {
-        match req.headers().get(http::header::SEC_WEBSOCKET_KEY) {
-            Some(key) => websocket_handshake(key),
-            None => http::Response::default(),
+        if req.headers().contains_key(http::header::UPGRADE) {
+            switching_protocols()
+        } else {
+            http::Response::default()
         }
     });
-    let addr = server.addr();
+    let url = format!("http://{}", server.addr());
     let mut accepted = count_connections(&mut server);
-
     let client = Client::builder_tokio().no_proxy().build().unwrap();
-    let get = || {
-        client
-            .get(format!("http://{addr}"))
-            .version(http::Version::HTTP_11)
-            .send()
-    };
+    let get = || client.get(&url).version(Version::HTTP_11).send();
     get().await.unwrap().bytes().await.unwrap();
     assert_eq!(accepted(), 1);
 
-    // The handshake opens its own socket instead of taking the idle keep-alive one.
-    let websocket = client
-        .websocket(format!("ws://{addr}"))
+    let response = http1_upgrade(&client, &url)
+        .upgrade(Upgrade::adaptive(Protocol::WEBSOCKET))
         .send()
         .await
-        .unwrap()
-        .into_websocket()
-        .await
         .unwrap();
+    assert_eq!(response.status(), http::StatusCode::SWITCHING_PROTOCOLS);
+    drop(response.upgrade().await.unwrap());
     assert_eq!(accepted(), 2);
-    drop(websocket);
-
-    // The idle connection is still pooled, and the WebSocket socket never joined it.
     get().await.unwrap().bytes().await.unwrap();
     assert_eq!(accepted(), 2);
 
-    let request =
-        client
-            .get(format!("ws://{addr}"))
-            .upgrade(wreq::upgrade::Upgrade::extended_connect(
-                wreq::upgrade::Protocol::WEBSOCKET,
-            ));
-    let websocket = wreq::ws::WebSocketRequestBuilder::new(request)
-        .version(http::Version::HTTP_11)
+    // An ordinary HTTP/1.1 upgrade consumes the idle socket.
+    let response = http1_upgrade(&client, &url)
+        .version(Version::HTTP_11)
         .send()
         .await
-        .unwrap()
-        .into_websocket()
-        .await
         .unwrap();
+    drop(response.upgrade().await.unwrap());
     assert_eq!(accepted(), 2);
-    drop(websocket);
-
-    // The explicit HTTP/1.1 handshake consumed the idle socket.
     get().await.unwrap().bytes().await.unwrap();
     assert_eq!(accepted(), 3);
 }
 
-#[cfg(all(feature = "ws", feature = "http2"))]
+#[cfg(feature = "http2")]
 #[tokio::test]
-async fn websocket_reuses_established_http2_with_extended_connect() {
+async fn adaptive_upgrade_reuses_established_http2_with_extended_connect() {
     use std::{convert::Infallible, error::Error as _};
 
     use http::{
@@ -459,7 +437,9 @@ async fn websocket_reuses_established_http2_with_extended_connect() {
     };
 
     async fn echo(upgrade: hyper::upgrade::OnUpgrade) {
-        echo_websocket(hyper_util::rt::TokioIo::new(upgrade.await.unwrap())).await;
+        let io = hyper_util::rt::TokioIo::new(upgrade.await.unwrap());
+        let (mut read, mut write) = tokio::io::split(io);
+        let _ = tokio::io::copy(&mut read, &mut write).await;
     }
 
     for enabled in [true, false] {
@@ -481,9 +461,9 @@ async fn websocket_reuses_established_http2_with_extended_connect() {
                         assert!(!req.headers().contains_key(name));
                     }
                     tokio::spawn(echo(hyper::upgrade::on(&mut req)));
-                } else if let Some(key) = req.headers().get(SEC_WEBSOCKET_KEY) {
+                } else if req.headers().contains_key(SEC_WEBSOCKET_KEY) {
                     assert_eq!(req.version(), http::Version::HTTP_11);
-                    res = websocket_handshake(key);
+                    res = switching_protocols();
                     tokio::spawn(echo(hyper::upgrade::on(&mut req)));
                 }
                 Ok::<_, Infallible>(res)
@@ -500,40 +480,40 @@ async fn websocket_reuses_established_http2_with_extended_connect() {
             .redirect(wreq::redirect::Policy::default())
             .build()
             .unwrap();
-        let ws_url = format!("ws://{}", server.addr());
-        let http_url = format!("http://{}", server.addr());
+        let url = format!("http://{}", server.addr());
+        let adaptive =
+            |url: &str| http1_upgrade(&client, url).upgrade(Upgrade::adaptive(Protocol::WEBSOCKET));
         let mut accepted = count_connections(&mut server);
 
-        // The default WebSocket route does not open an HTTP/2 connection.
-        let response = client.websocket(&ws_url).send().await.unwrap();
+        // An adaptive upgrade does not open an HTTP/2 connection.
+        let response = adaptive(&url).send().await.unwrap();
         assert_eq!(response.version(), http::Version::HTTP_11);
         drop(response);
         assert_eq!(accepted(), 1);
 
-        let response = client.get(&http_url).send().await.unwrap();
+        let response = client.get(&url).send().await.unwrap();
         assert_eq!(response.version(), http::Version::HTTP_2);
         response.bytes().await.unwrap();
         assert_eq!(accepted(), 2);
 
         // The default route reuses the connection only if its peer enabled extended CONNECT.
-        let response = client.websocket(&ws_url).send().await.unwrap();
+        let response = adaptive(&url).send().await.unwrap();
         let expected = if enabled {
             http::Version::HTTP_2
         } else {
             http::Version::HTTP_11
         };
         assert_eq!(response.version(), expected);
-        let mut websocket = response.into_websocket().await.unwrap();
-        assert_ws_ping(&mut websocket).await;
+        let tunnel = ping(response).await;
         assert_eq!(accepted(), if enabled { 2 } else { 3 });
 
         // The shared connection stays reusable while the tunnel is open.
-        let response = client.get(&http_url).send().await.unwrap();
+        let response = client.get(&url).send().await.unwrap();
         assert_eq!(response.version(), http::Version::HTTP_2);
         response.bytes().await.unwrap();
         let before = if enabled { 2 } else { 3 };
         assert_eq!(accepted(), before);
-        drop(websocket);
+        drop(tunnel);
 
         // Explicit HTTP/2 shares this client's group, but has its own on an automatic client:
         // a new connection waits for SETTINGS, and a known refusal fails before sending
@@ -541,7 +521,8 @@ async fn websocket_reuses_established_http2_with_extended_connect() {
         let auto = Client::builder_tokio().no_proxy().build().unwrap();
         for client in [&client, &auto, &auto] {
             let result = client
-                .websocket(&ws_url)
+                .request(Method::CONNECT, &url)
+                .upgrade(Upgrade::extended_connect(Protocol::WEBSOCKET))
                 .version(http::Version::HTTP_2)
                 .send()
                 .await;
@@ -564,73 +545,34 @@ async fn websocket_reuses_established_http2_with_extended_connect() {
 
         // Explicit HTTP/1.1 bypasses an available HTTP/2 tunnel.
         if enabled {
-            let response = client
-                .websocket(&ws_url)
+            let response = http1_upgrade(&client, &url)
                 .version(http::Version::HTTP_11)
                 .send()
                 .await
                 .unwrap();
             assert_eq!(response.version(), http::Version::HTTP_11);
-            let websocket = response.into_websocket().await.unwrap();
+            let tunnel = response.upgrade().await.unwrap();
             assert_eq!(accepted(), before + 2);
-            drop(websocket);
+            drop(tunnel);
         }
 
-        // A 303 keeps the default WebSocket handshake on both HTTP/1.1 and HTTP/2.
-        let response = client
-            .websocket(format!("{ws_url}/redirect"))
-            .send()
-            .await
-            .unwrap();
+        // A 303 keeps an adaptive WebSocket handshake on both HTTP/1.1 and HTTP/2.
+        let response = adaptive(&format!("{url}/redirect")).send().await.unwrap();
         assert_eq!(response.uri().path(), "/");
         assert_eq!(response.version(), expected);
-        let mut websocket = response.into_websocket().await.unwrap();
-        assert_ws_ping(&mut websocket).await;
+        ping(response).await;
     }
 }
 
-#[cfg(all(feature = "ws", feature = "http3"))]
+#[cfg(feature = "http3")]
 #[tokio::test]
-async fn websocket_reuses_established_http3_with_extended_connect() {
-    use bytes::BytesMut;
+async fn adaptive_upgrade_reuses_established_http3_with_extended_connect() {
+    use bytes::Buf;
     use http::{
         Method, Response, Version,
         header::{CONNECTION, SEC_WEBSOCKET_KEY, UPGRADE},
     };
     use support::h3;
-    use wreq::ws::WebSocketResponse;
-
-    /// Echoes text messages on the tunnel of an accepted extended CONNECT. Tungstenite runs on
-    /// one end of a pipe whose other end is pumped to and from the request stream.
-    async fn echo(stream: h3::RequestStream) {
-        let (mut send, mut recv) = stream.split();
-        let (io, tunnel) = tokio::io::duplex(4096);
-        let (mut reader, mut writer) = tokio::io::split(tunnel);
-        let inbound = async move {
-            while let Ok(Some(mut data)) = recv.recv_data().await {
-                if writer.write_all_buf(&mut data).await.is_err() {
-                    break;
-                }
-            }
-            let _ = writer.shutdown().await;
-        };
-        let outbound = async move {
-            let mut buf = BytesMut::with_capacity(4096);
-            while reader.read_buf(&mut buf).await.is_ok_and(|n| n > 0) {
-                if send.send_data(buf.split().freeze()).await.is_err() {
-                    break;
-                }
-            }
-            let _ = send.finish().await;
-        };
-        tokio::join!(inbound, outbound, echo_websocket(io));
-    }
-
-    async fn ping(response: WebSocketResponse) {
-        assert_eq!(response.version(), Version::HTTP_3);
-        let mut websocket = response.into_websocket().await.unwrap();
-        assert_ws_ping(&mut websocket).await;
-    }
 
     for enabled in [true, false] {
         let certificate = h3::Certificate::new("localhost");
@@ -646,10 +588,14 @@ async fn websocket_reuses_established_http3_with_extended_connect() {
                 for name in [SEC_WEBSOCKET_KEY, UPGRADE, CONNECTION] {
                     assert!(!request.headers().contains_key(name));
                 }
-                echo(stream).await;
-            } else {
-                stream.finish().await.unwrap();
+                while let Ok(Some(mut data)) = stream.recv_data().await {
+                    let bytes = data.copy_to_bytes(data.remaining());
+                    if stream.send_data(bytes).await.is_err() {
+                        break;
+                    }
+                }
             }
+            let _ = stream.finish().await;
         });
         // Nothing listens on TCP, so a fallback to a dedicated HTTP/1.1 connection fails.
         let client = Client::builder_tokio()
@@ -660,27 +606,29 @@ async fn websocket_reuses_established_http3_with_extended_connect() {
             .build()
             .unwrap();
         let port = server.addr().port();
-        let ws_url = format!("wss://localhost:{port}/chat");
-        let http_url = format!("https://localhost:{port}/");
+        let url = format!("https://localhost:{port}/chat");
+        let adaptive =
+            |url: &str| http1_upgrade(&client, url).upgrade(Upgrade::adaptive(Protocol::WEBSOCKET));
 
-        // The default WebSocket route does not open an HTTP/3 connection.
-        let error = client.websocket(&ws_url).send().await.unwrap_err();
+        // An adaptive upgrade does not open an HTTP/3 connection.
+        let error = adaptive(&url).send().await.unwrap_err();
         assert!(error.is_connect(), "{error:?}");
         assert_eq!(server.connections(), 0);
 
-        let response = client.get(&http_url).send().await.unwrap();
+        let response = client.get(&url).send().await.unwrap();
         assert_eq!(response.version(), Version::HTTP_3);
         response.bytes().await.unwrap();
         assert_eq!(server.connections(), 1);
 
         // The default route reuses the connection only if its peer enabled extended CONNECT.
-        let result = client.websocket(&ws_url).send().await;
+        let result = adaptive(&url).send().await;
         if enabled {
-            ping(result.unwrap()).await;
+            let response = result.unwrap();
+            assert_eq!(response.version(), Version::HTTP_3);
+            ping(response).await;
 
             // Explicit HTTP/1.1 must still try TCP, even with HTTP/3 available.
-            let error = client
-                .websocket(&ws_url)
+            let error = http1_upgrade(&client, &url)
                 .version(Version::HTTP_11)
                 .send()
                 .await
@@ -694,12 +642,15 @@ async fn websocket_reuses_established_http3_with_extended_connect() {
 
         // Explicit HTTP/3 shares the client's group; a known refusal fails before sending.
         let result = client
-            .websocket(&ws_url)
+            .request(Method::CONNECT, &url)
+            .upgrade(Upgrade::extended_connect(Protocol::WEBSOCKET))
             .version(Version::HTTP_3)
             .send()
             .await;
         if enabled {
-            ping(result.unwrap()).await;
+            let response = result.unwrap();
+            assert_eq!(response.version(), Version::HTTP_3);
+            ping(response).await;
         } else {
             let error = format!("{:?}", result.unwrap_err());
             assert!(
