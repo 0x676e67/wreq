@@ -4,8 +4,11 @@ mod support;
 use std::{net::Ipv4Addr, time::Duration};
 
 use pretty_env_logger::env_logger;
-use support::{layer::DelayLayer, server};
-use wreq::Client;
+use support::{
+    layer::{DelayLayer, counting_client},
+    server,
+};
+use wreq::{Client, Layer};
 
 #[tokio::test]
 async fn client_timeout() {
@@ -19,17 +22,14 @@ async fn client_timeout() {
         }
     });
 
-    let client = Client::builder_tokio()
-        .timeout(Duration::from_millis(100))
-        .no_proxy()
-        .build()
-        .unwrap();
-
     let url = format!("http://{}/slow", server.addr());
-    let err = client.get(&url).send().await.unwrap_err();
+    for builder in [Client::builder_tokio().no_proxy(), counting_client()] {
+        let client = builder.timeout(Duration::from_millis(100)).build().unwrap();
+        let err = client.get(&url).send().await.unwrap_err();
 
-    assert!(err.is_timeout());
-    assert_eq!(err.uri().map(|u| u.to_string()), Some(url));
+        assert!(err.is_request() && err.is_timeout(), "{err:?}");
+        assert_eq!(err.uri().unwrap(), url.as_str());
+    }
 }
 
 #[tokio::test]
@@ -329,4 +329,41 @@ async fn response_body_timeout_forwards_size_hint() {
         .expect("response");
 
     assert_eq!(res.content_length(), Some(5));
+}
+
+#[tokio::test]
+async fn read_timeout_applies_to_layer_response_bodies() {
+    use futures_util::StreamExt;
+    use http_body_util::{BodyStream, StreamBody};
+    use tower::util::MapResponseLayer;
+
+    let _ = env_logger::try_init();
+
+    let server = server::http(|_| async { http::Response::new("Hello".into()) });
+    let url = format!("http://{}/slow", server.addr());
+    let delay = MapResponseLayer::new(|res: http::Response<wreq::Body>| {
+        res.map(|body| {
+            StreamBody::new(BodyStream::new(body).then(|frame| async move {
+                tokio::time::sleep(Duration::from_millis(300)).await;
+                frame
+            }))
+        })
+    });
+    for (stage, layer) in [
+        ("client", Layer::Client(delay.clone())),
+        ("content", Layer::Content(delay.clone())),
+        ("exchange", Layer::Exchange(delay)),
+    ] {
+        let client = counting_client()
+            .layer(layer)
+            .read_timeout(Duration::from_millis(100))
+            .build()
+            .unwrap();
+        let res = client.get(&url).send().await.unwrap();
+        let err = res.text().await.unwrap_err();
+        assert!(
+            err.is_body() && err.is_timeout(),
+            "{stage}: expected body timeout, got {err:?}"
+        );
+    }
 }

@@ -68,6 +68,8 @@ where
             config.pool_config,
             proto,
         ),
+        https_only: config.https_only,
+        response_uri: config.response_uri,
         version: RequestConfig::new(config.version),
         config: RequestConfig::new(config.config),
         #[cfg(feature = "cookies")]
@@ -207,6 +209,39 @@ fn entry_checks_reject_requests_and_strip_userinfo_before_keying() {
     assert!(
         matches!(userinfo.plan, Plan::Standard { key: Some(other), protocol: None } if other == key)
     );
+
+    #[cfg(feature = "http3")]
+    {
+        let mut h3 = svc.clone();
+        h3.version = RequestConfig::new(Some(Version::HTTP_3));
+        h3.https_only = true;
+        let connect = |authority: &'static str| {
+            http::Request::connect(authority)
+                .body(Body::default())
+                .unwrap()
+        };
+        let mut secure = connect("localhost:443");
+        let dispatch = h3.prepare(&mut secure).unwrap();
+        assert_eq!(secure.uri(), "https://localhost:443/");
+        assert_eq!(dispatch.target.uri(), secure.uri());
+
+        let mut clear = connect("localhost:80");
+        let error = h3
+            .prepare(&mut clear)
+            .err()
+            .unwrap()
+            .downcast::<crate::Error>()
+            .unwrap();
+        assert!(error.is_builder());
+        assert_eq!(clear.uri(), "http://localhost:80/");
+        assert_eq!(error.uri(), Some(clear.uri()));
+
+        h3.https_only = false;
+        assert_eq!(
+            h3.prepare(&mut clear).err().unwrap().to_string(),
+            "client error (UserUnsupportedVersion): HTTP/3 requires an https URI"
+        );
+    }
 
     let prepare_upgrade = |method: Method,
                            request_version: Option<Version>,

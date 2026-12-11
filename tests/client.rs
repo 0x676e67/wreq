@@ -1002,12 +1002,12 @@ async fn request_version_configuration_survives_clone_and_conversion() {
 
     let layered_client = Client::builder_tokio()
         .http2_only()
-        .layer(tower::util::MapRequestLayer::new(
+        .layer(wreq::Layer::Client(tower::util::MapRequestLayer::new(
             |mut request: http::Request<wreq::Body>| {
                 *request.version_mut() = http::Version::HTTP_11;
                 request
             },
-        ))
+        )))
         .build()
         .unwrap();
     let resp = layered_client
@@ -1041,12 +1041,12 @@ async fn http1_connection_rejects_http3_wire_version() {
     let server = server::http(|_| async { http::Response::default() });
     let client = Client::builder_tokio()
         .no_proxy()
-        .layer(tower::util::MapRequestLayer::new(
+        .layer(wreq::Layer::Client(tower::util::MapRequestLayer::new(
             |mut request: http::Request<wreq::Body>| {
                 *request.version_mut() = Version::HTTP_3;
                 request
             },
-        ))
+        )))
         .build()
         .unwrap();
     // HTTP/1 connections reject a non-HTTP/1 wire version instead of encoding it.

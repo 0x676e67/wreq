@@ -1,14 +1,23 @@
+#![cfg(feature = "tokio-rt")]
+
 use std::{
     future::Future,
+    marker::PhantomData,
     pin::Pin,
-    task::{Context, Poll},
+    sync::{
+        Arc,
+        atomic::{AtomicU64, Ordering},
+    },
+    task::{Context, Poll, ready},
     time::Duration,
 };
 
+use bytes::Bytes;
 use futures::future::BoxFuture;
+use http_body::{Body as HttpBody, Frame, SizeHint};
 use pin_project_lite::pin_project;
 use tokio::time::Sleep;
-use tower::{BoxError, Layer, Service};
+use tower::{BoxError, Layer, Service, util::MapResponseLayer};
 
 /// This tower layer injects an arbitrary delay before calling downstream layers.
 #[derive(Clone)]
@@ -186,5 +195,96 @@ where
             let _permit = semaphore.acquire_owned().await.unwrap();
             inner.call(req).await
         })
+    }
+}
+
+/// Shared byte count stored in response extensions by [`counting_layer`].
+#[allow(unused)]
+pub struct ByteCount<Tag>(Arc<AtomicU64>, PhantomData<fn() -> Tag>);
+
+#[allow(unused)]
+impl<Tag> ByteCount<Tag> {
+    pub fn load(&self) -> u64 {
+        self.0.load(Ordering::Acquire)
+    }
+}
+
+impl<Tag> Clone for ByteCount<Tag> {
+    fn clone(&self) -> Self {
+        Self(self.0.clone(), PhantomData)
+    }
+}
+
+pub struct ClientTag;
+pub struct ContentTag;
+pub struct ExchangeTag;
+
+#[allow(unused)]
+pub fn counting_client() -> wreq::ClientBuilder {
+    use wreq::Layer;
+
+    wreq::Client::builder_tokio()
+        .layer(Layer::Client(counting_layer::<ClientTag>()))
+        .layer(Layer::Content(counting_layer::<ContentTag>()))
+        .layer(Layer::Exchange(counting_layer::<ExchangeTag>()))
+        .no_proxy()
+}
+
+/// Returns a layer that wraps response bodies in [`CountingBody`] and records a [`ByteCount<Tag>`]
+/// handle in response extensions.
+#[allow(unused)]
+pub fn counting_layer<Tag: 'static>() -> MapResponseLayer<
+    impl Fn(http::Response<wreq::Body>) -> http::Response<CountingBody<wreq::Body>> + Clone,
+> {
+    MapResponseLayer::new(|mut res: http::Response<wreq::Body>| {
+        let count = Arc::new(AtomicU64::new(0));
+        res.extensions_mut()
+            .insert(ByteCount::<Tag>(count.clone(), PhantomData));
+        res.map(|body| CountingBody::new(body, count))
+    })
+}
+
+pin_project! {
+    pub struct CountingBody<B> {
+        #[pin]
+        body: B,
+        count: Arc<AtomicU64>,
+    }
+}
+
+#[allow(unused)]
+impl<B> CountingBody<B> {
+    pub fn new(body: B, count: Arc<AtomicU64>) -> Self {
+        Self { body, count }
+    }
+}
+
+impl<B> HttpBody for CountingBody<B>
+where
+    B: HttpBody<Data = Bytes>,
+{
+    type Data = Bytes;
+    type Error = B::Error;
+
+    fn poll_frame(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+    ) -> Poll<Option<Result<Frame<Self::Data>, Self::Error>>> {
+        let this = self.project();
+        let frame = ready!(this.body.poll_frame(cx));
+        if let Some(Ok(ref frame)) = frame
+            && let Some(data) = frame.data_ref()
+        {
+            this.count.fetch_add(data.len() as u64, Ordering::Release);
+        }
+        Poll::Ready(frame)
+    }
+
+    fn size_hint(&self) -> SizeHint {
+        self.body.size_hint()
+    }
+
+    fn is_end_stream(&self) -> bool {
+        self.body.is_end_stream()
     }
 }

@@ -6,7 +6,6 @@ mod scope;
 use std::{error::Error as StdError, future::Ready, sync::Arc, time::Duration};
 
 use http::{Request, Response};
-use netty::body::Incoming;
 use tower::{
     BoxError,
     retry::{
@@ -49,12 +48,14 @@ impl RetryPolicy {
 
 type Req = Request<Body>;
 
-type Res = Response<Incoming>;
-
-impl Policy<Req, Res, BoxError> for RetryPolicy {
+impl<B> Policy<Req, Response<B>, BoxError> for RetryPolicy {
     type Future = Ready<()>;
 
-    fn retry(&mut self, req: &mut Req, result: &mut Result<Res, BoxError>) -> Option<Self::Future> {
+    fn retry(
+        &mut self,
+        req: &mut Req,
+        result: &mut Result<Response<B>, BoxError>,
+    ) -> Option<Self::Future> {
         match self.classifier.classify(req, result) {
             Action::Success => {
                 trace!(
@@ -99,7 +100,7 @@ impl Policy<Req, Res, BoxError> for RetryPolicy {
     }
 
     fn clone_request(&mut self, req: &Req) -> Option<Req> {
-        if self.retry_cnt > 0 && !self.scope.applies_to(req) {
+        if self.retry_cnt == 0 && !self.scope.applies_to(req) {
             trace!("not in scope, not retrying");
             return None;
         }
@@ -122,50 +123,36 @@ impl Policy<Req, Res, BoxError> for RetryPolicy {
 }
 
 /// Recognizes protocol rejections that guarantee no application processing.
+#[cfg(any(feature = "http2", feature = "http3"))]
 fn is_retryable_error(err: &(dyn StdError + 'static)) -> bool {
+    let Some(transport) = err
+        .downcast_ref::<crate::client::error::Error>()
+        .and_then(StdError::source)
+        .and_then(|source| source.downcast_ref::<netty::Error>())
+    else {
+        return false;
+    };
+
+    // Rejected streams and requests excluded by HTTP/3 GOAWAY were not processed.
+    // https://www.rfc-editor.org/rfc/rfc9114.html#section-4.1.1
     #[cfg(feature = "http3")]
-    {
-        // Rejected streams and requests excluded by GOAWAY were not processed.
-        // https://www.rfc-editor.org/rfc/rfc9114.html#section-4.1.1
-        let mut source = Some(err);
-        while let Some(error) = source {
-            if let Some(error) = error.downcast_ref::<netty::Error>()
-                && error.is_h3_request_rejected()
-            {
-                return true;
-            }
-            source = error.source();
-        }
+    if transport.is_h3_request_rejected() {
+        return true;
     }
-
     #[cfg(feature = "http2")]
+    if let Some(err) = transport
+        .source()
+        .and_then(|source| source.downcast_ref::<http2::Error>())
     {
-        let err = if let Some(err) = err.source() {
-            err
-        } else {
-            return false;
-        };
-
-        if let Some(cause) = err.source()
-            && let Some(err) = cause.downcast_ref::<http2::Error>()
-        {
-            // They sent us a graceful shutdown, try with a new connection!
-            if err.is_go_away() && err.is_remote() && err.reason() == Some(http2::Reason::NO_ERROR)
-            {
-                return true;
-            }
-
-            // REFUSED_STREAM was sent from the server, which is safe to retry.
-            // https://www.rfc-editor.org/rfc/rfc9113.html#section-8.7-3.2
-            if err.is_reset()
-                && err.is_remote()
-                && err.reason() == Some(http2::Reason::REFUSED_STREAM)
-            {
-                return true;
-            }
-        }
+        // https://www.rfc-editor.org/rfc/rfc9113.html#section-8.7
+        return err.is_remote()
+            && ((err.is_reset() && err.reason() == Some(http2::Reason::REFUSED_STREAM))
+                || (err.is_go_away() && err.reason() == Some(http2::Reason::NO_ERROR)));
     }
-    #[cfg(not(any(feature = "http2", feature = "http3")))]
-    let _ = err;
+    false
+}
+
+#[cfg(not(any(feature = "http2", feature = "http3")))]
+fn is_retryable_error(_: &(dyn StdError + 'static)) -> bool {
     false
 }

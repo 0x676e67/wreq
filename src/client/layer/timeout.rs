@@ -8,11 +8,13 @@ use std::{
     time::Duration,
 };
 
+use bytes::Bytes;
 use http::{Request, Response};
 use tower::{BoxError, Layer, Service};
 
-use self::{body::TimeoutBody, future::ResponseFuture};
+use self::future::ResponseFuture;
 use crate::{
+    Body,
     config::{RequestConfig, impl_request_config_value},
     rt::{DynRuntime, Timer as _},
 };
@@ -84,8 +86,11 @@ pub struct Timeout<T> {
 impl<ReqBody, ResBody, S> Service<Request<ReqBody>> for Timeout<S>
 where
     S: Service<Request<ReqBody>, Response = Response<ResBody>, Error = BoxError>,
+    ResBody: http_body::Body + Send + Sync + 'static,
+    ResBody::Data: Into<Bytes>,
+    ResBody::Error: Into<BoxError>,
 {
-    type Response = Response<TimeoutBody<ResBody>>;
+    type Response = Response<Body>;
     type Error = BoxError;
     type Future = ResponseFuture<S::Future>;
 

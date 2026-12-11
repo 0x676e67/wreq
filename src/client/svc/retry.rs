@@ -72,7 +72,7 @@ pub(in crate::client) trait Attempt {
 #[must_use = "futures do nothing unless you `.await` or poll them"]
 pub(in crate::client) struct Retry<A: Attempt> {
     attempt: A,
-    uri: Uri,
+    pub(super) uri: Uri,
     version: Version,
     #[cfg(feature = "cookies")]
     had_cookie: bool,
