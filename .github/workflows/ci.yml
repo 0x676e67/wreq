@@ -138,7 +138,7 @@ jobs:
         with:
           go-version: stable
           cache: false
-      - uses: taiki-e/install-action@v2.90.11
+      - uses: taiki-e/install-action@v2.90.16
         with:
           tool: cargo-nextest
       # Test builds also enable dev-dependency features such as Tokio `net` and QUIC
