@@ -87,6 +87,16 @@ pub(super) fn builder<L>(layers: Layers<L>) -> Builder<L, Identity, Identity> {
     Builder { stack }
 }
 
+/// Converts a Tower middleware layer or staged [`Layer`] for [`ClientBuilder::layer`].
+///
+/// Bare Tower layers default to [`Layer::Client`]. Wrap a layer in [`Layer::Content`] or
+/// [`Layer::Exchange`] to insert it at an inner stage.
+///
+/// This trait is sealed and cannot be implemented outside `wreq`.
+///
+/// [`ClientBuilder::layer`]: crate::ClientBuilder::layer
+pub trait IntoLayer: sealed::IntoLayerSealed {}
+
 /// Selects where Tower middleware runs during a client request.
 ///
 /// Requests pass through [`Client`](Self::Client), [`Content`](Self::Content), then
@@ -438,5 +448,49 @@ where
                 .get_or_insert_with(|| RequestUri(mem::take(this.uri)));
             res
         })
+    }
+}
+
+/// Sealing boundary and conversions backing [`IntoLayer`].
+mod sealed {
+    use super::{BoxedClientService, IntoLayer, Layer};
+
+    /// Internal conversion trait behind the public sealed [`IntoLayer`] interface.
+    ///
+    /// Sealing prevents external implementations from assigning per-type default stages,
+    /// which would overlap with the blanket implementation for bare `tower::Layer` values.
+    /// [`Layer`] must remain without a `tower::Layer<BoxedClientService>` implementation so
+    /// the explicit-stage and bare-layer implementations stay disjoint.
+    pub trait IntoLayerSealed {
+        /// Concrete Tower layer type forwarded to `Layer::boxed`.
+        type Layer;
+
+        /// Preserves an explicit [`Layer`] stage, or wraps a bare layer in [`Layer::Client`].
+        fn into_layer(self) -> Layer<Self::Layer>;
+    }
+
+    impl<L> IntoLayer for Layer<L> {}
+
+    impl<L> IntoLayerSealed for Layer<L> {
+        type Layer = L;
+
+        #[inline]
+        fn into_layer(self) -> Layer<L> {
+            self
+        }
+    }
+
+    impl<L> IntoLayer for L where L: tower::Layer<BoxedClientService> {}
+
+    impl<L> IntoLayerSealed for L
+    where
+        L: tower::Layer<BoxedClientService>,
+    {
+        type Layer = L;
+
+        #[inline]
+        fn into_layer(self) -> Layer<L> {
+            Layer::Client(self)
+        }
     }
 }

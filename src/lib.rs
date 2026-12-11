@@ -295,7 +295,7 @@ pub use self::{
         Client, ClientBuilder,
         body::Body,
         emulate::{Emulation, EmulationBuilder, IntoEmulation},
-        layer::Layer,
+        layer::{IntoLayer, Layer},
         request::{Request, RequestBuilder},
         response::Response,
         upgrade::Upgraded,
