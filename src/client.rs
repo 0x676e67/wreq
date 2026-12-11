@@ -238,7 +238,7 @@ impl Client {
                 http1_options: None,
                 #[cfg(feature = "http2")]
                 http2_options: None,
-                layers: Layers::default(),
+                layers: Layers::new(),
                 connector_layers: Vec::new(),
                 tls_sni: true,
                 tls_info: false,
@@ -522,7 +522,7 @@ impl ClientBuilder {
                 .build(connector)
         };
 
-        let client = layer::builder(&config.layers)
+        let client = layer::builder(config.layers)
             .layer(TimeoutLayer::new(config.timer, config.timeout_options))
             .with_client_layers()
             .layer(ConfigServiceLayer::new(
