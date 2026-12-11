@@ -274,7 +274,7 @@ dependencies = [
 [[package]]
 name = "btls"
 version = "0.5.6"
-source = "git+https://github.com/0x676e67/btls?branch=main#d88da9f11b2cc0384aae816f4aab103b783ca336"
+source = "git+https://github.com/0x676e67/btls?branch=main#bfa08724cc51908c0697129ae73951361ec1a662"
 dependencies = [
  "bitflags",
  "btls-sys",
@@ -286,7 +286,7 @@ dependencies = [
 [[package]]
 name = "btls-sys"
 version = "0.5.6"
-source = "git+https://github.com/0x676e67/btls?branch=main#d88da9f11b2cc0384aae816f4aab103b783ca336"
+source = "git+https://github.com/0x676e67/btls?branch=main#bfa08724cc51908c0697129ae73951361ec1a662"
 dependencies = [
  "bindgen",
  "cmake",
@@ -1412,7 +1412,7 @@ dependencies = [
 [[package]]
 name = "http3"
 version = "0.2.0"
-source = "git+https://github.com/0x676e67/http3?rev=94355eb53bc133af1a9626a8fa6dcf3069ee1959#94355eb53bc133af1a9626a8fa6dcf3069ee1959"
+source = "git+https://github.com/0x676e67/http3?rev=01f5c9c38943c7c18bbf53d33174344026d74b1b#01f5c9c38943c7c18bbf53d33174344026d74b1b"
 dependencies = [
  "bytes",
  "fastrand",
@@ -1427,7 +1427,7 @@ dependencies = [
 [[package]]
 name = "http3-datagram"
 version = "0.2.0"
-source = "git+https://github.com/0x676e67/http3?rev=94355eb53bc133af1a9626a8fa6dcf3069ee1959#94355eb53bc133af1a9626a8fa6dcf3069ee1959"
+source = "git+https://github.com/0x676e67/http3?rev=01f5c9c38943c7c18bbf53d33174344026d74b1b#01f5c9c38943c7c18bbf53d33174344026d74b1b"
 dependencies = [
  "bytes",
  "http3",
@@ -1436,7 +1436,7 @@ dependencies = [
 [[package]]
 name = "http3-quic"
 version = "0.2.0"
-source = "git+https://github.com/0x676e67/http3?rev=94355eb53bc133af1a9626a8fa6dcf3069ee1959#94355eb53bc133af1a9626a8fa6dcf3069ee1959"
+source = "git+https://github.com/0x676e67/http3?rev=01f5c9c38943c7c18bbf53d33174344026d74b1b#01f5c9c38943c7c18bbf53d33174344026d74b1b"
 dependencies = [
  "bytes",
  "futures-util",
@@ -1986,7 +1986,7 @@ checksum = "27b02d87554356db9e9a873add8782d4ea6e3e58ea071a9adb9a2e8ddb884a8b"
 [[package]]
 name = "netty"
 version = "0.2.5"
-source = "git+https://github.com/0x676e67/netty?branch=main#69b1e15faa036bacdebe320d15ef877e40299b09"
+source = "git+https://github.com/0x676e67/netty?branch=main#921432bf5d3a7531d9764c4c0e81f9e5a29e5d0f"
 dependencies = [
  "bytes",
  "futures-channel",
@@ -3244,7 +3244,7 @@ dependencies = [
 [[package]]
 name = "tokio-btls"
 version = "0.5.6"
-source = "git+https://github.com/0x676e67/btls?branch=main#d88da9f11b2cc0384aae816f4aab103b783ca336"
+source = "git+https://github.com/0x676e67/btls?branch=main#bfa08724cc51908c0697129ae73951361ec1a662"
 dependencies = [
  "btls",
  "btls-sys",
