@@ -22,7 +22,11 @@ use std::{
 
 use bytes::Bytes;
 use http::header::{HeaderMap, HeaderValue, USER_AGENT};
-use tower::{BoxError, Service, retry::RetryLayer, util::BoxCloneSyncServiceLayer};
+use tower::{
+    BoxError, Service, ServiceExt,
+    retry::RetryLayer,
+    util::{BoxCloneSyncServiceLayer, Either},
+};
 
 #[cfg(any(
     feature = "gzip",
@@ -34,9 +38,9 @@ use self::layer::decoder::{AcceptEncoding, DecompressionLayer};
 use self::{
     body::Body,
     emulate::IntoEmulation,
-    future::{ClientFuture, Pending},
+    future::Pending,
     layer::{
-        BoxedClientLayer, BoxedClientService, Layer, Layers,
+        BoxedClientLayer, BoxedClientService, ClientService, Layer, Layers,
         client::HttpClient,
         config::ConfigServiceLayer,
         redirect::FollowRedirectLayer,
@@ -88,7 +92,7 @@ use crate::{
 ///
 /// [`Rc`]: std::rc::Rc
 #[derive(Clone)]
-pub struct Client(Arc<dyn Fn(http::Request<Body>) -> ClientFuture + Send + Sync>);
+pub struct Client(Arc<Either<ClientService, BoxedClientService>>);
 
 /// A [`ClientBuilder`] can be used to create a [`Client`] with custom configuration.
 #[must_use]
@@ -356,7 +360,7 @@ impl Client {
         let req = http::Request::<Body>::from(request);
         Pending::Request {
             uri: Some(req.uri().clone()),
-            fut: (self.0)(req),
+            fut: Box::pin((*self.0).clone().oneshot(req)),
         }
     }
 }
@@ -549,7 +553,7 @@ impl ClientBuilder {
             .layer(RetryLayer::new(RetryPolicy::new(config.retry_policy)))
             .build(service);
 
-        Ok(client)
+        Ok(Client(Arc::new(client)))
     }
 
     // Higher-level options

@@ -20,35 +20,69 @@ pub mod timeout;
 use std::{
     mem,
     pin::Pin,
-    sync::Arc,
     task::{Context, Poll},
 };
 
 use bytes::Bytes;
-use futures_util::TryFutureExt;
 use http::{Request, Response, Uri};
 use pin_project_lite::pin_project;
-use tower::{BoxError, Service, ServiceExt, layer::util::Stack, util::BoxCloneSyncService};
+use tower::{
+    BoxError, Service, ServiceExt,
+    layer::{
+        layer_fn,
+        util::{Identity, Stack},
+    },
+    retry::Retry,
+    util::{BoxCloneSyncService, BoxCloneSyncServiceLayer, Either},
+};
 
-use super::Client;
-use crate::{Body, ext::RequestUri};
+use self::{
+    client::HttpClient, config::ConfigService, redirect::FollowRedirect, retry::RetryPolicy,
+    timeout::Timeout,
+};
+use crate::{Body, conn::connector::Connector, ext::RequestUri};
+
+cfg_select! {
+    any(
+        feature = "gzip",
+        feature = "brotli",
+        feature = "zstd",
+        feature = "deflate"
+    ) => {
+        type MaybeDecompression<S> = decoder::Decompression<S>;
+    }
+    _ => {
+        type MaybeDecompression<S> = S;
+    }
+}
+
+/// Concrete service stack when no custom middleware is registered.
+pub(super) type ClientService = Timeout<
+    ConfigService<
+        MaybeDecompression<FollowRedirect<Retry<RetryPolicy, HttpClient<Connector, Body>>>>,
+    >,
+>;
 
 /// Erased service with a uniform response body at custom middleware boundaries.
 pub(super) type BoxedClientService =
     BoxCloneSyncService<http::Request<Body>, http::Response<Body>, BoxError>;
 
-/// Builds a user service, optionally supplying the response URI to an outer sibling.
-pub(super) type BoxedClientLayer =
-    Box<dyn Fn(BoxedClientService, bool) -> BoxedClientService + Send + Sync>;
+/// Builds a user service. Inner siblings (right) preserve the URI forwarded by their caller.
+pub(super) type BoxedClientLayer = BoxCloneSyncServiceLayer<
+    Either<BoxedClientService, BoxedClientService>,
+    Request<Body>,
+    Response<Body>,
+    BoxError,
+>;
 
 /// Takes the registered middleware and assembles it around the transport at build time.
-pub(super) fn builder<L>(layers: Layers<L>) -> Builder<L, DispatchLayer> {
-    Builder {
-        outer: DispatchLayer {
-            has_layers: !layers.is_empty(),
-        },
-        layers,
-    }
+pub(super) fn builder<L>(layers: Layers<L>) -> Builder<L, Identity, DispatchLayer> {
+    let stack = if layers.is_empty() {
+        Either::Left(Identity::new())
+    } else {
+        Either::Right((DispatchLayer, layers))
+    };
+    Builder { stack }
 }
 
 /// Selects where Tower middleware runs during a client request.
@@ -102,15 +136,12 @@ pub(super) struct Layers<L> {
 
 /// Records layers in request order. Only the selected stack is constructed.
 #[must_use = "call build to assemble the client service"]
-pub(super) struct Builder<L, Outer> {
-    outer: Outer,
-    layers: Layers<L>,
+pub(super) struct Builder<L, Plain, Custom> {
+    stack: Either<Plain, (Custom, Layers<L>)>,
 }
 
-/// Converts the assembled service into the client's per-request dispatcher.
-pub(super) struct DispatchLayer {
-    has_layers: bool,
-}
+/// Boxes the completed custom stack and maps external timeout errors.
+pub(super) struct DispatchLayer;
 
 /// User middleware at one boundary, from the innermost layer out.
 struct Stage<L> {
@@ -157,17 +188,18 @@ impl<L> Layer<L> {
         B::Data: Into<Bytes>,
         B::Error: Into<BoxError>,
     {
-        self.map(|layer| -> BoxedClientLayer {
-            Box::new(move |inner, has_outer_sibling| {
-                let service = layer
-                    .layer(inner)
-                    .map_response(|res| res.map(Body::wrap_incoming));
-                if has_outer_sibling {
-                    BoxedClientService::new(WithRequestUri(service))
-                } else {
-                    BoxedClientService::new(service)
+        self.map(|layer| {
+            BoxedClientLayer::new(layer_fn(move |input| {
+                let wrap = |inner| {
+                    layer
+                        .layer(inner)
+                        .map_response(|res| res.map(Body::wrap_incoming))
+                };
+                match input {
+                    Either::Left(inner) => Either::Left(wrap(inner)),
+                    Either::Right(inner) => Either::Right(WithRequestUri(wrap(inner))),
                 }
-            })
+            }))
         })
     }
 
@@ -216,58 +248,63 @@ impl<L> Layers<L> {
 
 // ===== impl Builder =====
 
-impl<L, Outer> Builder<L, Outer> {
+impl<L, Plain, Custom> Builder<L, Plain, Custom> {
     /// Adds an inner layer. Earlier layers receive requests first.
     #[inline]
-    pub(super) fn layer<T>(self, layer: T) -> Builder<L, Stack<T, Outer>> {
-        Builder {
-            outer: Stack::new(layer, self.outer),
-            layers: self.layers,
-        }
+    pub(super) fn layer<T>(self, layer: T) -> Builder<L, Stack<T, Plain>, Stack<T, Custom>> {
+        let stack = match self.stack {
+            Either::Left(outer) => Either::Left(Stack::new(layer, outer)),
+            Either::Right((outer, layers)) => Either::Right((Stack::new(layer, outer), layers)),
+        };
+        Builder { stack }
     }
 
     /// Inserts middleware that wraps a logical client call.
     #[inline]
-    pub(super) fn with_client_layers(self) -> Builder<L, AtStage<L, Outer>> {
+    pub(super) fn with_client_layers(self) -> Builder<L, Plain, AtStage<L, Custom>> {
         self.stage(|layers| &mut layers.client)
     }
 
     /// Inserts middleware that observes the encoded response body.
     #[inline]
-    pub(super) fn with_content_layers(self) -> Builder<L, AtStage<L, Outer>> {
+    pub(super) fn with_content_layers(self) -> Builder<L, Plain, AtStage<L, Custom>> {
         self.stage(|layers| &mut layers.content)
     }
 
     /// Inserts middleware that wraps each redirect hop and its transport retries.
     #[inline]
-    pub(super) fn with_exchange_layers(self) -> Builder<L, AtStage<L, Outer>> {
+    pub(super) fn with_exchange_layers(self) -> Builder<L, Plain, AtStage<L, Custom>> {
         self.stage(|layers| &mut layers.exchange)
     }
 
     fn stage(
-        mut self,
+        self,
         select: impl FnOnce(&mut Layers<L>) -> &mut Vec<L>,
-    ) -> Builder<L, AtStage<L, Outer>> {
-        let layers = mem::take(select(&mut self.layers));
-        Builder {
-            outer: AtStage {
-                stage: Stage {
-                    layers,
-                    has_inner_layers: !self.layers.is_empty(),
-                },
-                outer: self.outer,
-            },
-            layers: self.layers,
-        }
+    ) -> Builder<L, Plain, AtStage<L, Custom>> {
+        let stack = match self.stack {
+            Either::Left(outer) => Either::Left(outer),
+            Either::Right((outer, mut layers)) => {
+                let stage = Stage {
+                    layers: mem::take(select(&mut layers)),
+                    has_inner_layers: !layers.is_empty(),
+                };
+                Either::Right((AtStage { stage, outer }, layers))
+            }
+        };
+        Builder { stack }
     }
 
     /// Applies the recorded layers to the transport.
     #[must_use]
-    pub(super) fn build<S>(self, service: S) -> Outer::Service
+    pub(super) fn build<S>(self, service: S) -> Either<Plain::Service, Custom::Service>
     where
-        Outer: tower::Layer<S>,
+        Plain: tower::Layer<S>,
+        Custom: tower::Layer<S>,
     {
-        self.outer.layer(service)
+        match self.stack {
+            Either::Left(outer) => Either::Left(outer.layer(service)),
+            Either::Right((outer, _)) => Either::Right(outer.layer(service)),
+        }
     }
 }
 
@@ -281,17 +318,10 @@ where
         + Sync
         + 'static,
 {
-    type Service = Client;
+    type Service = BoxedClientService;
 
-    fn layer(&self, service: S) -> Client {
-        let send = move |req| service.clone().oneshot(req);
-        if self.has_layers {
-            Client(Arc::new(move |req| {
-                Box::pin(send(req).map_err(crate::error::map_timeout_to_request_error))
-            }))
-        } else {
-            Client(Arc::new(move |req| Box::pin(send(req))))
-        }
+    fn layer(&self, service: S) -> Self::Service {
+        BoxedClientService::new(service.map_err(crate::error::map_timeout_to_request_error))
     }
 }
 
@@ -317,7 +347,7 @@ where
 
 impl<S, B, L> tower::Layer<S> for Stage<L>
 where
-    L: Fn(BoxedClientService, bool) -> BoxedClientService,
+    L: tower::Layer<Either<BoxedClientService, BoxedClientService>, Service = BoxedClientService>,
     S: Service<Request<Body>, Response = Response<B>, Error = BoxError>
         + Clone
         + Send
@@ -332,17 +362,18 @@ where
 
     fn layer(&self, service: S) -> Self::Service {
         let service = service.map_response(|res: Response<B>| res.map(Body::wrap_incoming));
-        let mut service = if self.has_inner_layers {
+        let service = if self.has_inner_layers {
             BoxedClientService::new(WithRequestUri(service))
         } else {
             BoxedClientService::new(service)
         };
-        let mut remaining = self.layers.as_slice();
-        while let Some((layer, outer)) = remaining.split_first() {
-            service = layer(service, !outer.is_empty());
-            remaining = outer;
-        }
-        service
+        let Some((outermost, inner_layers)) = self.layers.split_last() else {
+            return service;
+        };
+        let service = inner_layers
+            .iter()
+            .fold(service, |inner, layer| layer.layer(Either::Right(inner)));
+        outermost.layer(Either::Left(service))
     }
 }
 
