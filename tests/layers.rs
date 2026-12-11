@@ -353,7 +353,7 @@ async fn client_content_and_exchange_layers_count_plain_bodies_and_preserve_orde
     };
     let client = counting_client()
         .layer(Layer::Client(record("client-1")))
-        .layer(Layer::Client(record("client-2")))
+        .layer(record("client-2"))
         .layer(Layer::Content(record("content-1")))
         .layer(Layer::Content(record("content-2")))
         .layer(Layer::Exchange(record("exchange-1")))

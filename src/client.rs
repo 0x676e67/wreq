@@ -47,7 +47,7 @@ use self::{
     body::Body,
     emulate::IntoEmulation,
     layer::{
-        BoxedClientLayer, BoxedClientService, ClientService, Layer, Layers,
+        BoxedClientLayer, BoxedClientService, ClientService, IntoLayer, Layers,
         config::ConfigServiceLayer,
         redirect::FollowRedirectLayer,
         retry::RetryPolicy,
@@ -1461,7 +1461,10 @@ impl ClientBuilder {
 
     // Tower middleware options
 
-    /// Adds Tower middleware at the given [`Layer`] stage.
+    /// Adds Tower middleware using any [`IntoLayer`] input.
+    ///
+    /// A bare Tower layer defaults to [`Layer::Client`]. Wrap a layer in [`Layer::Content`] or
+    /// [`Layer::Exchange`] to run it at an inner stage.
     ///
     /// Within a stage, the last layer added receives the request first. Its inner service
     /// accepts `http::Request<Body>` and returns `http::Response<Body>`. A layer may return
@@ -1484,16 +1487,22 @@ impl ClientBuilder {
     ///
     /// let client = Client::builder_tokio()
     ///     .timeout(Duration::from_millis(200))
-    ///     .layer(Layer::Client(TimeoutLayer::new(Duration::from_millis(50))))
+    ///     .layer(TimeoutLayer::new(Duration::from_millis(50)))
+    ///     .layer(Layer::Content(tower::layer::util::Identity::new()))
     ///     .build()
     ///     .unwrap();
     /// # }
     /// ```
+    ///
+    /// [`Layer::Client`]: crate::Layer::Client
+    /// [`Layer::Content`]: crate::Layer::Content
+    /// [`Layer::Exchange`]: crate::Layer::Exchange
     #[inline]
-    pub fn layer<L, B>(mut self, layer: Layer<L>) -> ClientBuilder
+    pub fn layer<L, B>(mut self, layer: L) -> ClientBuilder
     where
-        L: tower::Layer<BoxedClientService> + Send + Sync + 'static,
-        L::Service: Service<
+        L: IntoLayer,
+        L::Layer: tower::Layer<BoxedClientService> + Send + Sync + 'static,
+        <L::Layer as tower::Layer<BoxedClientService>>::Service: Service<
                 http::Request<Body>,
                 Response = http::Response<B>,
                 Error = BoxError,
@@ -1506,7 +1515,7 @@ impl ClientBuilder {
         B::Data: Into<Bytes>,
         B::Error: Into<BoxError>,
     {
-        self.config.layers.push(layer.boxed());
+        self.config.layers.push(layer.into_layer().boxed());
         self
     }
 
