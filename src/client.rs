@@ -51,7 +51,7 @@ use self::{
         config::ConfigServiceLayer,
         redirect::FollowRedirectLayer,
         retry::RetryPolicy,
-        timeout::{TimeoutLayer, TimeoutOptions},
+        timeout::{TimeoutLayer, Timeouts},
     },
     pool::PoolStrategy,
     request::{Request, RequestBuilder},
@@ -135,7 +135,7 @@ struct Config {
     retry_policy: retry::Policy,
     redirect_policy: redirect::Policy,
     referer: bool,
-    timeout_options: TimeoutOptions,
+    timeouts: Timeouts,
     https_only: bool,
     layers: Layers<BoxedClientLayer>,
     svc: svc::Config,
@@ -183,7 +183,7 @@ impl Client {
                 retry_policy: retry::Policy::default(),
                 redirect_policy: redirect::Policy::none(),
                 referer: true,
-                timeout_options: TimeoutOptions::default(),
+                timeouts: Timeouts::default(),
                 https_only: false,
                 layers: Layers::new(),
                 svc: svc::Config::default(),
@@ -404,10 +404,7 @@ impl ClientBuilder {
         config.svc.response_uri = !config.layers.is_empty();
 
         let client = layer::builder(config.layers)
-            .layer(TimeoutLayer::new(
-                self.runtime.clone(),
-                config.timeout_options,
-            ))
+            .layer(TimeoutLayer::new(self.runtime.clone(), config.timeouts))
             .with_client_layers()
             .layer(ConfigServiceLayer::new(
                 config.https_only,
@@ -800,7 +797,7 @@ impl ClientBuilder {
     /// Default is no timeout.
     #[inline]
     pub fn timeout(mut self, timeout: Duration) -> ClientBuilder {
-        self.config.timeout_options.total_timeout(timeout);
+        self.config.timeouts.total_timeout(timeout);
         self
     }
 
@@ -811,7 +808,7 @@ impl ClientBuilder {
     /// Default is `None`.
     #[inline]
     pub fn read_timeout(mut self, timeout: Duration) -> ClientBuilder {
-        self.config.timeout_options.read_timeout(timeout);
+        self.config.timeouts.read_timeout(timeout);
         self
     }
 
