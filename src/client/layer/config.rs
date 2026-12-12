@@ -4,7 +4,7 @@ use std::{
 };
 
 use futures_util::future::{self, Either, Ready};
-use http::{HeaderMap, Request, Response, Version};
+use http::{HeaderMap, Request, Response, Uri, Version};
 use netty::http1::Http1Options;
 #[cfg(feature = "http2")]
 use netty::http2::Http2Options;
@@ -91,6 +91,15 @@ impl<S> Layer<S> for ConfigServiceLayer {
     }
 }
 
+/// Checks the URI against the client's scheme policy.
+pub(super) fn validate_scheme(uri: &Uri, https_only: bool) -> crate::Result<()> {
+    if uri.is_https() || (!https_only && uri.is_http()) {
+        Ok(())
+    } else {
+        Err(Error::uri_bad_scheme(uri.clone()))
+    }
+}
+
 // ===== impl ConfigService =====
 
 impl<ReqBody, ResBody, S> Service<Request<ReqBody>> for ConfigService<S>
@@ -108,26 +117,22 @@ where
     }
 
     fn call(&mut self, mut req: Request<ReqBody>) -> Self::Future {
-        let uri = req.uri().clone();
-
-        // check if the request URI scheme is valid.
-        if !(uri.is_http() || uri.is_https()) || (self.config.https_only && !uri.is_https()) {
-            return Either::Right(future::err(Error::uri_bad_scheme(uri.clone()).into()));
+        if let Err(err) = validate_scheme(req.uri(), self.config.https_only) {
+            return Either::Right(future::err(err.into()));
         }
 
-        // check if the request ignores the default headers.
-        if self
-            .config
-            .default_headers
-            .fetch(req.extensions())
-            .copied()
-            .unwrap_or_default()
+        if !self.config.headers.is_empty()
+            && self
+                .config
+                .default_headers
+                .fetch(req.extensions())
+                .copied()
+                .unwrap_or_default()
         {
-            // insert default headers in the request headers
-            // without overwriting already appended headers.
-            let mut dest = self.config.headers.clone();
-            crate::util::replace_headers(&mut dest, std::mem::take(req.headers_mut()));
-            std::mem::swap(req.headers_mut(), &mut dest);
+            // Request headers take precedence, including repeated values.
+            let headers = req.headers_mut();
+            let request_headers = std::mem::replace(headers, self.config.headers.clone());
+            crate::util::replace_headers(headers, request_headers);
         }
 
         // store the original headers in request extensions

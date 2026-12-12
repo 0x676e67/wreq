@@ -26,7 +26,7 @@ use super::{
 };
 use crate::{
     dns::DynResolver,
-    error::{ProxyConnect, map_timeout_to_connector_error},
+    error::{ProxyConnect, map_tower_timeout},
     ext::UriExt,
     proxy::{Intercepted, Matcher as ProxyMatcher, matcher::Intercept},
     rt::Timer,
@@ -208,7 +208,7 @@ impl ConnectorBuilder {
         let service = ServiceBuilder::new()
             .layer(timeout)
             .service(service)
-            .map_err(map_timeout_to_connector_error);
+            .map_err(map_tower_timeout);
 
         let service = MapRequest::new(
             BoxCloneSyncService::new(service),

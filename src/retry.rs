@@ -145,7 +145,7 @@ impl Policy {
 
     /// Set the max retries allowed per request.
     ///
-    /// For each logical (initial) request, only retry up to `max` times.
+    /// Each redirect hop has its own limit of `max` retries.
     ///
     /// This value is used in combination with a token budget that is applied
     /// to all requests. Even if the budget would allow more requests, this
