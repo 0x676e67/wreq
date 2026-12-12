@@ -45,7 +45,7 @@ use self::{
         config::ConfigServiceLayer,
         redirect::FollowRedirectLayer,
         retry::RetryPolicy,
-        timeout::{TimeoutLayer, TimeoutOptions},
+        timeout::{TimeoutLayer, Timeouts},
     },
     request::{Request, RequestBuilder},
     response::Response,
@@ -142,7 +142,7 @@ struct Config {
     retry_policy: retry::Policy,
     redirect_policy: redirect::Policy,
     referer: bool,
-    timeout_options: TimeoutOptions,
+    timeouts: Timeouts,
     #[cfg(feature = "cookies")]
     cookie_store: Option<Arc<dyn cookie::CookieStore>>,
     #[cfg(feature = "hickory-dns")]
@@ -230,7 +230,7 @@ impl Client {
                 retry_policy: retry::Policy::default(),
                 redirect_policy: redirect::Policy::none(),
                 referer: true,
-                timeout_options: TimeoutOptions::default(),
+                timeouts: Timeouts::default(),
                 #[cfg(feature = "hickory-dns")]
                 hickory_dns: cfg!(feature = "hickory-dns"),
                 #[cfg(feature = "cookies")]
@@ -527,7 +527,7 @@ impl ClientBuilder {
         };
 
         let client = layer::builder(config.layers)
-            .layer(TimeoutLayer::new(config.timer, config.timeout_options))
+            .layer(TimeoutLayer::new(config.timer, config.timeouts))
             .with_client_layers()
             .layer(ConfigServiceLayer::new(
                 config.https_only,
@@ -923,7 +923,7 @@ impl ClientBuilder {
     /// Default is no timeout.
     #[inline]
     pub fn timeout(mut self, timeout: Duration) -> ClientBuilder {
-        self.config.timeout_options.total_timeout(timeout);
+        self.config.timeouts.total_timeout(timeout);
         self
     }
 
@@ -934,7 +934,7 @@ impl ClientBuilder {
     /// Default is `None`.
     #[inline]
     pub fn read_timeout(mut self, timeout: Duration) -> ClientBuilder {
-        self.config.timeout_options.read_timeout(timeout);
+        self.config.timeouts.read_timeout(timeout);
         self
     }
 

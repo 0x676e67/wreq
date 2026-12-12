@@ -309,7 +309,7 @@ dependencies = [
 [[package]]
 name = "btls"
 version = "0.5.6"
-source = "git+https://github.com/0x676e67/btls?branch=main#d88da9f11b2cc0384aae816f4aab103b783ca336"
+source = "git+https://github.com/0x676e67/btls?branch=main#bfa08724cc51908c0697129ae73951361ec1a662"
 dependencies = [
  "bitflags",
  "btls-sys",
@@ -321,7 +321,7 @@ dependencies = [
 [[package]]
 name = "btls-sys"
 version = "0.5.6"
-source = "git+https://github.com/0x676e67/btls?branch=main#d88da9f11b2cc0384aae816f4aab103b783ca336"
+source = "git+https://github.com/0x676e67/btls?branch=main#bfa08724cc51908c0697129ae73951361ec1a662"
 dependencies = [
  "bindgen",
  "cmake",
@@ -1517,7 +1517,7 @@ dependencies = [
 [[package]]
 name = "http2"
 version = "0.5.20"
-source = "git+https://github.com/0x676e67/http2?branch=master#3219d38910c22105ea7fc5464696f26589432e9c"
+source = "git+https://github.com/0x676e67/http2?branch=master#ddb99c6db7222b1c3b9c72d1286b22b1dfb32918"
 dependencies = [
  "atomic-waker",
  "bytes",
@@ -1564,9 +1564,9 @@ checksum = "df3b46402a9d5adb4c86a0cf463f42e19994e3ee891101b1841f30a545cb49a9"
 
 [[package]]
 name = "hyper"
-version = "1.13.0"
+version = "1.13.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "229c6ff5584df4c6becbfe00567128bac768c8cd32ebc8a8366bd81ed072e8f3"
+checksum = "0b4103e2402359816f712c8d94e2258d6a1af36030e67bdec27448b22526eb0c"
 dependencies = [
  "atomic-waker",
  "bytes",
@@ -2095,7 +2095,7 @@ checksum = "27b02d87554356db9e9a873add8782d4ea6e3e58ea071a9adb9a2e8ddb884a8b"
 [[package]]
 name = "netty"
 version = "0.2.5"
-source = "git+https://github.com/0x676e67/netty?branch=main#69b1e15faa036bacdebe320d15ef877e40299b09"
+source = "git+https://github.com/0x676e67/netty?branch=main#921432bf5d3a7531d9764c4c0e81f9e5a29e5d0f"
 dependencies = [
  "bytes",
  "futures-channel",
@@ -2425,9 +2425,9 @@ dependencies = [
 
 [[package]]
 name = "psl"
-version = "2.1.273"
+version = "2.1.275"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "664716fc508df0495819754eb19e6e1382596913f430e0aaa4553d1fb2c86a59"
+checksum = "9151cf1844afdc163043e9a92d0f631e0a9bdf3fdb5c5427bab7ca3abe640b71"
 dependencies = [
  "psl-types",
 ]
@@ -2926,9 +2926,9 @@ dependencies = [
 
 [[package]]
 name = "serde_json"
-version = "1.0.156"
+version = "1.0.157"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "5ff6772e1658675ee7446b4443a9723add91340a1081c4e31432767c910f7cc3"
+checksum = "debc07d7854b58dfc9e9b75c1ed833dbc8fa7e5a1458fc0c7e33d217567eb9cc"
 dependencies = [
  "itoa",
  "memchr",
@@ -3302,7 +3302,7 @@ dependencies = [
 [[package]]
 name = "tokio-btls"
 version = "0.5.6"
-source = "git+https://github.com/0x676e67/btls?branch=main#d88da9f11b2cc0384aae816f4aab103b783ca336"
+source = "git+https://github.com/0x676e67/btls?branch=main#bfa08724cc51908c0697129ae73951361ec1a662"
 dependencies = [
  "btls",
  "btls-sys",
