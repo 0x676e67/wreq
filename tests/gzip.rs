@@ -87,11 +87,26 @@ async fn test_accept_encoding_header_is_not_changed_if_set() {
 async fn test_range_requests_use_identity_encoding() {
     let server = server::http(move |req| async move {
         match req.uri().path() {
-            "/range" => {
+            "/start" => {
+                return http::Response::builder()
+                    .status(302)
+                    .header(header::LOCATION, "/range-redirect")
+                    .body(Default::default())
+                    .unwrap();
+            }
+            "/range" | "/range-redirect" => {
                 assert_eq!(req.headers()[header::RANGE], "bytes=0-3");
                 assert_eq!(req.headers()[header::ACCEPT_ENCODING], "identity");
+                if req.uri().path() == "/range-redirect" {
+                    return http::Response::builder()
+                        .status(302)
+                        .header(header::LOCATION, "/regular")
+                        .body(Default::default())
+                        .unwrap();
+                }
             }
             "/regular" => {
+                assert!(!req.headers().contains_key(header::RANGE));
                 assert!(
                     req.headers()[header::ACCEPT_ENCODING]
                         .to_str()
@@ -119,19 +134,40 @@ async fn test_range_requests_use_identity_encoding() {
         .unwrap();
     client.get(format!("{base}/regular")).send().await.unwrap();
 
-    wreq::Client::builder()
+    let client = wreq::Client::builder()
         .no_gzip()
         .no_brotli()
         .no_zstd()
         .no_deflate()
         .build()
-        .unwrap()
+        .unwrap();
+    client
         .get(format!("{base}/disabled"))
         .header(header::RANGE, "bytes=0-3")
         .header(header::ACCEPT_ENCODING, "gzip")
         .send()
         .await
         .unwrap();
+
+    let policy = wreq::redirect::Policy::default().on_request(|mut request| {
+        if request.uri().path() == "/range-redirect" {
+            request
+                .headers_mut()
+                .insert(header::RANGE, header::HeaderValue::from_static("bytes=0-3"));
+        } else {
+            request.headers_mut().remove(header::RANGE);
+        }
+    });
+    for path in ["/range-redirect", "/start"] {
+        let response = client
+            .get(format!("{base}{path}"))
+            .gzip(true)
+            .redirect(policy.clone())
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.uri().path(), "/regular");
+    }
 }
 
 async fn gzip_case(response_size: usize, chunk_size: usize) {

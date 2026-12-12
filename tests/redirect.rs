@@ -1,4 +1,9 @@
 mod support;
+use std::{
+    ops::ControlFlow,
+    sync::{Arc, Mutex},
+};
+
 use http::StatusCode;
 use http_body_util::BodyExt;
 use support::server;
@@ -267,6 +272,300 @@ async fn test_redirect_referrer_policy() {
 
         let response = request.send().await.unwrap();
         assert_eq!(response.uri().path(), end, "case: {start}");
+    }
+}
+
+#[tokio::test]
+async fn test_redirect_callback_referrer_policy() {
+    const CALLBACK_REFERER: &str = "http://source.example/private?q=1";
+
+    let server = server::http(|req| async move {
+        match req.uri().path() {
+            "/start" => http::Response::builder()
+                .status(StatusCode::FOUND)
+                .header(header::LOCATION, "/end")
+                .header(header::REFERRER_POLICY, "origin")
+                .body(Body::default())
+                .unwrap(),
+            "/end" => http::Response::new(Body::from(
+                req.headers()[header::REFERER].to_str().unwrap().to_owned(),
+            )),
+            path => panic!("unexpected redirect path: {path}"),
+        }
+    });
+    let policy = Policy::default().on_request(|mut req| {
+        if req.uri().path() == "/end" {
+            req.headers_mut().insert(
+                header::REFERER,
+                header::HeaderValue::from_static(CALLBACK_REFERER),
+            );
+        }
+    });
+
+    for (automatic, expected) in [(true, "http://source.example/"), (false, CALLBACK_REFERER)] {
+        let client = Client::builder()
+            .redirect(policy.clone())
+            .referer(automatic)
+            .no_proxy()
+            .build()
+            .unwrap();
+        for initial in [CALLBACK_REFERER, "http://other.example/path"] {
+            let response = client
+                .get(format!("http://{}/start", server.addr()))
+                .header(header::REFERER, initial)
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(
+                response.text().await.unwrap(),
+                expected,
+                "{automatic}, {initial}"
+            );
+        }
+    }
+}
+
+type Events = Arc<Mutex<Vec<String>>>;
+
+/// Records each hop as `> METHOD PATH` and `< STATUS METHOD PATH`.
+fn record(policy: Policy, events: &Events) -> Policy {
+    let (requests, responses) = (events.clone(), events.clone());
+    policy
+        .on_request(move |req| {
+            let event = format!("> {} {}", req.method(), req.uri().path());
+            requests.lock().unwrap().push(event);
+        })
+        .on_response(move |req, res| {
+            assert_eq!(res.version(), http::Version::HTTP_11);
+            let event = format!(
+                "< {} {} {}",
+                res.status().as_u16(),
+                req.method(),
+                req.uri().path()
+            );
+            responses.lock().unwrap().push(event);
+            ControlFlow::Continue(())
+        })
+}
+
+fn take(events: &Events) -> Vec<String> {
+    std::mem::take(&mut events.lock().unwrap())
+}
+
+/// Starts a server that redirects every request to `location`.
+fn redirect_to(location: String) -> server::Server {
+    server::http(move |_| {
+        let location = location.clone();
+        async move {
+            http::Response::builder()
+                .status(StatusCode::FOUND)
+                .header(header::LOCATION, location)
+                .body(Body::default())
+                .unwrap()
+        }
+    })
+}
+
+#[tokio::test]
+async fn test_redirect_callbacks_observe_each_hop() {
+    let destination = server::http(|req| async move {
+        assert_eq!(req.method(), "GET");
+        assert!(!req.headers().contains_key(header::AUTHORIZATION));
+        assert!(!req.headers().contains_key(header::COOKIE));
+        match req.uri().path() {
+            "/challenge" => http::Response::builder()
+                .status(StatusCode::FOUND)
+                .header(header::LOCATION, "/end")
+                .body(Body::from("challenge"))
+                .unwrap(),
+            "/end" => http::Response::new(Body::from("done")),
+            path => panic!("unexpected redirect path: {path}"),
+        }
+    });
+    let source = redirect_to(format!("http://{}/challenge", destination.addr()));
+
+    let events = Events::default();
+    let client = Client::builder()
+        .redirect(record(Policy::default(), &events))
+        .no_proxy()
+        .build()
+        .unwrap();
+
+    // Request policies inherit client callbacks on both synchronous and pending decisions.
+    let pending = Policy::custom(|attempt| {
+        attempt.pending(|attempt| async move {
+            tokio::task::yield_now().await;
+            attempt.follow()
+        })
+    });
+    let responses = events.clone();
+    let stop = Policy::custom(|attempt| {
+        // The challenge's redirect must not reach the policy when the response hook breaks.
+        assert_eq!(attempt.uri.path(), "/challenge");
+        attempt.follow()
+    })
+    .on_response(move |req, res| {
+        let event = format!(
+            "< {} {} {}",
+            res.status().as_u16(),
+            req.method(),
+            req.uri().path()
+        );
+        responses.lock().unwrap().push(event);
+        if res
+            .headers()
+            .get(header::LOCATION)
+            .is_some_and(|location| location == "/end")
+        {
+            ControlFlow::Break(())
+        } else {
+            ControlFlow::Continue(())
+        }
+    });
+    for (policy, stops) in [(Policy::default(), false), (stop, true), (pending, false)] {
+        let res = client
+            .post(format!("http://{}/start", source.addr()))
+            .redirect(policy)
+            .header(header::AUTHORIZATION, "secret")
+            .header(header::COOKIE, "key=value")
+            .body("payload")
+            .send()
+            .await
+            .unwrap();
+
+        let (status, path, body, hops) = if stops {
+            (StatusCode::FOUND, "/challenge", "challenge", 1)
+        } else {
+            (StatusCode::OK, "/end", "done", 2)
+        };
+        assert_eq!(res.status(), status);
+        assert_eq!(
+            res.uri(),
+            format!("http://{}{path}", destination.addr()).as_str()
+        );
+        let history = res.extensions().get::<History>().unwrap();
+        assert_eq!(history.into_iter().count(), hops);
+        assert_eq!(history.into_iter().last().unwrap().uri, *res.uri());
+        assert_eq!(res.text().await.unwrap(), body);
+
+        let mut expected = vec![
+            "> POST /start",
+            "< 302 POST /start",
+            "> GET /challenge",
+            "< 302 GET /challenge",
+        ];
+        if !stops {
+            expected.extend(["> GET /end", "< 200 GET /end"]);
+        }
+        assert_eq!(take(&events), expected);
+    }
+}
+
+#[tokio::test]
+async fn test_redirect_callback_sets_per_origin_headers() {
+    #[derive(Clone)]
+    struct Origin(&'static str);
+
+    let destination = server::http(|req| async move {
+        assert_eq!(req.headers()[header::AUTHORIZATION], "destination");
+        http::Response::default()
+    });
+    let destination_addr = destination.addr();
+    let source = server::http(move |req| async move {
+        assert_eq!(req.headers()[header::AUTHORIZATION], "source");
+        http::Response::builder()
+            .status(StatusCode::FOUND)
+            .header(header::LOCATION, format!("http://{destination_addr}/end"))
+            .body(Body::default())
+            .unwrap()
+    });
+
+    let policy = Policy::default()
+        .on_request(move |mut req| {
+            assert!(!req.headers().contains_key(header::AUTHORIZATION));
+            let origin = if req.uri().port_u16() == Some(destination_addr.port()) {
+                assert_eq!(req.extensions_mut().remove::<Origin>().unwrap().0, "source");
+                "destination"
+            } else {
+                assert_eq!(req.extensions().get::<Origin>().unwrap().0, "caller");
+                "source"
+            };
+            req.extensions_mut().insert(Origin(origin));
+            req.headers_mut().insert(
+                header::AUTHORIZATION,
+                header::HeaderValue::from_static(origin),
+            );
+        })
+        .on_response(|req, res| {
+            let origin = req.extensions().get::<Origin>().unwrap().0;
+            assert_eq!(req.headers()[header::AUTHORIZATION], origin);
+            assert_eq!(req.headers()["sec-ch-ua-mobile"], "?0");
+            assert_eq!(
+                res.headers().contains_key(header::LOCATION),
+                origin == "source"
+            );
+            ControlFlow::Continue(())
+        });
+    let client = Client::builder()
+        .redirect(policy)
+        .no_proxy()
+        .build()
+        .unwrap();
+    let mut req = client
+        .get(format!("http://{}/start", source.addr()))
+        .header("sec-ch-ua-mobile", "?0")
+        .build()
+        .unwrap();
+    req.extensions_mut().insert(Origin("caller"));
+
+    let res = client.execute(req).await.unwrap();
+    assert_eq!(res.status(), StatusCode::OK);
+}
+
+#[tokio::test]
+async fn test_redirect_callbacks_observe_unfollowed_hop() {
+    let server = server::http(|req| async move {
+        let res = http::Response::builder().status(StatusCode::FOUND);
+        match req.uri().path() {
+            "/missing" => res,
+            "/invalid" => res.header(header::LOCATION, "http://invalid{host}/"),
+            _ => res.header(header::LOCATION, "/unexpected"),
+        }
+        .body(Body::default())
+        .unwrap()
+    });
+
+    let events = Events::default();
+    let client = Client::builder()
+        .redirect(record(Policy::default(), &events))
+        .no_proxy()
+        .build()
+        .unwrap();
+
+    for (path, policy, fails) in [
+        ("/stop", Policy::none(), false),
+        ("/stop", Policy::custom(|attempt| attempt.stop()), false),
+        ("/stop", Policy::limited(0), true),
+        ("/missing", Policy::default(), false),
+        ("/invalid", Policy::default(), false),
+        ("/unreplayable", Policy::default(), false),
+    ] {
+        let mut req = client
+            .get(format!("http://{}{path}", server.addr()))
+            .redirect(policy);
+        if path == "/unreplayable" {
+            let body = http_body_util::Full::new(bytes::Bytes::from_static(b"payload"));
+            req = req.body(Body::wrap(body));
+        }
+
+        match req.send().await {
+            Ok(res) => assert!(!fails && res.status() == StatusCode::FOUND, "{path}"),
+            Err(err) => assert!(fails && err.is_redirect(), "{path}: {err}"),
+        }
+        assert_eq!(
+            take(&events),
+            [format!("> GET {path}"), format!("< 302 GET {path}")],
+        );
     }
 }
 
