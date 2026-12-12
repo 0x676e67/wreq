@@ -5,11 +5,13 @@ use std::{
     time::Duration,
 };
 
+use bytes::Bytes;
 use http::Response;
 use pin_project_lite::pin_project;
 
 use super::body::TimeoutBody;
 use crate::{
+    Body,
     error::{BoxError, Error, TimedOut},
     rt::{BoxSleep, DynRuntime},
 };
@@ -29,9 +31,12 @@ pin_project! {
 impl<Fut, ResBody, E> Future for ResponseFuture<Fut>
 where
     Fut: Future<Output = Result<Response<ResBody>, E>>,
+    ResBody: http_body::Body + Send + Sync + 'static,
+    ResBody::Data: Into<Bytes>,
+    ResBody::Error: Into<BoxError>,
     E: Into<BoxError>,
 {
-    type Output = Result<Response<TimeoutBody<ResBody>>, BoxError>;
+    type Output = Result<Response<Body>, BoxError>;
 
     fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
         let this = self.project();
@@ -58,12 +63,16 @@ where
 
         // Moving the running total timer preserves the original deadline.
         Poll::Ready(Ok(response.map(|body| {
-            TimeoutBody::new(
-                body,
-                this.runtime.clone(),
-                *this.read_timeout,
-                this.total_timeout_fut.take(),
-            )
+            if this.read_timeout.is_none() && this.total_timeout_fut.is_none() {
+                Body::wrap_incoming(body)
+            } else {
+                Body::wrap_incoming(TimeoutBody::new(
+                    body,
+                    this.runtime.clone(),
+                    *this.read_timeout,
+                    this.total_timeout_fut.take(),
+                ))
+            }
         })))
     }
 }

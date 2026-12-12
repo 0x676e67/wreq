@@ -40,7 +40,7 @@ use crate::http2::Http2Options;
 use crate::{
     config::ConnectConfig,
     dns::{DynResolver, Resolve},
-    error::map_timeout_to_connector_error,
+    error::map_tower_timeout,
     http1::Http1Options,
     proxy::{Intercepted, Matcher as ProxyMatcher},
     reuse::{self, Group},
@@ -236,7 +236,7 @@ impl Connect {
                 .fold(BoxCloneSyncService::new(connect), |service, layer| {
                     layer.layer(service)
                 });
-            Either::Right(service.map_err(map_timeout_to_connector_error as _))
+            Either::Right(service.map_err(map_tower_timeout as _))
         };
 
         Ok(ServiceBuilder::new()

@@ -24,16 +24,16 @@ use std::{
     time::Duration,
 };
 
+use bytes::Bytes;
 use http::{
     Request as HttpRequest, Uri,
     header::{HeaderMap, HeaderValue, USER_AGENT},
 };
-use netty::body::Incoming;
 use pin_project_lite::pin_project;
 use tower::{
-    BoxError, Layer, Service, ServiceBuilder, ServiceExt,
-    retry::{Retry, RetryLayer},
-    util::{BoxCloneSyncService, BoxCloneSyncServiceLayer, Either, Oneshot},
+    BoxError, Service, ServiceExt,
+    retry::RetryLayer,
+    util::{BoxCloneSyncServiceLayer, Either, Oneshot},
 };
 
 #[cfg(any(
@@ -47,10 +47,11 @@ use self::{
     body::Body,
     emulate::IntoEmulation,
     layer::{
-        config::{ConfigService, ConfigServiceLayer},
-        redirect::{FollowRedirect, FollowRedirectLayer},
+        BoxedClientLayer, BoxedClientService, ClientService, IntoLayer, Layers,
+        config::ConfigServiceLayer,
+        redirect::FollowRedirectLayer,
         retry::RetryPolicy,
-        timeout::{Timeout, TimeoutLayer, Timeouts, body::TimeoutBody},
+        timeout::{TimeoutLayer, Timeouts},
     },
     pool::PoolStrategy,
     request::{Request, RequestBuilder},
@@ -78,38 +79,6 @@ use crate::{
         trust::{CertStore, Identity},
     },
 };
-
-cfg_select! {
-    any(
-        feature = "gzip",
-        feature = "zstd",
-        feature = "brotli",
-        feature = "deflate"
-    ) => {
-        type Decompression<T> = self::layer::decoder::Decompression<T>;
-        type DecompressionBody<T> = tower_http::decompression::DecompressionBody<T>;
-    }
-    _ => {
-        type Decompression<T> = T;
-        type DecompressionBody<T> = T;
-    }
-}
-
-type ClientService =
-    Timeout<ConfigService<Decompression<FollowRedirect<Retry<RetryPolicy, svc::Client>>>>>;
-
-type BoxedClientService = BoxCloneSyncService<
-    http::Request<Body>,
-    http::Response<TimeoutBody<DecompressionBody<Incoming>>>,
-    BoxError,
->;
-
-type BoxedClientServiceLayer = BoxCloneSyncServiceLayer<
-    BoxCloneSyncService<http::Request<Body>, http::Response<DecompressionBody<Incoming>>, BoxError>,
-    http::Request<Body>,
-    http::Response<DecompressionBody<Incoming>>,
-    BoxError,
->;
 
 /// An [`Client`] to make Requests with.
 ///
@@ -168,7 +137,7 @@ struct Config {
     referer: bool,
     timeouts: Timeouts,
     https_only: bool,
-    layers: Vec<BoxedClientServiceLayer>,
+    layers: Layers<BoxedClientLayer>,
     svc: svc::Config,
 }
 
@@ -213,10 +182,10 @@ impl Client {
                 auto_sys_proxy: true,
                 retry_policy: retry::Policy::default(),
                 redirect_policy: redirect::Policy::none(),
-                referer: true,
                 timeouts: Timeouts::default(),
+                referer: true,
                 https_only: false,
-                layers: Vec::new(),
+                layers: Layers::new(),
                 svc: svc::Config::default(),
             },
             runtime: DynRuntime::new(runtime),
@@ -339,7 +308,7 @@ impl Client {
         let req: HttpRequest<Body> = request.into();
         Pending::Request {
             uri: Some(req.uri().clone()),
-            fut: Box::pin(Oneshot::new(self.0.as_ref().clone(), req)),
+            fut: Box::pin(self.0.as_ref().clone().oneshot(req)),
         }
     }
 }
@@ -421,74 +390,45 @@ impl ClientBuilder {
     /// # Errors
     ///
     /// This method fails if a TLS backend cannot be initialized.
-    pub fn build(mut self) -> crate::Result<Client> {
-        if let Some(err) = self.config.error {
+    pub fn build(self) -> crate::Result<Client> {
+        let mut config = self.config;
+        if let Some(err) = config.error {
             return Err(err);
         }
 
-        // Prepare proxies
-        if self.config.auto_sys_proxy {
-            self.config
-                .svc
-                .conn_config
-                .proxies
-                .push(ProxyMatcher::system());
+        if config.auto_sys_proxy {
+            config.svc.conn_config.proxies.push(ProxyMatcher::system());
         }
 
-        // Configured client service with layers
-        let client = {
-            let client = svc::Client::new(self.runtime.clone(), self.config.svc)?;
-            let service = ServiceBuilder::new()
-                .layer({
-                    let policy = FollowRedirectPolicy::new(self.config.redirect_policy)
-                        .with_referer(self.config.referer)
-                        .with_https_only(self.config.https_only);
-                    FollowRedirectLayer::with_policy(policy)
-                })
-                .layer(RetryLayer::new(RetryPolicy::new(self.config.retry_policy)))
-                .service(client);
+        config.svc.https_only = config.https_only;
+        config.svc.response_uri = !config.layers.is_empty();
 
-            #[cfg(any(
-                feature = "gzip",
-                feature = "zstd",
-                feature = "brotli",
-                feature = "deflate",
-            ))]
-            let service = ServiceBuilder::new()
-                .layer(DecompressionLayer::new(self.config.accept_encoding))
-                .service(service);
-
-            let service = ServiceBuilder::new()
-                .layer(ConfigServiceLayer::new(
-                    self.config.https_only,
-                    self.config.headers,
-                    self.config.orig_headers,
-                ))
-                .service(service);
-
-            if self.config.layers.is_empty() {
-                let service = ServiceBuilder::new()
-                    .layer(TimeoutLayer::new(self.runtime, self.config.timeouts))
-                    .service(service);
-
-                Either::Left(service)
-            } else {
-                let service = self
-                    .config
-                    .layers
-                    .into_iter()
-                    .fold(BoxCloneSyncService::new(service), |service, layer| {
-                        ServiceBuilder::new().layer(layer).service(service)
-                    });
-
-                let service = ServiceBuilder::new()
-                    .layer(TimeoutLayer::new(self.runtime, self.config.timeouts))
-                    .service(service)
-                    .map_err(crate::error::map_timeout_to_request_error);
-
-                Either::Right(BoxCloneSyncService::new(service))
-            }
-        };
+        let client = layer::builder(config.layers)
+            .layer(TimeoutLayer::new(self.runtime.clone(), config.timeouts))
+            .with_client_layers()
+            .layer(ConfigServiceLayer::new(
+                config.https_only,
+                config.headers,
+                config.orig_headers,
+            ))
+            .layer(cfg_select! {
+                any(
+                    feature = "gzip",
+                    feature = "zstd",
+                    feature = "brotli",
+                    feature = "deflate",
+                ) => DecompressionLayer::new(config.accept_encoding),
+                _ => tower::layer::util::Identity::new(),
+            })
+            .with_content_layers()
+            .layer(FollowRedirectLayer::with_policy(
+                FollowRedirectPolicy::new(config.redirect_policy)
+                    .with_referer(config.referer)
+                    .with_https_only(config.https_only),
+            ))
+            .with_exchange_layers()
+            .layer(RetryLayer::new(RetryPolicy::new(config.retry_policy)))
+            .build(svc::Client::new(self.runtime, config.svc)?);
 
         Ok(Client(Arc::new(client)))
     }
@@ -799,7 +739,7 @@ impl ClientBuilder {
 
     // Retry options
 
-    /// Set a request retry policy.
+    /// Sets the retry policy for each request sent to the transport, including redirect hops.
     pub fn retry(mut self, policy: retry::Policy) -> ClientBuilder {
         self.config.retry_policy = policy;
         self
@@ -948,7 +888,7 @@ impl ClientBuilder {
         self
     }
 
-    /// Restrict the Client to be used with HTTPS only requests.
+    /// Requires HTTPS for outgoing requests, including destinations selected by middleware.
     ///
     /// Defaults to false.
     #[inline]
@@ -1521,52 +1461,61 @@ impl ClientBuilder {
 
     // Tower middleware options
 
-    /// Adds a new Tower [`Layer`](https://docs.rs/tower/latest/tower/trait.Layer.html) to the
-    /// request [`Service`](https://docs.rs/tower/latest/tower/trait.Service.html) which is responsible
-    /// for request processing.
+    /// Adds Tower middleware using any [`IntoLayer`] input.
     ///
-    /// Each subsequent invocation of this function will wrap previous layers.
+    /// A bare Tower layer defaults to [`Layer::Client`]. Wrap a layer in [`Layer::Content`] or
+    /// [`Layer::Exchange`] to run it at an inner stage.
     ///
-    /// If configured, the `timeout` will be the outermost layer.
+    /// Within a stage, the last layer added receives the request first. Its inner service
+    /// accepts `http::Request<Body>` and returns `http::Response<Body>`. A layer may return
+    /// its own response or wrap the inner service's body. The client converts the returned
+    /// body to [`Body`] using the same bounds as [`Body::wrap`]. A raw error while
+    /// reading that body is reported as a [decode error](Error::is_decode).
     ///
-    /// Example usage:
+    /// A wrapper that only observes body frames should forward `size_hint()` and
+    /// `is_end_stream()` so [`Response::content_length`] and empty-body checks stay accurate.
+    /// Body reads can stop before EOF on cancellation or timeout. A decoder can also read
+    /// ahead, so a [`Layer::Content`] wrapper may observe more input than the caller consumes.
+    ///
+    /// # Example
+    ///
     /// ```
     /// # #[cfg(feature = "tokio-rt")] {
     /// use std::time::Duration;
     /// use tower::timeout::TimeoutLayer;
-    /// use wreq::Client;
+    /// use wreq::{Client, Layer};
     ///
     /// let client = Client::builder_tokio()
     ///     .timeout(Duration::from_millis(200))
     ///     .layer(TimeoutLayer::new(Duration::from_millis(50)))
+    ///     .layer(Layer::Content(tower::layer::util::Identity::new()))
     ///     .build()
     ///     .unwrap();
     /// # }
     /// ```
+    ///
+    /// [`Layer::Client`]: crate::Layer::Client
+    /// [`Layer::Content`]: crate::Layer::Content
+    /// [`Layer::Exchange`]: crate::Layer::Exchange
     #[inline]
-    pub fn layer<L>(mut self, layer: L) -> ClientBuilder
+    pub fn layer<L, B>(mut self, layer: L) -> ClientBuilder
     where
-        L: Layer<
-                BoxCloneSyncService<
-                    http::Request<Body>,
-                    http::Response<DecompressionBody<Incoming>>,
-                    BoxError,
-                >,
-            > + Send
-            + Sync
-            + 'static,
-        L::Service: Service<
+        L: IntoLayer,
+        L::Layer: tower::Layer<BoxedClientService> + Send + Sync + 'static,
+        <L::Layer as tower::Layer<BoxedClientService>>::Service: Service<
                 http::Request<Body>,
-                Response = http::Response<DecompressionBody<Incoming>>,
+                Response = http::Response<B>,
                 Error = BoxError,
                 Future: Send + 'static,
             > + Clone
             + Send
             + Sync
             + 'static,
+        B: http_body::Body + Send + Sync + 'static,
+        B::Data: Into<Bytes>,
+        B::Error: Into<BoxError>,
     {
-        let layer = BoxCloneSyncServiceLayer::new(layer);
-        self.config.layers.push(layer);
+        self.config.layers.push(layer.into_layer().boxed());
         self
     }
 
@@ -1601,7 +1550,7 @@ impl ClientBuilder {
     #[inline]
     pub fn connector_layer<L>(mut self, layer: L) -> ClientBuilder
     where
-        L: Layer<BoxedConnectService> + Send + Sync + 'static,
+        L: tower::Layer<BoxedConnectService> + Send + Sync + 'static,
         L::Service: Service<Unnameable, Response = Conn, Error = BoxError, Future: Send + 'static>
             + Clone
             + Send

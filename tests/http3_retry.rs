@@ -11,10 +11,11 @@ use std::{
 };
 
 use bytes::{Buf, Bytes};
-use http::{Method, Response, StatusCode, Version, header::LOCATION};
+use http::{Method, Response, StatusCode, Uri, Version, header::LOCATION};
 use http3::error::Code;
 use support::h3;
-use wreq::{Body, Client, redirect, retry::Policy, tls::trust::CertStore};
+use tower::util::{MapRequestLayer, MapResponseLayer};
+use wreq::{Body, Client, Layer, redirect, retry::Policy, tls::trust::CertStore};
 
 /// Binds an HTTP/3 endpoint for `localhost` and returns the client trust store for it.
 fn endpoint() -> (quic::Endpoint, CertStore) {
@@ -153,7 +154,7 @@ async fn http3_goaway_replays_only_the_redirected_hop() {
         while stream.recv_data().await.unwrap().is_some() {}
         let see_other = Response::builder()
             .status(StatusCode::SEE_OTHER)
-            .header(LOCATION, "/next")
+            .header(LOCATION, "next")
             .body(())
             .unwrap();
         stream.send_response(see_other).await.unwrap();
@@ -197,28 +198,53 @@ async fn http3_goaway_replays_only_the_redirected_hop() {
         }
     });
 
+    let uri = |path: &str| {
+        format!("https://localhost:{}{path}", addr.port())
+            .parse::<Uri>()
+            .unwrap()
+    };
+    let rewrite = |from: &'static str, to: Uri| {
+        MapRequestLayer::new(move |mut req: http::Request<Body>| {
+            assert_eq!(req.uri().path(), from);
+            *req.uri_mut() = to.clone();
+            req
+        })
+    };
+    let hops = Arc::new(Mutex::new(Vec::new()));
+    let observed = hops.clone();
     let client = Client::builder_tokio()
         .no_proxy()
         .http3_only()
         .redirect(redirect::Policy::default())
+        .layer(rewrite("/alias", uri("/entry")))
+        .layer(Layer::Content(rewrite("/entry", uri("/base/form"))))
+        .layer(Layer::Exchange(MapResponseLayer::new(
+            move |res: Response<Body>| {
+                let res = wreq::Response::from(res);
+                observed.lock().unwrap().push(res.uri().clone());
+                Response::<Body>::from(res)
+            },
+        )))
         .resolve("localhost", addr)
         .tls_cert_store(cert_store)
         .build()
         .unwrap();
     let response = tokio::time::timeout(
         Duration::from_secs(10),
-        client
-            .post(format!("https://localhost:{}/form", addr.port()))
-            .body("form")
-            .send(),
+        client.post(uri("/alias")).body("form").send(),
     )
     .await
     .expect("the retried hop must finish within its request limit")
     .unwrap();
     assert_eq!(response.status(), StatusCode::OK);
-    assert_eq!(response.uri().path(), "/next");
+    assert_eq!(response.version(), Version::HTTP_3);
+    assert_eq!(response.uri(), &uri("/base/next"));
+    assert_eq!(
+        *hops.lock().unwrap(),
+        [uri("/base/form"), uri("/base/next")]
+    );
     // The rejected GET is replayed on a new connection; the form is submitted once.
-    assert_eq!(*seen.lock().unwrap(), ["POST /form", "GET /next"]);
+    assert_eq!(*seen.lock().unwrap(), ["POST /base/form", "GET /base/next"]);
 
     let _ = release.send(());
     tokio::time::timeout(Duration::from_secs(10), server)

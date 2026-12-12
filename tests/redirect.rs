@@ -425,6 +425,55 @@ async fn test_redirect_307_and_308_tries_to_post_again() {
 }
 
 #[tokio::test]
+async fn test_redirect_replays_request_rewritten_by_content_layer() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    let server = server::http(|mut req| async move {
+        assert_eq!(req.method(), http::Method::PUT);
+        let body = req.body_mut().collect().await.unwrap().to_bytes();
+        assert_eq!(&body[..], b"replacement");
+
+        let (status, location) = match req.uri().path() {
+            "/start" => (StatusCode::TEMPORARY_REDIRECT, "/middle"),
+            "/middle" => (StatusCode::PERMANENT_REDIRECT, "/end"),
+            "/end" => return http::Response::default(),
+            path => panic!("unexpected redirect path: {path}"),
+        };
+        http::Response::builder()
+            .status(status)
+            .header(header::LOCATION, location)
+            .body(Body::default())
+            .unwrap()
+    });
+
+    let called = std::sync::Arc::new(AtomicBool::new(false));
+    let rewrite = tower::util::MapRequestLayer::new(move |mut req: http::Request<Body>| {
+        assert!(
+            !called.swap(true, Ordering::Relaxed),
+            "content layer ran twice"
+        );
+        *req.method_mut() = http::Method::PUT;
+        *req.body_mut() = Body::from("replacement");
+        req
+    });
+    let original = http_body::Frame::data(bytes::Bytes::from_static(b"original"));
+    let frames = futures_util::stream::iter([Ok::<_, std::io::Error>(original)]);
+    let res = Client::builder_tokio()
+        .no_proxy()
+        .redirect(Policy::default())
+        .layer(wreq::Layer::Content(rewrite))
+        .build()
+        .unwrap()
+        .post(format!("http://{}/start", server.addr()))
+        .body(Body::wrap(http_body_util::StreamBody::new(frames)))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(res.status(), StatusCode::OK);
+    assert_eq!(res.uri().path(), "/end");
+}
+
+#[tokio::test]
 async fn test_redirect_removes_sensitive_headers() {
     let end_server = server::http(move |req| async move {
         match req.uri().path() {
