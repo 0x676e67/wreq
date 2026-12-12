@@ -37,7 +37,7 @@ async fn non_op_layer() {
     let url = format!("http://{}", server.addr());
 
     let client = Client::builder()
-        .layer(Layer::Client(Identity::new()))
+        .layer(Identity::new())
         .no_proxy()
         .build()
         .unwrap();
@@ -54,7 +54,7 @@ async fn non_op_layer_with_timeout() {
     let server = server::http(move |_req| async { http::Response::default() });
 
     let client = Client::builder()
-        .layer(Layer::Client(Identity::new()))
+        .layer(Identity::new())
         .connector_layer(DelayLayer::new(Duration::from_secs(60)))
         .connect_timeout(Duration::from_millis(200))
         .no_proxy()
@@ -78,7 +78,7 @@ async fn with_connect_timeout_layer_never_returning() {
 
     let client = Client::builder()
         .connector_layer(DelayLayer::new(Duration::from_secs(60)))
-        .layer(Layer::Client(TimeoutLayer::new(Duration::from_millis(100))))
+        .layer(TimeoutLayer::new(Duration::from_millis(100)))
         .no_proxy()
         .build()
         .unwrap();
@@ -101,8 +101,8 @@ async fn with_connect_timeout_layer_slow() {
     let url = format!("http://{}", server.addr());
 
     let client = Client::builder()
-        .layer(Layer::Client(DelayLayer::new(Duration::from_millis(200))))
-        .layer(Layer::Client(TimeoutLayer::new(Duration::from_millis(100))))
+        .layer(DelayLayer::new(Duration::from_millis(200)))
+        .layer(TimeoutLayer::new(Duration::from_millis(100)))
         .no_proxy()
         .build()
         .unwrap();
@@ -136,7 +136,7 @@ async fn timeout_while_waiting_for_layer_readiness() {
     }
 
     let client = Client::builder()
-        .layer(Layer::Client(layer_fn(|_| Unready)))
+        .layer(layer_fn(|_| Unready))
         .build()
         .unwrap();
     let uri = "https://example.test/readiness";
@@ -154,10 +154,10 @@ async fn multiple_timeout_layers_under_threshold() {
     let url = format!("http://{}", server.addr());
 
     let client = Client::builder()
-        .layer(Layer::Client(DelayLayer::new(Duration::from_millis(100))))
-        .layer(Layer::Client(TimeoutLayer::new(Duration::from_millis(200))))
-        .layer(Layer::Client(TimeoutLayer::new(Duration::from_millis(300))))
-        .layer(Layer::Client(TimeoutLayer::new(Duration::from_millis(500))))
+        .layer(DelayLayer::new(Duration::from_millis(100)))
+        .layer(TimeoutLayer::new(Duration::from_millis(200)))
+        .layer(TimeoutLayer::new(Duration::from_millis(300)))
+        .layer(TimeoutLayer::new(Duration::from_millis(500)))
         .timeout(Duration::from_millis(200))
         .no_proxy()
         .build()
@@ -177,10 +177,10 @@ async fn multiple_timeout_layers_over_threshold() {
     let url = format!("http://{}", server.addr());
 
     let client = Client::builder()
-        .layer(Layer::Client(DelayLayer::new(Duration::from_millis(100))))
-        .layer(Layer::Client(TimeoutLayer::new(Duration::from_millis(50))))
-        .layer(Layer::Client(TimeoutLayer::new(Duration::from_millis(50))))
-        .layer(Layer::Client(TimeoutLayer::new(Duration::from_millis(50))))
+        .layer(DelayLayer::new(Duration::from_millis(100)))
+        .layer(TimeoutLayer::new(Duration::from_millis(50)))
+        .layer(TimeoutLayer::new(Duration::from_millis(50)))
+        .layer(TimeoutLayer::new(Duration::from_millis(50)))
         .connect_timeout(Duration::from_millis(50))
         .no_proxy()
         .build()
@@ -206,7 +206,7 @@ async fn layer_insert_headers() {
     let url = format!("http://{}", server.addr());
 
     let client = Client::builder()
-        .layer(Layer::Client(tower::util::MapRequestLayer::new(
+        .layer(tower::util::MapRequestLayer::new(
             move |mut req: http::Request<wreq::Body>| {
                 req.headers_mut().insert(
                     "x-test-header",
@@ -214,7 +214,7 @@ async fn layer_insert_headers() {
                 );
                 req
             },
-        )))
+        ))
         .no_proxy()
         .build()
         .unwrap();
@@ -233,8 +233,8 @@ async fn with_concurrency_limit_layer_timeout() {
     let url = format!("http://{}", server.addr());
 
     let client = Client::builder()
-        .layer(Layer::Client(DelayLayer::new(Duration::from_millis(100))))
-        .layer(Layer::Client(SharedConcurrencyLimitLayer::new(2)))
+        .layer(DelayLayer::new(Duration::from_millis(100)))
+        .layer(SharedConcurrencyLimitLayer::new(2))
         .timeout(Duration::from_millis(200))
         .pool_max_idle_per_host(0) // disable connection reuse to force resource contention on the concurrency limit semaphore
         .no_proxy()
@@ -269,9 +269,9 @@ async fn with_concurrency_limit_layer_success() {
     let url = format!("http://{}", server.addr());
 
     let client = Client::builder()
-        .layer(Layer::Client(DelayLayer::new(Duration::from_millis(100))))
-        .layer(Layer::Client(TimeoutLayer::new(Duration::from_millis(200))))
-        .layer(Layer::Client(ConcurrencyLimitLayer::new(1))) //2
+        .layer(DelayLayer::new(Duration::from_millis(100)))
+        .layer(TimeoutLayer::new(Duration::from_millis(200)))
+        .layer(ConcurrencyLimitLayer::new(1)) //2
         .timeout(Duration::from_millis(1000))
         .pool_max_idle_per_host(0) // disable connection reuse to force resource contention on the concurrency limit semaphore
         .no_proxy()
@@ -348,7 +348,7 @@ async fn client_content_and_exchange_layers_count_plain_bodies_and_preserve_orde
     };
     let client = counting_client()
         .layer(Layer::Client(record("client-1")))
-        .layer(Layer::Client(record("client-2")))
+        .layer(record("client-2"))
         .layer(Layer::Content(record("content-1")))
         .layer(Layer::Content(record("content-2")))
         .layer(Layer::Exchange(record("exchange-1")))
@@ -460,11 +460,7 @@ async fn client_short_circuit_without_a_response_uri_uses_the_request_uri() {
             Ok::<_, tower::BoxError>(http::Response::new(Body::default()))
         })
     });
-    let client = Client::builder()
-        .no_proxy()
-        .layer(Layer::Client(cached))
-        .build()
-        .unwrap();
+    let client = Client::builder().no_proxy().layer(cached).build().unwrap();
     let uri = "http://cache.test/lookup?key=42";
     let res = client.get(uri).send().await.unwrap();
     assert_eq!(res.uri(), uri);
@@ -497,7 +493,7 @@ async fn layers_preserve_the_uri_of_a_short_circuit_response() {
     for layer in [Layer::Client(cached), Layer::Exchange(cached)] {
         let client = Client::builder()
             .redirect(wreq::redirect::Policy::default())
-            .layer(Layer::Client(Identity::new()))
+            .layer(Identity::new())
             .layer(Layer::Content(tower::util::MapRequestLayer::new(
                 |mut req: http::Request<Body>| {
                     *req.uri_mut() = http::Uri::from_static("http://cache.test/lookup");
@@ -983,7 +979,7 @@ async fn client_layer_reading_a_truncated_response_preserves_the_decode_error() 
         });
     let client = Client::builder()
         .layer(Layer::Exchange(counting_layer::<ExchangeTag>()))
-        .layer(Layer::Client(inspect_layer))
+        .layer(inspect_layer)
         .no_proxy()
         .build()
         .unwrap();
