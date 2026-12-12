@@ -216,7 +216,7 @@ async fn http3_goaway_replays_only_the_redirected_hop() {
         .no_proxy()
         .http3_only()
         .redirect(redirect::Policy::default())
-        .layer(Layer::Client(rewrite("/alias", uri("/entry"))))
+        .layer(rewrite("/alias", uri("/entry")))
         .layer(Layer::Content(rewrite("/entry", uri("/base/form"))))
         .layer(Layer::Exchange(MapResponseLayer::new(
             move |res: Response<Body>| {

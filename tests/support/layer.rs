@@ -224,7 +224,7 @@ pub fn counting_client() -> wreq::ClientBuilder {
     use wreq::Layer;
 
     wreq::Client::builder_tokio()
-        .layer(Layer::Client(counting_layer::<ClientTag>()))
+        .layer(counting_layer::<ClientTag>())
         .layer(Layer::Content(counting_layer::<ContentTag>()))
         .layer(Layer::Exchange(counting_layer::<ExchangeTag>()))
         .no_proxy()
