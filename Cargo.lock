@@ -4088,6 +4088,8 @@ dependencies = [
  "pretty_env_logger",
  "psl",
  "reqwest",
+ "rustls-pki-types",
+ "rustls-webpki",
  "send_wrapper",
  "serde",
  "serde_html_form",
