@@ -2,6 +2,7 @@ use std::{
     future::Future,
     pin::Pin,
     str,
+    sync::Arc,
     task::{Context, Poll, ready},
 };
 
@@ -45,7 +46,7 @@ pin_project! {
             #[pin]
             future: Either<S::Future, Oneshot<S, Request<Body>>>,
             pending_future: Option<Pending<S::Response>>,
-            service: S,
+            service: Arc<S>,
             policy: FollowRedirectPolicy,
             request: Request<()>,
             body_repr: BodyRepr<Body>,
