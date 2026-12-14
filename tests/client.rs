@@ -17,7 +17,7 @@ use support::server;
 use tokio::io::AsyncWriteExt;
 use wreq::{Client, Emulation, header::OrigHeaderMap, http1::Http1Options, tls::TlsInfo};
 
-#[tokio::test]
+#[support::test]
 async fn auto_headers() {
     let server = server::http(move |req| async move {
         assert_eq!(req.method(), "GET");
@@ -76,7 +76,7 @@ async fn auto_headers() {
     assert_eq!(res.remote_addr(), Some(server.addr()));
 }
 
-#[tokio::test]
+#[support::test]
 async fn test_headers_order_with_client() {
     use http::HeaderValue;
     use wreq::{
@@ -157,7 +157,7 @@ async fn test_headers_order_with_client() {
     assert_eq!(res.status(), wreq::StatusCode::OK);
 }
 
-#[tokio::test]
+#[support::test]
 async fn test_headers_order_with_request() {
     use http::HeaderValue;
     use wreq::{
@@ -235,7 +235,7 @@ async fn test_headers_order_with_request() {
     assert_eq!(res.status(), wreq::StatusCode::OK);
 }
 
-#[tokio::test]
+#[support::test]
 async fn test_overwrite_headers() {
     let server = server::http(move |req| async move {
         let path = req.uri().path();
@@ -333,7 +333,7 @@ async fn test_overwrite_headers() {
     assert_eq!(res.status(), wreq::StatusCode::OK);
 }
 
-#[tokio::test]
+#[support::test]
 async fn donot_set_content_length_0_if_have_no_body() {
     let server = server::http(move |req| async move {
         let headers = req.headers();
@@ -356,7 +356,7 @@ async fn donot_set_content_length_0_if_have_no_body() {
     assert_eq!(res.status(), wreq::StatusCode::OK);
 }
 
-#[tokio::test]
+#[support::test]
 async fn user_agent() {
     let server = server::http(move |req| async move {
         assert_eq!(req.headers()["user-agent"], "wreq-test-agent");
@@ -376,7 +376,7 @@ async fn user_agent() {
     assert_eq!(res.status(), wreq::StatusCode::OK);
 }
 
-#[tokio::test]
+#[support::test]
 async fn response_text() {
     let _ = env_logger::try_init();
 
@@ -394,7 +394,7 @@ async fn response_text() {
     assert_eq!("Hello", text);
 }
 
-#[tokio::test]
+#[support::test]
 async fn response_bytes() {
     let _ = env_logger::try_init();
 
@@ -412,7 +412,7 @@ async fn response_bytes() {
     assert_eq!("Hello", bytes);
 }
 
-#[tokio::test]
+#[support::test]
 #[cfg(feature = "json")]
 async fn response_json() {
     let _ = env_logger::try_init();
@@ -430,7 +430,7 @@ async fn response_json() {
     assert_eq!("Hello", text);
 }
 
-#[tokio::test]
+#[support::test]
 async fn body_pipe_response() {
     let _ = env_logger::try_init();
 
@@ -477,7 +477,7 @@ async fn body_pipe_response() {
     assert_eq!(res2.status(), wreq::StatusCode::OK);
 }
 
-#[tokio::test]
+#[support::test]
 async fn overridden_dns_resolution_with_gai() {
     let _ = env_logger::builder().is_test(true).try_init();
     let server = server::http(move |_req| async { http::Response::new("Hello".into()) });
@@ -500,7 +500,7 @@ async fn overridden_dns_resolution_with_gai() {
     assert_eq!("Hello", text);
 }
 
-#[tokio::test]
+#[support::test]
 async fn overridden_dns_resolution_with_gai_multiple() {
     let _ = env_logger::builder().is_test(true).try_init();
     let server = server::http(move |_req| async { http::Response::new("Hello".into()) });
@@ -535,7 +535,7 @@ async fn overridden_dns_resolution_with_gai_multiple() {
 }
 
 #[cfg(feature = "hickory-dns")]
-#[tokio::test]
+#[support::test]
 async fn overridden_dns_resolution_with_hickory_dns() {
     let _ = env_logger::builder().is_test(true).try_init();
     let server = server::http(move |_req| async { http::Response::new("Hello".into()) });
@@ -559,7 +559,7 @@ async fn overridden_dns_resolution_with_hickory_dns() {
 }
 
 #[cfg(feature = "hickory-dns")]
-#[tokio::test]
+#[support::test]
 async fn overridden_dns_resolution_with_hickory_dns_multiple() {
     let _ = env_logger::builder().is_test(true).try_init();
     let server = server::http(move |_req| async { http::Response::new("Hello".into()) });
@@ -707,7 +707,7 @@ fn update_json_content_type_if_set_manually() {
     assert_eq!("application/json", req.headers().get(CONTENT_TYPE).unwrap());
 }
 
-#[tokio::test]
+#[support::test]
 async fn test_tls_info() {
     let resp = Client::builder()
         .tls_info(true)
@@ -734,7 +734,7 @@ async fn test_tls_info() {
     assert!(tls_info.is_none());
 }
 
-#[tokio::test]
+#[support::test]
 async fn close_connection_after_idle_timeout() {
     let mut server = server::http(move |_| async move { http::Response::default() });
 
@@ -747,7 +747,7 @@ async fn close_connection_after_idle_timeout() {
 
     client.get(&url).send().await.unwrap();
 
-    tokio::time::sleep(std::time::Duration::from_secs(2)).await;
+    support::sleep(std::time::Duration::from_secs(2)).await;
 
     assert!(
         server
@@ -757,7 +757,7 @@ async fn close_connection_after_idle_timeout() {
     );
 }
 
-#[tokio::test]
+#[support::test]
 async fn http1_reason_phrase() {
     let server = server::low_level_with_response(|_raw_request, client_socket| {
         Box::new(async move {
@@ -785,7 +785,7 @@ async fn http1_reason_phrase() {
     );
 }
 
-#[tokio::test]
+#[support::test]
 async fn request_http1_options_apply_to_its_connection() {
     let server = server::low_level_with_response(|_raw_request, client_socket| {
         Box::new(async move {
@@ -810,7 +810,7 @@ async fn request_http1_options_apply_to_its_connection() {
     assert_eq!(res.status(), 200);
 }
 
-#[tokio::test]
+#[support::test]
 async fn error_has_url() {
     let u = "http://does.not.exist.local/ever";
     let err = wreq::get(u).send().await.unwrap_err();
@@ -821,7 +821,7 @@ async fn error_has_url() {
     );
 }
 
-#[tokio::test]
+#[support::test]
 async fn http1_only() {
     let server = server::http(move |_| async move { http::Response::default() });
 
@@ -846,7 +846,7 @@ async fn http1_only() {
 }
 
 #[cfg(not(feature = "http2"))]
-#[tokio::test]
+#[support::test]
 async fn http2_requires_feature() {
     let server = server::http(move |_| async move { http::Response::default() });
 
@@ -860,7 +860,7 @@ async fn http2_requires_feature() {
 }
 
 #[cfg(feature = "http2")]
-#[tokio::test]
+#[support::test]
 async fn http2_only() {
     let server = server::http(move |_| async move { http::Response::default() });
 
@@ -885,7 +885,7 @@ async fn http2_only() {
 }
 
 #[cfg(feature = "http2")]
-#[tokio::test]
+#[support::test]
 async fn connection_pool_cache() {
     let client = Client::default();
     let url = "https://hyper.rs";
@@ -921,7 +921,7 @@ async fn connection_pool_cache() {
     assert_eq!(resp.version(), http::Version::HTTP_2);
 }
 
-#[tokio::test]
+#[support::test]
 async fn http1_send_case_sensitive_headers() {
     // Create a request with a case-sensitive header
     let mut orig_headers = OrigHeaderMap::new();
@@ -943,7 +943,7 @@ async fn http1_send_case_sensitive_headers() {
     assert!(resp.contains("Host"));
 }
 
-#[tokio::test]
+#[support::test]
 async fn tunnel_includes_proxy_auth_with_multiple_proxies() {
     let url = "http://hyper.rs.local/prox";
     let server1 = server::http(move |req| {
@@ -1013,7 +1013,7 @@ async fn tunnel_includes_proxy_auth_with_multiple_proxies() {
     assert_eq!(res.status(), wreq::StatusCode::OK);
 }
 
-#[tokio::test]
+#[support::test]
 async fn skip_default_headers() {
     let server = server::http(move |req| async move {
         let path = req.uri().path();
@@ -1061,7 +1061,7 @@ async fn skip_default_headers() {
     assert_eq!(res.status(), wreq::StatusCode::OK);
 }
 
-#[tokio::test]
+#[support::test]
 async fn test_client_same_header_values_append() {
     let server = server::http(move |req| async move {
         let path = req.uri().path();
@@ -1121,7 +1121,7 @@ async fn test_client_same_header_values_append() {
     feature = "deflate",
     feature = "zstd"
 ))]
-#[tokio::test]
+#[support::test]
 async fn test_client_default_accept_encoding() {
     let server = server::http(move |req| async move {
         let accept_encoding = req.headers().get(header::ACCEPT_ENCODING).unwrap();
@@ -1160,7 +1160,7 @@ async fn test_client_default_accept_encoding() {
         .unwrap();
 }
 
-#[tokio::test]
+#[support::test]
 async fn response_trailers() {
     let server = server::http(move |req| async move {
         assert_eq!(req.uri().path(), "/trailers");
@@ -1216,7 +1216,7 @@ async fn response_trailers() {
     assert_eq!(trailers["chunky-trailer2"], "value2");
 }
 
-#[tokio::test]
+#[support::test]
 async fn dns_resolution_failure_is_dns_error() {
     let _ = env_logger::builder().is_test(true).try_init();
 

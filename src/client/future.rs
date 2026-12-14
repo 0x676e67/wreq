@@ -69,7 +69,7 @@ mod test {
         assert!(s <= 360, "size_of::<Pending>() == {s}, too big");
     }
 
-    #[tokio::test]
+    #[crate::rt::test]
     async fn error_has_url() {
         let u = "http://does.not.exist.local/ever";
         let err = crate::Client::new().get(u).send().await.unwrap_err();

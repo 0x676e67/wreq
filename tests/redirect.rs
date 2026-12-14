@@ -7,7 +7,7 @@ use wreq::{
     redirect::{History, Policy},
 };
 
-#[tokio::test]
+#[support::test]
 async fn test_redirect_301_and_302_and_303_changes_post_to_get() {
     let codes = [301u16, 302, 303];
 
@@ -44,7 +44,7 @@ async fn test_redirect_301_and_302_and_303_changes_post_to_get() {
     }
 }
 
-#[tokio::test]
+#[support::test]
 async fn test_redirect_307_and_308_tries_to_get_again() {
     let codes = [307u16, 308];
     for &code in &codes {
@@ -80,7 +80,7 @@ async fn test_redirect_307_and_308_tries_to_get_again() {
     }
 }
 
-#[tokio::test]
+#[support::test]
 async fn test_redirect_307_and_308_tries_to_post_again() {
     let _ = pretty_env_logger::env_logger::try_init();
 
@@ -131,7 +131,7 @@ async fn test_redirect_307_and_308_tries_to_post_again() {
     }
 }
 
-#[tokio::test]
+#[support::test]
 async fn test_redirect_removes_sensitive_headers() {
     let end_server = server::http(move |req| async move {
         match req.uri().path() {
@@ -175,7 +175,7 @@ async fn test_redirect_removes_sensitive_headers() {
     assert_eq!(response.uri().path(), "/end");
 }
 
-#[tokio::test]
+#[support::test]
 async fn test_redirect_referrer_policy() {
     let server = server::http(move |req| async move {
         match req.uri().path() {
@@ -270,7 +270,7 @@ async fn test_redirect_referrer_policy() {
     }
 }
 
-#[tokio::test]
+#[support::test]
 async fn test_redirect_policy_can_return_errors() {
     let server = server::http(move |req| async move {
         assert_eq!(req.uri(), "/loop");
@@ -290,7 +290,7 @@ async fn test_redirect_policy_can_return_errors() {
     assert!(err.is_redirect());
 }
 
-#[tokio::test]
+#[support::test]
 async fn test_redirect_policy_can_stop_redirects_without_an_error() {
     let server = server::http(move |req| async move {
         assert_eq!(req.uri(), "/no-redirect");
@@ -316,7 +316,7 @@ async fn test_redirect_policy_can_stop_redirects_without_an_error() {
     assert_eq!(res.status(), wreq::StatusCode::FOUND);
 }
 
-#[tokio::test]
+#[support::test]
 async fn test_referer_is_preserved_if_disabled() {
     let server = server::http(move |req| async move {
         if req.uri() == "/no-refer" {
@@ -353,7 +353,7 @@ async fn test_referer_is_preserved_if_disabled() {
     assert_eq!(response.uri().path(), "/dst");
 }
 
-#[tokio::test]
+#[support::test]
 async fn test_invalid_location_stops_redirect_gh484() {
     let server = server::http(move |_req| async move {
         http::Response::builder()
@@ -371,7 +371,7 @@ async fn test_invalid_location_stops_redirect_gh484() {
     assert_eq!(res.status(), wreq::StatusCode::FOUND);
 }
 
-#[tokio::test]
+#[support::test]
 async fn test_invalid_scheme_is_rejected() {
     let server = server::http(move |_req| async move {
         http::Response::builder()
@@ -392,7 +392,7 @@ async fn test_invalid_scheme_is_rejected() {
 }
 
 #[cfg(feature = "cookies")]
-#[tokio::test]
+#[support::test]
 async fn test_redirect_302_with_set_cookies() {
     let code = 302;
     let server = server::http(move |req| async move {
@@ -424,7 +424,7 @@ async fn test_redirect_302_with_set_cookies() {
     assert_eq!(res.status(), wreq::StatusCode::OK);
 }
 
-#[tokio::test]
+#[support::test]
 async fn test_redirect_limit_to_1() {
     let server = server::http(move |req| async move {
         let i: i32 = req
@@ -458,7 +458,7 @@ async fn test_redirect_limit_to_1() {
     assert!(res.is_redirect());
 }
 
-#[tokio::test]
+#[support::test]
 async fn test_scheme_only_check_after_policy_return_follow() {
     let server = server::http(move |_| async move {
         http::Response::builder()
@@ -492,7 +492,7 @@ async fn test_scheme_only_check_after_policy_return_follow() {
     assert!(res.unwrap_err().is_builder());
 }
 
-#[tokio::test]
+#[support::test]
 async fn test_redirect_301_302_303_empty_payload_headers() {
     let codes = [301u16, 302, 303];
     for &code in &codes {
@@ -548,7 +548,7 @@ async fn test_redirect_301_302_303_empty_payload_headers() {
     }
 }
 
-#[tokio::test]
+#[support::test]
 async fn test_redirect_history() {
     let redirect = server::http(move |req| async move {
         if req.uri() == "/first" {
@@ -604,7 +604,7 @@ async fn test_redirect_history() {
 }
 
 #[cfg(feature = "cookies")]
-#[tokio::test]
+#[support::test]
 async fn test_redirect_applies_set_cookie_from_redirect() {
     let server = server::http(move |req| async move {
         match req.uri().path() {
@@ -642,7 +642,7 @@ async fn test_redirect_applies_set_cookie_from_redirect() {
     assert_eq!(res.status(), wreq::StatusCode::OK);
 }
 
-#[tokio::test]
+#[support::test]
 async fn test_redirect_async_pending_follow() {
     let server = server::http(move |req| async move {
         if req.uri() == "/async-redirect" {
@@ -667,7 +667,7 @@ async fn test_redirect_async_pending_follow() {
         .redirect(Policy::custom(|attempt| {
             attempt.pending(|attempt| async move {
                 // Simulate async decision-making
-                tokio::time::sleep(tokio::time::Duration::from_secs(1)).await;
+                support::sleep(std::time::Duration::from_secs(1)).await;
                 attempt.follow()
             })
         }))
@@ -680,7 +680,7 @@ async fn test_redirect_async_pending_follow() {
     assert_eq!(res.headers().get(header::SERVER).unwrap(), &"test-dst");
 }
 
-#[tokio::test]
+#[support::test]
 async fn test_redirect_utf8_location_is_encoded() {
     let server = server::http(move |req| async move {
         if req.uri() == "/start" {
@@ -715,7 +715,7 @@ async fn test_redirect_utf8_location_is_encoded() {
     assert_eq!(res.text().await.unwrap(), "OK");
 }
 
-#[tokio::test]
+#[support::test]
 async fn test_redirect_location_is_encoded() {
     let server = server::http(move |req| async move {
         if req.uri() == "/start" {

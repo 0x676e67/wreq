@@ -8,7 +8,7 @@ use std::sync::{
 use support::server;
 use wreq::Client;
 
-#[tokio::test]
+#[support::test]
 async fn retries_apply_in_scope() {
     let _ = pretty_env_logger::try_init();
 
@@ -51,7 +51,11 @@ async fn retries_apply_in_scope() {
 }
 
 #[cfg(feature = "http2")]
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[cfg_attr(
+    feature = "tokio-rt",
+    tokio::test(flavor = "multi_thread", worker_threads = 2)
+)]
+#[cfg_attr(all(feature = "compio-rt", not(feature = "tokio-rt")), compio::test)]
 async fn default_retries_have_a_limit() {
     let _ = pretty_env_logger::try_init();
 
@@ -71,12 +75,12 @@ async fn default_retries_have_a_limit() {
     let _err = client.get(url).send().await.unwrap_err();
 }
 
-// NOTE: using the default "current_thread" runtime here would cause the test to
-// fail, because the only thread would block until `panic_rx` receives a
-// notification while the client needs to be driven to get the graceful shutdown
-// done.
 #[cfg(feature = "http2")]
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[cfg_attr(
+    feature = "tokio-rt",
+    tokio::test(flavor = "multi_thread", worker_threads = 2)
+)]
+#[cfg_attr(all(feature = "compio-rt", not(feature = "tokio-rt")), compio::test)]
 async fn highly_concurrent_requests_to_http2_server_with_low_max_concurrent_streams() {
     let client = Client::builder().http2_only().no_proxy().build().unwrap();
 
@@ -104,7 +108,7 @@ async fn highly_concurrent_requests_to_http2_server_with_low_max_concurrent_stre
 }
 
 #[cfg(feature = "http2")]
-#[tokio::test]
+#[support::test]
 async fn highly_concurrent_requests_to_slow_http2_server_with_low_max_concurrent_streams() {
     use support::delay_server;
 
