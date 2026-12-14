@@ -1030,6 +1030,47 @@ impl Service<http::Request<Body>> for CachedRedirect {
 }
 
 #[tokio::test]
+async fn redirect_override_is_scoped_to_one_call_on_a_reused_service() {
+    let server = server::http(|req| async move {
+        assert_eq!(req.uri(), "/dst");
+        http::Response::default()
+    });
+
+    for (client_policy, request_policy, first, second) in [
+        (Policy::none(), Policy::default(), 200, 302),
+        (Policy::default(), Policy::none(), 302, 200),
+    ] {
+        let content = layer_fn(move |inner: BoxCloneSyncService<_, _, _>| {
+            tower::service_fn(move |req: http::Request<Body>| {
+                let mut inner = inner.clone();
+                async move {
+                    // Only the first call carries a request-specific policy.
+                    let next = http::Request::get(req.uri().clone()).body(Body::default())?;
+                    let res: http::Response<_> = inner.ready().await?.call(req).await?;
+                    assert_eq!(res.status(), first);
+                    inner.ready().await?.call(next).await
+                }
+            })
+        });
+
+        let res = Client::builder_tokio()
+            .no_proxy()
+            .redirect(client_policy)
+            .layer(Layer::Content(content))
+            .layer(Layer::Exchange(layer_fn(CachedRedirect)))
+            .build()
+            .unwrap()
+            .get(format!("http://{}/cached", server.addr()))
+            .redirect(request_policy)
+            .send()
+            .await
+            .unwrap();
+
+        assert_eq!(res.status(), second);
+    }
+}
+
+#[tokio::test]
 async fn cached_redirect_releases_the_exchange_readiness_permit() {
     let server = server::http(|req| async move {
         assert_eq!(req.uri(), "/dst");
