@@ -1,18 +1,26 @@
 use std::{
+    any::Any,
+    mem,
     pin::Pin,
     task::{Context, Poll, ready},
 };
 
 use bytes::Bytes;
 use http_body::{Body as HttpBody, SizeHint};
-use http_body_util::{BodyExt, Either, Full, combinators::BoxBody};
+use http_body_util::{
+    BodyExt, Either, Full,
+    combinators::{BoxBody, MapErr},
+};
 use pin_project_lite::pin_project;
 
 use crate::error::{BoxError, Error};
 
-/// An request body.
+/// An HTTP body.
 #[derive(Debug)]
-pub struct Body(Either<Full<Bytes>, BoxBody<Bytes, BoxError>>);
+pub struct Body(Either<Full<Bytes>, StreamBody>);
+
+/// Keeps the error mapper outside the box so a response can reuse the same stream.
+type StreamBody = MapErr<BoxBody<Bytes, BoxError>, fn(BoxError) -> Error>;
 
 pin_project! {
     /// We can't use `map_frame()` because that loses the hint data (for good reason).
@@ -26,28 +34,44 @@ pin_project! {
 // ===== impl Body =====
 
 impl Body {
-    /// Wrap a [`HttpBody`] in a box inside `Body`.
+    /// Wraps an HTTP body, reusing its storage if it is already a [`Body`].
     ///
     /// # Example
     ///
     /// ```
-    /// # use wreq::Body;
-    /// # use futures_util;
-    /// # fn main() {
-    /// let content = "hello,world!".to_string();
+    /// use bytes::Bytes;
+    /// use http_body_util::Full;
+    /// use wreq::Body;
     ///
-    /// let body = Body::wrap(content);
-    /// # }
+    /// let body = Body::wrap(Full::new(Bytes::from_static(b"hello")));
     /// ```
-    pub fn wrap<B>(inner: B) -> Body
+    pub fn wrap<B>(mut inner: B) -> Body
     where
         B: HttpBody + Send + Sync + 'static,
         B::Data: Into<Bytes>,
         B::Error: Into<BoxError>,
     {
-        Body(Either::Right(
-            IntoBytesBody { inner }.map_err(Into::into).boxed(),
-        ))
+        if let Some(body) = (&mut inner as &mut dyn Any).downcast_mut::<Body>() {
+            return mem::take(body);
+        }
+        Body::from(IntoBytesBody { inner }.map_err(Into::into).boxed())
+    }
+
+    /// Wraps incoming frames and preserves the body's size hint.
+    /// A raw read failure becomes a decode error with the original source.
+    /// Wrapping an existing [`Body`] reuses its storage.
+    pub(super) fn wrap_incoming<B>(inner: B) -> Body
+    where
+        B: HttpBody + Send + Sync + 'static,
+        B::Data: Into<Bytes>,
+        B::Error: Into<BoxError>,
+    {
+        match Body::wrap(inner).0 {
+            Either::Left(bytes) => Body(Either::Left(bytes)),
+            Either::Right(stream) => Body(Either::Right(
+                stream.into_inner().map_err(Error::incoming_body),
+            )),
+        }
     }
 
     /// Wrap a futures `Stream` in a box inside `Body`.
@@ -98,7 +122,7 @@ impl Body {
                 .map_ok(Frame::data)
                 .map_err(Into::into),
         ));
-        Body(Either::Right(body.boxed()))
+        Body::from(body.boxed())
     }
 
     #[inline]
@@ -136,7 +160,7 @@ impl Default for Body {
 impl From<BoxBody<Bytes, BoxError>> for Body {
     #[inline]
     fn from(body: BoxBody<Bytes, BoxError>) -> Self {
-        Self(Either::Right(body))
+        Self(Either::Right(body.map_err(Error::outgoing_body)))
     }
 }
 
@@ -192,10 +216,10 @@ impl HttpBody for Body {
         mut self: Pin<&mut Self>,
         cx: &mut Context,
     ) -> Poll<Option<Result<http_body::Frame<Self::Data>, Self::Error>>> {
-        Pin::new(&mut self.0).poll_frame(cx).map_err(|err| {
-            err.downcast::<Error>()
-                .map_or_else(Error::request, |err| *err)
-        })
+        match &mut self.0 {
+            Either::Left(body) => Pin::new(body).poll_frame(cx).map_err(|err| match err {}),
+            Either::Right(body) => Pin::new(body).poll_frame(cx),
+        }
     }
 
     #[inline(always)]
@@ -242,11 +266,26 @@ where
     }
 }
 
+#[inline]
+pub(super) fn map_response_body_error<E: Into<BoxError>>(err: E) -> BoxError {
+    let err = err.into();
+    if err.is::<Error>() {
+        err
+    } else {
+        Error::decode(err).into()
+    }
+}
+
 #[cfg(test)]
 mod tests {
+    use std::{error::Error as _, io};
+
+    use bytes::Bytes;
     use http_body::Body as _;
+    use http_body_util::{BodyExt, StreamBody};
 
     use super::Body;
+    use crate::error::Error;
 
     #[test]
     fn body_exact_length() {
@@ -262,5 +301,51 @@ mod tests {
         let stream_body = Body::wrap(empty_body);
         assert!(stream_body.is_end_stream());
         assert_eq!(stream_body.size_hint().exact(), Some(0));
+
+        let response_body = Body::wrap_incoming(Body::wrap_incoming(bytes_body));
+        assert!(!response_body.is_end_stream());
+        assert_eq!(response_body.size_hint().exact(), Some(3));
+        assert!(response_body.try_clone().is_some());
+    }
+
+    #[tokio::test]
+    async fn body_request_errors_keep_original_source() {
+        let frame: Result<http_body::Frame<Bytes>, _> =
+            Err(io::Error::from(io::ErrorKind::UnexpectedEof));
+        let body = StreamBody::new(futures_util::stream::iter([frame]));
+        let error = Body::wrap(body).collect().await.unwrap_err();
+        assert!(error.is_request() && !error.is_decode());
+        let source = error.source().unwrap().downcast_ref::<io::Error>().unwrap();
+        assert_eq!(source.kind(), io::ErrorKind::UnexpectedEof);
+    }
+
+    #[tokio::test]
+    async fn response_body_preserves_classified_errors() {
+        let uri: http::Uri = "http://example.invalid/original".parse().unwrap();
+        for (classify, expected) in [
+            (
+                Error::request::<io::Error> as fn(io::Error) -> Error,
+                (true, false, false),
+            ),
+            (Error::body::<io::Error>, (false, true, false)),
+            (Error::decode::<io::Error>, (false, false, true)),
+        ] {
+            for kind in [io::ErrorKind::UnexpectedEof, io::ErrorKind::TimedOut] {
+                let error = classify(io::Error::from(kind)).with_uri(uri.clone());
+                let frame: Result<http_body::Frame<Bytes>, _> = Err(error);
+                let body = StreamBody::new(futures_util::stream::iter([frame]));
+                let body = Body::wrap(body).map_frame(|frame| frame);
+                let body = Body::wrap_incoming(Body::wrap_incoming(body));
+                let error = body.collect().await.unwrap_err();
+                assert_eq!(
+                    (error.is_request(), error.is_body(), error.is_decode()),
+                    expected
+                );
+                assert_eq!(error.is_timeout(), kind == io::ErrorKind::TimedOut);
+                assert_eq!(error.uri(), Some(&uri));
+                let source = error.source().unwrap().downcast_ref::<io::Error>().unwrap();
+                assert_eq!(source.kind(), kind);
+            }
+        }
     }
 }

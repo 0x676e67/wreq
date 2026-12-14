@@ -5,6 +5,7 @@ mod policy;
 
 use std::{
     mem,
+    sync::Arc,
     task::{Context, Poll},
 };
 
@@ -78,7 +79,10 @@ where
 /// Middleware that retries requests with a [`Service`] to follow redirection responses.
 #[derive(Clone)]
 pub struct FollowRedirect<S> {
-    inner: S,
+    /// Shared source of a fresh service for each hop.
+    inner: Arc<S>,
+    /// Keep the same instance across readiness polls until `call` takes it.
+    ready: Option<S>,
     policy: FollowRedirectPolicy,
 }
 
@@ -86,7 +90,11 @@ impl<S> FollowRedirect<S> {
     /// Create a new [`FollowRedirect`] with the given redirection policy.
     #[inline(always)]
     fn with_policy(inner: S, policy: FollowRedirectPolicy) -> Self {
-        FollowRedirect { inner, policy }
+        FollowRedirect {
+            inner: Arc::new(inner),
+            ready: None,
+            policy,
+        }
     }
 }
 
@@ -101,18 +109,23 @@ where
 
     #[inline(always)]
     fn poll_ready(&mut self, cx: &mut Context<'_>) -> Poll<Result<(), Self::Error>> {
-        self.inner.poll_ready(cx)
+        self.ready
+            .get_or_insert_with(|| self.inner.as_ref().clone())
+            .poll_ready(cx)
     }
 
     fn call(&mut self, mut req: Request<Body>) -> Self::Future {
+        // A short-circuited exchange can leave a permit on the service.
+        // Drop that instance before the redirect policy can issue another request.
+        let mut service = self
+            .ready
+            .take()
+            .unwrap_or_else(|| self.inner.as_ref().clone());
         let Some(mut policy) = self.policy.for_request(&mut req) else {
             return ResponseFuture::Direct {
-                future: self.inner.call(req),
+                future: service.call(req),
             };
         };
-
-        let service = self.inner.clone();
-        let mut service = mem::replace(&mut self.inner, service);
 
         let mut body_repr = BodyRepr::None;
         body_repr.try_clone_from(req.body());
@@ -123,7 +136,7 @@ where
         ResponseFuture::Redirect {
             future: Either::Left(service.call(request.clone().map(|_| body))),
             pending_future: None,
-            service,
+            service: self.inner.clone(),
             policy,
             request,
             body_repr,

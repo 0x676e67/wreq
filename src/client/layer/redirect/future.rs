@@ -2,6 +2,7 @@ use std::{
     future::Future,
     pin::Pin,
     str,
+    sync::Arc,
     task::{Context, Poll, ready},
 };
 
@@ -39,7 +40,7 @@ pin_project! {
             #[pin]
             future: Either<S::Future, Oneshot<S, Request<Body>>>,
             pending_future: Option<Pending<S::Response>>,
-            service: S,
+            service: Arc<S>,
             policy: FollowRedirectPolicy,
             request: Request<()>,
             body_repr: BodyRepr<Body>,
@@ -97,11 +98,15 @@ where
                 }
 
                 // Poll the current future to get the response
-                let mut res = {
-                    let mut res = ready!(future.as_mut().poll(cx)?);
-                    res.extensions_mut()
-                        .insert(RequestUri(request.uri().clone()));
-                    res
+                let mut res = match future.as_mut().as_pin_mut() {
+                    Either::Left(initial) => ready!(initial.poll(cx)?),
+                    Either::Right(redirected) => {
+                        let mut res = ready!(redirected.poll(cx)?);
+                        // Outer layers only know the URI they forwarded before the redirect.
+                        res.extensions_mut()
+                            .get_or_insert_with(|| RequestUri(request.uri().clone()));
+                        res
+                    }
                 };
 
                 // Determine if the response is a redirect
