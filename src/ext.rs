@@ -14,6 +14,7 @@ const PATH: &AsciiSet = &FRAGMENT.add(b'#').add(b'?').add(b'{').add(b'}');
 
 /// See: <https://url.spec.whatwg.org/#userinfo-percent-encode-set>
 const USERINFO: &AsciiSet = &PATH
+    .add(b'%')
     .add(b'/')
     .add(b':')
     .add(b';')
@@ -82,6 +83,8 @@ pub(crate) trait UriExt {
     /// Returns the port of the URI, or the default port for the scheme if none is specified.
     fn port_or_default(&self) -> u16;
 
+    fn checked_port(&self) -> Result<Option<u16>, &'static str>;
+
     /// Returns the scheme and authority normalized to `/`.
     fn origin(&self) -> Result<Uri, BoxError>;
 
@@ -127,6 +130,29 @@ impl UriExt for Uri {
             None if self.is_https() => 443u16,
             _ => 80u16,
         }
+    }
+
+    fn checked_port(&self) -> Result<Option<u16>, &'static str> {
+        let authority = self.authority().ok_or("missing authority")?;
+        let host = authority.host();
+        if host.is_empty() {
+            return Err("missing host");
+        }
+        let host_port = authority
+            .as_str()
+            .rsplit_once('@')
+            .map_or(authority.as_str(), |(_, addr)| addr);
+        let suffix = host_port.strip_prefix(host).ok_or("invalid authority")?;
+        if suffix.is_empty() {
+            return Ok(None);
+        }
+        suffix
+            .strip_prefix(':')
+            .filter(|port| port.bytes().all(|byte| byte.is_ascii_digit()))
+            .and_then(|port| port.parse::<u16>().ok())
+            .filter(|port| *port != 0)
+            .map(Some)
+            .ok_or("port must be between 1 and 65535")
     }
 
     fn origin(&self) -> Result<Uri, BoxError> {

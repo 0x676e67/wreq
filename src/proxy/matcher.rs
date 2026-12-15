@@ -323,21 +323,20 @@ const PROXY_SCHEMES: &[&str] = &[
     "quic",
 ];
 
+pub(super) fn canonical_scheme(uri: &Uri) -> Option<&'static str> {
+    let name = uri.scheme_str().unwrap_or("http");
+    PROXY_SCHEMES
+        .iter()
+        .copied()
+        .find(|scheme| name.eq_ignore_ascii_case(scheme))
+}
+
 fn parse_env_uri(val: &str) -> Option<Intercept> {
     let uri = val.parse::<Uri>().ok()?;
     let mut builder = Uri::builder();
     let mut auth = Auth::Empty;
 
-    // `Uri` lowercases only `http` and `https`, so match every scheme case-insensitively.
-    let scheme = match uri.scheme_str() {
-        // can't use other proxy schemes
-        Some(s) => PROXY_SCHEMES
-            .iter()
-            .copied()
-            .find(|scheme| s.eq_ignore_ascii_case(scheme))?,
-        // if no scheme provided, assume they meant 'http'
-        None => "http",
-    };
+    let scheme = canonical_scheme(&uri)?;
     let is_quic = scheme == "quic";
     let is_socks = matches!(scheme, "socks4" | "socks4a" | "socks5" | "socks5h");
     let is_httpish = !is_socks;
@@ -348,13 +347,12 @@ fn parse_env_uri(val: &str) -> Option<Intercept> {
         let default_port = if is_socks {
             Some(1080)
         } else if is_quic {
-            // Keep invalid environment proxies intercepted so connection setup rejects them.
-            super::quic_port(&uri).ok()
+            Some(443)
         } else {
             None
         };
         match default_port {
-            Some(port) if authority.port().is_none() => {
+            Some(port) if uri.checked_port() == Ok(None) => {
                 Authority::from_maybe_shared(Bytes::from(format!("{authority}:{port}"))).ok()?
             }
             _ => authority.clone(),
@@ -728,6 +726,20 @@ mod tests {
         );
     }
 
+    #[test]
+    fn socks_environment_never_replaces_invalid_ports_with_defaults() {
+        for address in [
+            "socks5://proxy.test:bad",
+            "SOCKS5H://[::1]:65536",
+            "socks5://proxy.test:",
+        ] {
+            let matcher = p! { all = address, };
+            let proxy = intercept(&matcher, "https://origin.test/");
+            let original = address.parse::<http::Uri>().unwrap();
+            assert_eq!(proxy.uri().authority(), original.authority());
+        }
+    }
+
     #[cfg(feature = "http3")]
     #[test]
     fn test_quic_environment_keeps_invalid_ports_intercepted() {
@@ -740,7 +752,7 @@ mod tests {
             let matcher = p! { all = address, };
             let proxy = intercept(&matcher, "https://origin.test/");
             assert_eq!(proxy.uri().scheme_str(), Some("quic"));
-            assert!(crate::proxy::quic_port(proxy.uri()).is_err(), "{address}");
+            assert!(proxy.uri().checked_port().is_err(), "{address}");
         }
     }
 

@@ -89,6 +89,11 @@ impl Server {
         let server = h3::Server::serve(endpoint, false, move |request, mut stream| {
             let sender = sender.clone();
             async move {
+                if request.uri().path() == "/echo" {
+                    assert!(!request.headers().contains_key(PROXY_AUTHORIZATION));
+                    assert!(!request.headers().contains_key("x-proxy-only"));
+                    return h3::echo(stream).await;
+                }
                 let stall = request.uri().path() == "/stall";
                 sender.send(request).unwrap();
                 if stall {
@@ -285,6 +290,34 @@ impl dns::Resolve for ProxyResolver {
             }
             Ok(Box::new(std::iter::once(addr)) as dns::Addrs)
         })
+    }
+}
+
+#[cfg(feature = "compio-rt")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn compio_http3_through_masque() {
+    let origin = Server::origin();
+    let (mut proxy, _closed) = Server::proxy(Mode::Relay(origin.addr(), true));
+    h3::compio_proxy_echoes(
+        Proxy::all(format!("quic://proxy.test:{}", proxy.addr().port())).unwrap(),
+        proxy.addr(),
+        CertStore::from_der_certs([proxy.certificate.der(), origin.certificate.der()]).unwrap(),
+        format!("{ORIGIN_URL}echo"),
+    );
+    next(&mut proxy.requests).await;
+    assert_eq!(origin.server.connections(), 1);
+}
+
+#[tokio::test]
+async fn masque_multiplexes_large_bodies_over_datagrams_and_capsules() {
+    for datagrams in [true, false] {
+        let origin = Server::origin();
+        let (mut proxy, _closed) = Server::proxy(Mode::Relay(origin.addr(), datagrams));
+        let client = proxy.client(&origin, "pass").build().unwrap();
+        h3::concurrent_echoes(&client, &format!("{ORIGIN_URL}echo")).await;
+        next(&mut proxy.requests).await;
+        assert!(proxy.requests.try_recv().is_err());
+        assert_eq!(origin.server.connections(), 1);
     }
 }
 

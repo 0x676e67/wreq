@@ -29,7 +29,7 @@
 //!
 //! Construct a client with an explicit runtime, using `Client::builder(runtime)`
 //! or `Client::builder_tokio()` / `Client::builder_compio()`. HTTP/3 needs a runtime
-//! with UDP socket support: Tokio provides it, while Compio supports HTTP/1 and HTTP/2.
+//! with UDP socket support.
 //!
 //! ## Making a GET request
 //!
@@ -209,7 +209,7 @@
 //! enabled or disabled:
 //!
 //! - **tokio-rt** *(enabled by default)*: Provides the Tokio runtime adapter.
-//! - **compio-rt**: Provides the Compio runtime adapter for HTTP/1 and HTTP/2.
+//! - **compio-rt**: Provides the Compio runtime adapter.
 //! - **http2** *(enabled by default)*: Enables HTTP/2.
 //! - **http3**: Enables HTTP/3 over QUIC with a runtime that supports it.
 //! - **cookies**: Provides cookie session support. Cookies scoped to a single-label domain such as

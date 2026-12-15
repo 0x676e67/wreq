@@ -6,7 +6,7 @@
 
 use std::{future::Future, net::SocketAddr, sync::Arc};
 
-use bytes::Bytes;
+use bytes::{BufMut, Bytes, BytesMut};
 use futures_util::{StreamExt, stream::FuturesUnordered};
 use http::Request;
 use rustls::{
@@ -204,4 +204,46 @@ impl Drop for Server {
         self.endpoint.close(0u32.into(), b"done");
         self.task.abort();
     }
+}
+
+pub async fn echo(mut stream: RequestStream) {
+    let mut body = BytesMut::new();
+    while let Some(data) = stream.recv_data().await.unwrap() {
+        body.put(data);
+    }
+    stream.send_response(http::Response::new(())).await.unwrap();
+    stream.send_data(body.freeze()).await.unwrap();
+    stream.finish().await.unwrap();
+}
+
+pub async fn concurrent_echoes(client: &wreq::Client, url: &str) {
+    futures_util::future::join_all((0..4).map(|id| async move {
+        let payload = Bytes::from(vec![id; 64 * 1024 + usize::from(id)]);
+        let response = client.post(url).body(payload.clone()).send().await.unwrap();
+        assert_eq!(response.version(), http::Version::HTTP_3);
+        let received = response.bytes().await.unwrap();
+        assert_eq!(received.len(), payload.len());
+        assert!(received == payload);
+    }))
+    .await;
+}
+
+#[cfg(feature = "compio-rt")]
+pub fn compio_proxy_echoes(proxy: wreq::Proxy, addr: SocketAddr, store: CertStore, url: String) {
+    std::thread::spawn(move || {
+        assert!(tokio::runtime::Handle::try_current().is_err());
+        compio::runtime::Runtime::new().unwrap().block_on(async {
+            let client = wreq::Client::builder_compio()
+                .http3_only()
+                .proxy(proxy.basic_auth("user", "pass"))
+                .resolve("proxy.test", addr)
+                .tls_cert_store(store)
+                .timeout(std::time::Duration::from_secs(5))
+                .build()
+                .unwrap();
+            concurrent_echoes(&client, &url).await;
+        });
+    })
+    .join()
+    .unwrap();
 }

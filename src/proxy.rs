@@ -79,7 +79,7 @@ use crate::{IntoUri, ext::UriExt};
 /// `https://host:port/.well-known/masque/udp/{target_host}/{target_port}/`.
 /// Proxy credentials and custom headers are sent in the CONNECT-UDP request.
 /// HTTP/1 and HTTP/2 requests through this proxy return an error, so `Proxy::http`
-/// rejects it. Without `http3`, `quic://` is ignored like other unsupported schemes.
+/// rejects it.
 /// The outer connection uses the request's QUIC options with Datagrams enabled. Its MTU never
 /// drops below one that fits 1200-byte UDP payloads, and a `max_datagram_frame_size` too small
 /// to buffer 16 of them uses the default. A tunnel that cannot carry them fails the connection.
@@ -124,31 +124,6 @@ enum ProxyScheme {
 struct Extra {
     auth: Option<HeaderValue>,
     misc: Option<HeaderMap>,
-}
-
-/// Validates an explicit QUIC proxy port, or supplies HTTPS's default port.
-/// `Authority::port` alone cannot distinguish a missing port from an invalid one.
-pub(crate) fn quic_port(uri: &Uri) -> Result<u16, &'static str> {
-    let authority = uri.authority().ok_or("QUIC proxy has no authority")?;
-    if authority.host().is_empty() {
-        return Err("QUIC proxy has no host");
-    }
-    let authority = authority
-        .as_str()
-        .rsplit_once('@')
-        .map_or(authority.as_str(), |(_, host)| host);
-    let suffix = authority
-        .strip_prefix(uri.host().ok_or("QUIC proxy has no host")?)
-        .ok_or("invalid QUIC proxy authority")?;
-    if suffix.is_empty() {
-        return Ok(443);
-    }
-    suffix
-        .strip_prefix(':')
-        .filter(|port| port.bytes().all(|byte| byte.is_ascii_digit()))
-        .and_then(|port| port.parse::<u16>().ok())
-        .filter(|port| *port != 0)
-        .ok_or("QUIC proxy port must be between 1 and 65535")
 }
 
 // ===== impl Proxy =====
@@ -243,20 +218,19 @@ impl Proxy {
     }
 
     fn new(scheme: ProxyScheme) -> crate::Result<Proxy> {
-        // Without `http3`, `quic://` is ignored like any other unsupported scheme.
-        #[cfg(feature = "http3")]
-        if let ProxyScheme::All(uri) | ProxyScheme::Http(uri) | ProxyScheme::Https(uri) = &scheme
-            && uri
-                .scheme_str()
-                .is_some_and(|scheme| scheme.eq_ignore_ascii_case("quic"))
-        {
-            // `http://` requests never use HTTP/3, so this proxy could only fail them.
-            if matches!(scheme, ProxyScheme::Http(_)) {
-                return Err(crate::Error::builder(
-                    "QUIC proxies require https:// targets; use Proxy::https or Proxy::all",
-                ));
+        match &scheme {
+            ProxyScheme::All(uri) | ProxyScheme::Http(uri) | ProxyScheme::Https(uri) => {
+                let protocol = matcher::canonical_scheme(uri)
+                    .ok_or_else(|| crate::Error::builder("unsupported proxy scheme"))?;
+                if protocol == "quic" && matches!(scheme, ProxyScheme::Http(_)) {
+                    return Err(crate::Error::builder(
+                        "QUIC proxies require https:// targets; use Proxy::https or Proxy::all",
+                    ));
+                }
+                uri.checked_port().map_err(crate::Error::builder)?;
             }
-            quic_port(uri).map_err(crate::Error::builder)?;
+            #[cfg(unix)]
+            ProxyScheme::Unix(_) => {}
         }
         Ok(Proxy {
             extra: Extra {
@@ -728,6 +702,44 @@ mod tests {
 
         assert_eq!(intercepted_uri(&m, http).port_u16(), Some(port));
         assert_eq!(intercepted_uri(&m, https).port_u16(), Some(port));
+    }
+
+    #[test]
+    fn explicit_unknown_proxy_cannot_turn_into_a_direct_route() {
+        assert!(Proxy::all("socks5x://proxy.test").unwrap_err().is_builder());
+        #[cfg(not(feature = "http3"))]
+        assert!(Proxy::https("quic://proxy.test").unwrap_err().is_builder());
+    }
+
+    #[test]
+    fn socks_proxy_rejects_invalid_explicit_ports() {
+        for scheme in ["socks4", "socks4a", "socks5", "SOCKS5H"] {
+            for authority in [
+                "proxy.test:",
+                "proxy.test:0",
+                "[::1]:65536",
+                "proxy.test:+80",
+                "proxy.test:bad",
+            ] {
+                let uri = format!("{scheme}://{authority}");
+                for result in [Proxy::all(&uri), Proxy::http(&uri), Proxy::https(&uri)] {
+                    assert!(result.unwrap_err().is_builder(), "{uri}");
+                }
+            }
+        }
+    }
+
+    #[cfg(feature = "socks")]
+    #[test]
+    fn socks_basic_auth_preserves_literal_percent_sequences() {
+        let proxy = Proxy::all("socks5h://proxy.test")
+            .unwrap()
+            .basic_auth("user%40", "pass%3A@%20")
+            .into_matcher();
+        let route = intercept(&proxy, &uri("https://origin.test"));
+        let (user, password) = route.raw_auth().unwrap();
+        assert_eq!(user, "user%40");
+        assert_eq!(password, "pass%3A@%20");
     }
 
     #[test]
