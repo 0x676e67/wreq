@@ -351,6 +351,56 @@ async fn masque_authentication_remote_dns_and_pool_reuse() {
 }
 
 #[tokio::test]
+async fn masque_retries_a_rejected_connect_udp_request() {
+    let certificate = h3::Certificate::new("proxy.test");
+    let attempts = Arc::new(AtomicUsize::new(0));
+    let count = attempts.clone();
+    let proxy = h3::Server::serve(
+        h3::endpoint(&certificate, None),
+        true,
+        move |req, mut stream| {
+            let count = count.clone();
+            async move {
+                assert_eq!(
+                    req.extensions().get::<http3::ext::Protocol>(),
+                    Some(&http3::ext::Protocol::CONNECT_UDP)
+                );
+                if count.fetch_add(1, Ordering::Relaxed) == 0 {
+                    stream.stop_stream(http3::error::Code::H3_REQUEST_REJECTED);
+                    return;
+                }
+                stream
+                    .send_response(
+                        Response::builder()
+                            .status(StatusCode::PROXY_AUTHENTICATION_REQUIRED)
+                            .body(())
+                            .unwrap(),
+                    )
+                    .await
+                    .unwrap();
+                stream.finish().await.unwrap();
+            }
+        },
+    );
+    let error = Client::builder_tokio()
+        .no_proxy()
+        .http3_only()
+        .dns_resolver(ProxyResolver(proxy.addr()))
+        .tls_cert_store(certificate.cert_store())
+        .proxy(Proxy::all(format!("quic://proxy.test:{}", proxy.addr().port())).unwrap())
+        .retry(wreq::retry::Policy::default().max_retries_per_request(1))
+        .timeout(TIMEOUT)
+        .build()
+        .unwrap()
+        .get(ORIGIN_URL)
+        .send()
+        .await
+        .unwrap_err();
+    assert_eq!(attempts.load(Ordering::Relaxed), 2, "{error:?}");
+    assert!(error.is_proxy_auth(), "{error:?}");
+}
+
+#[tokio::test]
 async fn masque_rejects_authentication_and_missing_extended_connect() {
     let origin = Server::origin();
     for mode in [Mode::Reject, Mode::Unsupported] {

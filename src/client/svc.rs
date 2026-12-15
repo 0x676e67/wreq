@@ -13,17 +13,22 @@ mod tests;
 use std::sync::Arc;
 use std::{
     future::Future,
+    mem,
     pin::Pin,
     task::{Context, Poll},
 };
 
-use http::{Method, Response};
+use http::{Method, Response, Uri, uri::Scheme};
 use netty::body::Incoming;
 use tower::{BoxError, Service};
 
-use self::{dispatch::Dispatch, retry::Retry};
+use self::{
+    dispatch::Dispatch,
+    retry::{Attempt, Retry},
+};
 use super::{
     error::{self, ErrorKind},
+    layer::config::validate_scheme,
     pool, proto, upgrade,
 };
 #[cfg(feature = "cookies")]
@@ -32,7 +37,7 @@ use crate::{
     Body, Version,
     config::{ConnectConfig, RequestConfig},
     conn::{self, Conn, Mode, Unnameable},
-    ext::UriExt,
+    ext::{RequestUri, UriExt},
     reuse,
     rt::{DynRuntime, Executor, Timer},
 };
@@ -41,6 +46,8 @@ use crate::{
 /// the low-level [`Client`] service.
 #[derive(Default)]
 pub(super) struct Config {
+    pub(super) https_only: bool,
+    pub(super) response_uri: bool,
     pub(super) version: Option<Version>,
     pub(super) config: ConnectConfig,
     pub(super) conn_config: conn::Config,
@@ -55,6 +62,8 @@ pub(super) struct Config {
 /// reconciliation, and retries unsent failures without cloning bodies.
 pub(super) struct Client<C = conn::ConnectService, R = DynRuntime> {
     pool: pool::Pool<reuse::Key, C, R>,
+    https_only: bool,
+    response_uri: bool,
     version: RequestConfig<Version>,
     config: RequestConfig<ConnectConfig>,
     #[cfg(feature = "cookies")]
@@ -64,8 +73,8 @@ pub(super) struct Client<C = conn::ConnectService, R = DynRuntime> {
 /// Keeps dispatch inline in the outer `Pending` box and defers preparation errors to first poll.
 #[must_use = "futures do nothing unless you `.await` or poll them"]
 pub(super) enum ResponseFuture<F> {
-    Pending(F),
-    Error(Option<error::Error>),
+    Pending { retry: F, response_uri: bool },
+    Error(Option<BoxError>),
 }
 
 /// Resolves the effective version after request overrides and client defaults.
@@ -91,6 +100,8 @@ impl Client {
     pub(super) fn new(
         runtime: DynRuntime,
         Config {
+            https_only,
+            response_uri,
             version,
             config,
             conn_config,
@@ -104,6 +115,8 @@ impl Client {
         let pool = pool::Pool::new(connector, runtime, pool_config, proto);
         Ok(Self {
             pool,
+            https_only,
+            response_uri,
             version: RequestConfig::new(version),
             config: RequestConfig::new(config),
             #[cfg(feature = "cookies")]
@@ -116,16 +129,32 @@ impl<C, R> Client<C, R> {
     /// Validates `request` and freezes its pool key and connection config before dispatch.
     ///
     /// Redirect hops and user-level retries pass through here again.
-    fn prepare(&self, request: &mut http::Request<Body>) -> Result<Dispatch<C, R>, error::Error> {
+    fn prepare(&self, request: &mut http::Request<Body>) -> Result<Dispatch<C, R>, BoxError> {
         // Reject unsupported wire versions and HTTP/1.0 CONNECT (RFC 9110 §9.3.6):
         // https://www.rfc-editor.org/rfc/rfc9110#section-9.3.6
         if request.version() == Version::HTTP_10 && request.method() == Method::CONNECT {
             warn!("CONNECT is not allowed for HTTP/1.0");
-            return Err(error::Error::from_kind(
-                ErrorKind::UserUnsupportedRequestMethod,
-            ));
+            return Err(error::Error::from_kind(ErrorKind::UserUnsupportedRequestMethod).into());
         }
         connection_mode(Some(request.version()))?;
+
+        // Content and exchange layers can forward an authority-form CONNECT target.
+        if request.method() == Method::CONNECT
+            && request.uri().scheme().is_none()
+            && let Some(authority) = request.uri().authority()
+        {
+            let scheme = if authority.port_u16() == Some(443) {
+                Scheme::HTTPS
+            } else {
+                Scheme::HTTP
+            };
+            *request.uri_mut() = Uri::builder()
+                .scheme(scheme)
+                .authority(authority.clone())
+                .path_and_query("/")
+                .build()
+                .map_err(|source| error::Error::new(ErrorKind::UserAbsoluteUriRequired, source))?;
+        }
 
         // Strip URI userinfo before taking the origin (RFC 9110 §4.2.4):
         // https://www.rfc-editor.org/rfc/rfc9110#section-4.2.4
@@ -170,9 +199,7 @@ impl<C, R> Client<C, R> {
         let http10 = !adaptive && selected == Some(Version::HTTP_10);
         if http10 && request.method() == Method::CONNECT {
             warn!("CONNECT is not allowed for HTTP/1.0");
-            return Err(error::Error::from_kind(
-                ErrorKind::UserUnsupportedRequestMethod,
-            ));
+            return Err(error::Error::from_kind(ErrorKind::UserUnsupportedRequestMethod).into());
         }
 
         // Normalize the request target to its scheme://authority origin for dialing and pooling.
@@ -181,6 +208,7 @@ impl<C, R> Client<C, R> {
             debug!("Client requires absolute-form URIs, received: {uri:?}");
             error::Error::new(ErrorKind::UserAbsoluteUriRequired, source)
         })?;
+        validate_scheme(uri, self.https_only)?;
 
         // HTTP/3 has no cleartext form; an https-to-http redirect also ends here (RFC 9114 §3.1):
         // https://www.rfc-editor.org/rfc/rfc9114#section-3.1
@@ -188,7 +216,8 @@ impl<C, R> Client<C, R> {
         if mode == Mode::Http3 && !is_https {
             warn!("HTTP/3 requires an https URI");
             return Err(error::Error::from_kind(ErrorKind::UserUnsupportedVersion)
-                .with_context("HTTP/3 requires an https URI"));
+                .with_context("HTTP/3 requires an https URI")
+                .into());
         }
 
         // Keep the HTTP/1 wire version for ALPN fallback. Multiplexed senders replace it.
@@ -226,6 +255,8 @@ impl<C, R> Clone for Client<C, R> {
     fn clone(&self) -> Self {
         Self {
             pool: self.pool.clone(),
+            https_only: self.https_only,
+            response_uri: self.response_uri,
             version: self.version,
             config: self.config.clone(),
             #[cfg(feature = "cookies")]
@@ -253,7 +284,10 @@ where
 
     fn call(&mut self, mut request: http::Request<Body>) -> Self::Future {
         match self.prepare(&mut request) {
-            Ok(dispatch) => ResponseFuture::Pending(Retry::new(request, dispatch)),
+            Ok(dispatch) => ResponseFuture::Pending {
+                retry: Retry::new(request, dispatch),
+                response_uri: self.response_uri,
+            },
             Err(error) => ResponseFuture::Error(Some(error)),
         }
     }
@@ -261,17 +295,27 @@ where
 
 // ===== impl ResponseFuture =====
 
-impl<F, T> Future for ResponseFuture<F>
+impl<A> Future for ResponseFuture<Retry<A>>
 where
-    F: Future<Output = Result<T, BoxError>> + Unpin,
+    A: Attempt<Output = Response<Incoming>> + Unpin,
+    A::State: Unpin,
 {
-    type Output = Result<T, BoxError>;
+    type Output = Result<Response<Incoming>, BoxError>;
 
     fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
         match self.get_mut() {
-            Self::Pending(future) => Pin::new(future).poll(cx),
+            Self::Pending {
+                retry,
+                response_uri,
+            } => Pin::new(&mut *retry).poll(cx).map_ok(|mut res| {
+                if *response_uri {
+                    res.extensions_mut()
+                        .insert(RequestUri(mem::take(&mut retry.uri)));
+                }
+                res
+            }),
             Self::Error(error) => match error.take() {
-                Some(error) => Poll::Ready(Err(error.into())),
+                Some(error) => Poll::Ready(Err(error)),
                 None => Poll::Pending,
             },
         }

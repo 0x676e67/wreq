@@ -276,6 +276,7 @@ pub use self::{
         Client, ClientBuilder,
         body::Body,
         emulate::{Emulation, EmulationBuilder, IntoEmulation},
+        layer::{IntoLayer, Layer},
         pool::PoolStrategy,
         request::{Request, RequestBuilder},
         response::Response,
