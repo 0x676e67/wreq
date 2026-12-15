@@ -35,7 +35,8 @@ use crate::{
     },
     dns::{DynResolver, SocketAddrs},
     error::{ProxyConnect, ProxyMismatch},
-    proxy::{Intercepted, matcher::Intercept, quic_port},
+    ext::UriExt,
+    proxy::{Intercepted, matcher::Intercept},
     rt::{DynRuntime, Timer as _},
     tls,
 };
@@ -138,7 +139,7 @@ impl Service<Routed> for Connect {
         match proxy {
             Intercepted::Proxy(proxy) => match proxy.uri().scheme_str() {
                 // Keep the proxy error for invalid authorities from environment rules.
-                Some("quic") if let Err(error) = quic_port(proxy.uri()) => {
+                _ if let Err(error) = proxy.uri().checked_port() => {
                     Either::Right(future::err(ProxyConnect::Message(error).into()))
                 }
                 Some("quic") => {
@@ -302,6 +303,15 @@ fn relay_socket(
     Ok(runtime.udp_socket(bind_udp(config, remote)?)?)
 }
 
+fn canonical_addr(addr: SocketAddr) -> SocketAddr {
+    if let SocketAddr::V6(v6) = addr
+        && let Some(ip) = v6.ip().to_ipv4_mapped()
+    {
+        return SocketAddr::from((ip, v6.port()));
+    }
+    addr
+}
+
 /// Binds a non-blocking UDP socket matching the address family of `remote`.
 fn bind_udp(config: &ConnectConfig, remote_addr: SocketAddr) -> Result<UdpSocket, ConnectError> {
     let address = match remote_addr {
@@ -351,4 +361,25 @@ fn bind_udp(config: &ConnectConfig, remote_addr: SocketAddr) -> Result<UdpSocket
         .bind(&address.into())
         .map_err(ConnectError::m("quic bind local error"))?;
     Ok(socket.into())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn canonical_addr_keeps_native_ipv6_scope_and_flow() {
+        let scoped = SocketAddr::V6(std::net::SocketAddrV6::new(
+            "fe80::1".parse().unwrap(),
+            443,
+            7,
+            3,
+        ));
+        assert_eq!(canonical_addr(scoped), scoped);
+        let mapped = SocketAddr::from((Ipv4Addr::LOCALHOST.to_ipv6_mapped(), 443));
+        assert_eq!(
+            canonical_addr(mapped),
+            SocketAddr::from((Ipv4Addr::LOCALHOST, 443))
+        );
+    }
 }

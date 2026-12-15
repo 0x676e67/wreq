@@ -166,6 +166,11 @@ impl Origin {
         let server = h3::Server::serve(endpoint, false, move |request, mut stream| {
             let sender = sender.clone();
             async move {
+                if request.uri().path() == "/echo" {
+                    assert!(!request.headers().contains_key(PROXY_AUTHORIZATION));
+                    assert!(!request.headers().contains_key("x-proxy-only"));
+                    return h3::echo(stream).await;
+                }
                 let stall = request.uri().path() == "/stall";
                 sender.send(request).unwrap();
                 if stall {
@@ -344,7 +349,11 @@ impl dns::Resolve for Resolver {
             return match &self.relay {
                 RelayLookup::Resolve => Box::pin(async {
                     // Prefer the control peer's address family and the port from BND.PORT.
-                    let addresses = ["[::1]:1".parse().unwrap(), "127.0.0.1:1".parse().unwrap()];
+                    let addresses = [
+                        "[::1]:1".parse().unwrap(),
+                        "0.0.0.0:1".parse().unwrap(),
+                        "127.0.0.1:1".parse().unwrap(),
+                    ];
                     Ok(Box::new(addresses.into_iter()) as dns::Addrs)
                 }),
                 RelayLookup::Fail => {
@@ -468,6 +477,44 @@ async fn socks_udp_races_complete_target_handshakes() {
         .unwrap();
     done.send(()).unwrap();
     proxy.await.unwrap();
+}
+
+#[cfg(feature = "compio-rt")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn compio_http3_through_socks_udp() {
+    let origin = Origin::new();
+    let mut proxy = SocksProxy::new(Mode::Relay {
+        origin: origin.addr(),
+        remote: true,
+        address: RelayAddress::Wildcard,
+        source: None,
+    })
+    .await;
+    h3::compio_proxy_echoes(
+        Proxy::all(format!("socks5h://proxy.test:{}", proxy.addr.port())).unwrap(),
+        proxy.addr,
+        origin.certificate.cert_store(),
+        format!("{}echo", origin.url()),
+    );
+    next(&mut proxy.associated).await;
+    assert_eq!(origin.server.connections(), 1);
+}
+
+#[tokio::test]
+async fn socks_udp_multiplexes_large_bodies_on_one_association() {
+    let origin = Origin::new();
+    let mut proxy = SocksProxy::new(Mode::Relay {
+        origin: origin.addr(),
+        remote: true,
+        address: RelayAddress::Wildcard,
+        source: None,
+    })
+    .await;
+    let client = proxy.client(&origin, true, Arc::default()).build().unwrap();
+    h3::concurrent_echoes(&client, &format!("{}echo", origin.url())).await;
+    next(&mut proxy.associated).await;
+    assert!(proxy.associated.try_recv().is_err());
+    assert_eq!(origin.server.connections(), 1);
 }
 
 #[tokio::test]
