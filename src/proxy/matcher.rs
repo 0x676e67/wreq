@@ -311,6 +311,7 @@ fn get_first_env(names: &[&str]) -> String {
 }
 
 /// Proxy schemes this build can use, in canonical lowercase form.
+/// See [RFC 3986, Section 3.1](https://www.rfc-editor.org/rfc/rfc3986.html#section-3.1).
 const PROXY_SCHEMES: &[&str] = &["http", "https", "socks4", "socks4a", "socks5", "socks5h"];
 
 fn parse_env_uri(val: &str) -> Option<Intercept> {
