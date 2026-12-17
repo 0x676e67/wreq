@@ -17,11 +17,7 @@ use std::net::IpAddr;
 use std::{path::Path, sync::Arc};
 
 use bytes::Bytes;
-use http::{
-    HeaderMap, Uri,
-    header::HeaderValue,
-    uri::{Authority, Scheme},
-};
+use http::{HeaderMap, Uri, header::HeaderValue, uri::Authority};
 use ipnet::IpNet;
 use percent_encoding::percent_decode_str;
 
@@ -314,32 +310,28 @@ fn get_first_env(names: &[&str]) -> String {
     String::new()
 }
 
+/// Proxy schemes this build can use, in canonical lowercase form.
+/// See [RFC 3986, Section 3.1](https://www.rfc-editor.org/rfc/rfc3986.html#section-3.1).
+const PROXY_SCHEMES: &[&str] = &["http", "https", "socks4", "socks4a", "socks5", "socks5h"];
+
 fn parse_env_uri(val: &str) -> Option<Intercept> {
     let uri = val.parse::<Uri>().ok()?;
     let mut builder = Uri::builder();
-    let mut is_httpish = false;
-    let mut is_socks = false;
     let mut auth = Auth::Empty;
 
-    builder = builder.scheme(match uri.scheme() {
-        Some(s) => {
-            if s == &Scheme::HTTP || s == &Scheme::HTTPS {
-                is_httpish = true;
-                s.clone()
-            } else if matches!(s.as_str(), "socks4" | "socks4a" | "socks5" | "socks5h") {
-                is_socks = true;
-                s.clone()
-            } else {
-                // can't use this proxy scheme
-                return None;
-            }
-        }
+    // `Uri` lowercases only `http` and `https`, so match every scheme case-insensitively.
+    let scheme = match uri.scheme_str() {
+        // can't use other proxy schemes
+        Some(s) => PROXY_SCHEMES
+            .iter()
+            .copied()
+            .find(|scheme| s.eq_ignore_ascii_case(scheme))?,
         // if no scheme provided, assume they meant 'http'
-        None => {
-            is_httpish = true;
-            Scheme::HTTP
-        }
-    });
+        None => "http",
+    };
+    let is_socks = matches!(scheme, "socks4" | "socks4a" | "socks5" | "socks5h");
+    let is_httpish = !is_socks;
+    builder = builder.scheme(scheme);
 
     let authority = {
         let authority = uri.authority()?;
@@ -694,6 +686,20 @@ mod tests {
             intercept(&p, "http://example.local").uri(),
             "http://127.0.0.1:8887"
         );
+    }
+
+    #[test]
+    fn test_parse_scheme_case_insensitive() {
+        for (address, expected) in [
+            ("SOCKS4://localhost", "socks4://localhost:1080"),
+            ("Socks4A://localhost:8887", "socks4a://localhost:8887"),
+            ("SOCKS5://user:pass@localhost", "socks5://localhost:1080"),
+            ("SOCKS5H://localhost:8887", "socks5h://localhost:8887"),
+            ("HTTPS://localhost:8887", "https://localhost:8887"),
+        ] {
+            let p = p! { all = address, };
+            assert_eq!(intercept(&p, "https://example.local").uri(), expected);
+        }
     }
 
     #[test]
