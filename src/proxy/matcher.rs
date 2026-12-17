@@ -17,11 +17,7 @@ use std::net::IpAddr;
 use std::{path::Path, sync::Arc};
 
 use bytes::Bytes;
-use http::{
-    HeaderMap, Uri,
-    header::HeaderValue,
-    uri::{Authority, Scheme},
-};
+use http::{HeaderMap, Uri, header::HeaderValue, uri::Authority};
 use ipnet::IpNet;
 use percent_encoding::percent_decode_str;
 
@@ -314,32 +310,21 @@ fn get_first_env(names: &[&str]) -> String {
     String::new()
 }
 
+const PROXY_SCHEMES: &[&str] = &["http", "https", "socks4", "socks4a", "socks5", "socks5h"];
+
 fn parse_env_uri(val: &str) -> Option<Intercept> {
     let uri = val.parse::<Uri>().ok()?;
-    let mut builder = Uri::builder();
-    let mut is_httpish = false;
-    let mut is_socks = false;
+    // URI schemes are case-insensitive (RFC 3986 §3.1), but the connector expects lowercase.
+    let scheme = match uri.scheme_str() {
+        Some(s) => PROXY_SCHEMES
+            .iter()
+            .copied()
+            .find(|scheme| s.eq_ignore_ascii_case(scheme))?,
+        None => "http",
+    };
+    let is_socks = scheme.starts_with("socks");
+    let mut builder = Uri::builder().scheme(scheme);
     let mut auth = Auth::Empty;
-
-    builder = builder.scheme(match uri.scheme() {
-        Some(s) => {
-            if s == &Scheme::HTTP || s == &Scheme::HTTPS {
-                is_httpish = true;
-                s.clone()
-            } else if matches!(s.as_str(), "socks4" | "socks4a" | "socks5" | "socks5h") {
-                is_socks = true;
-                s.clone()
-            } else {
-                // can't use this proxy scheme
-                return None;
-            }
-        }
-        // if no scheme provided, assume they meant 'http'
-        None => {
-            is_httpish = true;
-            Scheme::HTTP
-        }
-    });
 
     let authority = {
         let authority = uri.authority()?;
@@ -359,7 +344,7 @@ fn parse_env_uri(val: &str) -> Option<Intercept> {
 
         let user = percent_decode_str(user).decode_utf8_lossy();
         let pass = pass.map(|pass| percent_decode_str(pass).decode_utf8_lossy());
-        if is_httpish {
+        if !is_socks {
             auth = Auth::Basic(crate::util::basic_auth(&user, pass.as_deref()));
         } else {
             auth = Auth::Raw(
@@ -694,6 +679,21 @@ mod tests {
             intercept(&p, "http://example.local").uri(),
             "http://127.0.0.1:8887"
         );
+    }
+
+    #[test]
+    fn test_parse_scheme_case_insensitive() {
+        for (address, scheme) in [
+            ("SOCKS4://localhost", "socks4"),
+            ("Socks4A://localhost:8887", "socks4a"),
+            ("SOCKS5://user:pass@localhost", "socks5"),
+            ("SoCkS5H://localhost:8887", "socks5h"),
+            ("HTTPS://localhost:8887", "https"),
+        ] {
+            let p = p! { all = address, };
+            let proxy = intercept(&p, "https://example.local");
+            assert_eq!(proxy.uri().scheme_str(), Some(scheme));
+        }
     }
 
     #[test]
