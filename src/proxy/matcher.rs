@@ -310,21 +310,27 @@ fn get_first_env(names: &[&str]) -> String {
     String::new()
 }
 
+/// Proxy schemes this build can use, in canonical lowercase form.
 const PROXY_SCHEMES: &[&str] = &["http", "https", "socks4", "socks4a", "socks5", "socks5h"];
 
 fn parse_env_uri(val: &str) -> Option<Intercept> {
     let uri = val.parse::<Uri>().ok()?;
-    // URI schemes are case-insensitive (RFC 3986 §3.1), but the connector expects lowercase.
+    let mut builder = Uri::builder();
+    let mut auth = Auth::Empty;
+
+    // `Uri` lowercases only `http` and `https`, so match every scheme case-insensitively.
     let scheme = match uri.scheme_str() {
+        // can't use other proxy schemes
         Some(s) => PROXY_SCHEMES
             .iter()
             .copied()
             .find(|scheme| s.eq_ignore_ascii_case(scheme))?,
+        // if no scheme provided, assume they meant 'http'
         None => "http",
     };
-    let is_socks = scheme.starts_with("socks");
-    let mut builder = Uri::builder().scheme(scheme);
-    let mut auth = Auth::Empty;
+    let is_socks = matches!(scheme, "socks4" | "socks4a" | "socks5" | "socks5h");
+    let is_httpish = !is_socks;
+    builder = builder.scheme(scheme);
 
     let authority = {
         let authority = uri.authority()?;
@@ -344,7 +350,7 @@ fn parse_env_uri(val: &str) -> Option<Intercept> {
 
         let user = percent_decode_str(user).decode_utf8_lossy();
         let pass = pass.map(|pass| percent_decode_str(pass).decode_utf8_lossy());
-        if !is_socks {
+        if is_httpish {
             auth = Auth::Basic(crate::util::basic_auth(&user, pass.as_deref()));
         } else {
             auth = Auth::Raw(
@@ -683,16 +689,15 @@ mod tests {
 
     #[test]
     fn test_parse_scheme_case_insensitive() {
-        for (address, scheme) in [
-            ("SOCKS4://localhost", "socks4"),
-            ("Socks4A://localhost:8887", "socks4a"),
-            ("SOCKS5://user:pass@localhost", "socks5"),
-            ("SoCkS5H://localhost:8887", "socks5h"),
-            ("HTTPS://localhost:8887", "https"),
+        for (address, expected) in [
+            ("SOCKS4://localhost", "socks4://localhost:1080"),
+            ("Socks4A://localhost:8887", "socks4a://localhost:8887"),
+            ("SOCKS5://user:pass@localhost", "socks5://localhost:1080"),
+            ("SOCKS5H://localhost:8887", "socks5h://localhost:8887"),
+            ("HTTPS://localhost:8887", "https://localhost:8887"),
         ] {
             let p = p! { all = address, };
-            let proxy = intercept(&p, "https://example.local");
-            assert_eq!(proxy.uri().scheme_str(), Some(scheme));
+            assert_eq!(intercept(&p, "https://example.local").uri(), expected);
         }
     }
 
