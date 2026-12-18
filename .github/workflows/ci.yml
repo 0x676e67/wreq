@@ -37,6 +37,11 @@ jobs:
         run: cargo fmt --all -- --check
       - name: Clippy check
         run: cargo clippy --all-targets --all-features -- -D warnings
+      - name: Clippy check (compio-rt)
+        run: |
+          # All features except tokio-rt
+          features=$(cargo metadata --no-deps --format-version 1 | jq -r '.packages[0].features | keys - ["default", "tokio-rt"] | join(",")')
+          cargo clippy --all-targets --no-default-features --features "$features" -- -D warnings
 
   docs:
     name: Docs
@@ -90,8 +95,9 @@ jobs:
       matrix:
         feature-set:
           - "" # default (tokio-rt)
-          - "--no-default-features --features tokio-rt,webpki-roots" # HTTP/1 only
-          - "--features compio-rt"
+          - "--no-default-features --features tokio-rt,webpki-roots" # HTTP/1 only (tokio-rt)
+          - "--no-default-features --features compio-rt,webpki-roots" # HTTP/1 only (compio-rt)
+          - "--no-default-features --features compio-rt,webpki-roots,chromium-roots,http2,socks,stream,cookies,cookies-psl,gzip,brotli,zstd,deflate,json,form,query,multipart,charset,system-proxy,tracing,parking_lot" # All features except tokio-rt, hickory-dns and prefix-symbols
           - "--all-features"
           - "--features form"
           - "--features query"

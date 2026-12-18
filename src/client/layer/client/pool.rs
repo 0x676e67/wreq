@@ -822,6 +822,8 @@ mod tests {
         time::Duration,
     };
 
+    use netty::rt::Timer as _;
+
     use super::{Connecting, Key, Pool, Poolable, Reservation, WeakOpt};
     use crate::{
         rt::{Executor, Timer},
@@ -882,7 +884,7 @@ mod tests {
         }
     }
 
-    #[tokio::test]
+    #[crate::rt::test]
     async fn test_pool_checkout_smoke() {
         let pool = pool_no_timer();
         let key = host_key("foo");
@@ -914,7 +916,7 @@ mod tests {
         }
     }
 
-    #[tokio::test]
+    #[crate::rt::test]
     async fn test_pool_checkout_returns_none_if_expired() {
         let pool = pool_no_timer();
         let key = host_key("foo");
@@ -922,14 +924,14 @@ mod tests {
 
         drop(pooled);
         let timeout = pool.locked().timeout.unwrap();
-        tokio::time::sleep(timeout).await;
+        Timer::default().sleep(timeout).await;
         let mut checkout = pool.checkout(key);
         let poll_once = PollOnce(&mut checkout);
         let is_not_ready = poll_once.await.is_none();
         assert!(is_not_ready);
     }
 
-    #[tokio::test]
+    #[crate::rt::test]
     async fn test_pool_checkout_removes_expired() {
         let pool = pool_no_timer();
         let key = host_key("foo");
@@ -943,7 +945,7 @@ mod tests {
             Some(3)
         );
         let timeout = pool.locked().timeout.unwrap();
-        tokio::time::sleep(timeout).await;
+        Timer::default().sleep(timeout).await;
 
         let mut checkout = pool.checkout(key.clone());
         let poll_once = PollOnce(&mut checkout);
@@ -968,11 +970,12 @@ mod tests {
         );
     }
 
-    #[tokio::test]
+    #[crate::rt::test]
     async fn test_pool_timer_removes_expired_realtime() {
         test_pool_timer_removes_expired_inner().await
     }
 
+    #[cfg(feature = "tokio-rt")]
     #[tokio::test(start_paused = true)]
     async fn test_pool_timer_removes_expired_faketime() {
         test_pool_timer_removes_expired_inner().await
@@ -1001,7 +1004,7 @@ mod tests {
         );
 
         // Let the timer tick passed the expiration...
-        tokio::time::sleep(Duration::from_millis(30)).await;
+        Timer::default().sleep(Duration::from_millis(30)).await;
 
         // But minimum interval is higher, so nothing should have been reaped
         assert_eq!(
@@ -1010,12 +1013,12 @@ mod tests {
         );
 
         // Now wait passed the minimum interval more
-        tokio::time::sleep(Duration::from_millis(70)).await;
+        Timer::default().sleep(Duration::from_millis(70)).await;
 
         assert!(pool.locked().idle.get(&key).is_none());
     }
 
-    #[tokio::test]
+    #[crate::rt::test]
     async fn test_pool_checkout_task_unparked() {
         use futures_util::{FutureExt, future::join};
 
@@ -1036,7 +1039,7 @@ mod tests {
         assert_eq!(*checkout.await.unwrap(), Uniq(41));
     }
 
-    #[tokio::test]
+    #[crate::rt::test]
     async fn test_pool_checkout_drop_cleans_up_waiters() {
         let pool = pool_no_timer::<Uniq<i32>, KeyImpl>();
         let key = host_key("foo");
@@ -1097,7 +1100,7 @@ mod tests {
         assert!(pool.locked().idle.get(&key).is_none());
     }
 
-    #[tokio::test]
+    #[crate::rt::test]
     async fn test_pool_size_limit() {
         let pool = Pool::new(
             super::Config {

@@ -7,8 +7,21 @@ use std::{
 
 use futures::future::BoxFuture;
 use pin_project_lite::pin_project;
-use tokio::time::Sleep;
 use tower::{BoxError, Layer, Service};
+
+#[cfg(feature = "tokio-rt")]
+type Sleep = tokio::time::Sleep;
+
+#[cfg(all(feature = "compio-rt", not(feature = "tokio-rt")))]
+type Sleep = send_wrapper::SendWrapper<Pin<Box<dyn Future<Output = ()>>>>;
+
+fn sleep(duration: Duration) -> Sleep {
+    #[cfg(feature = "tokio-rt")]
+    return tokio::time::sleep(duration);
+
+    #[cfg(all(feature = "compio-rt", not(feature = "tokio-rt")))]
+    return send_wrapper::SendWrapper::new(Box::pin(compio::time::sleep(duration)));
+}
 
 /// This tower layer injects an arbitrary delay before calling downstream layers.
 #[derive(Clone)]
@@ -76,7 +89,7 @@ where
     fn call(&mut self, req: Request) -> Self::Future {
         println!("Delay::call executed");
         let response = self.inner.call(req);
-        let sleep = tokio::time::sleep(self.delay);
+        let sleep = sleep(self.delay);
 
         ResponseFuture::new(response, sleep)
     }
@@ -84,18 +97,20 @@ where
 
 // `Delay` response future
 pin_project! {
-    #[derive(Debug)]
     pub struct ResponseFuture<S> {
         #[pin]
         response: S,
         #[pin]
-        sleep: Sleep,
+        sleep: Option<Sleep>,
     }
 }
 
 impl<S> ResponseFuture<S> {
     pub(crate) fn new(response: S, sleep: Sleep) -> Self {
-        ResponseFuture { response, sleep }
+        ResponseFuture {
+            response,
+            sleep: Some(sleep),
+        }
     }
 }
 
@@ -107,12 +122,14 @@ where
     type Output = Result<S, BoxError>;
 
     fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
-        let this = self.project();
+        let mut this = self.project();
 
         // First poll the sleep until complete
-        match this.sleep.poll(cx) {
-            Poll::Pending => return Poll::Pending,
-            Poll::Ready(_) => {}
+        if let Some(sleep) = this.sleep.as_mut().as_pin_mut() {
+            match sleep.poll(cx) {
+                Poll::Pending => return Poll::Pending,
+                Poll::Ready(()) => this.sleep.set(None),
+            }
         }
 
         // Then poll the inner future

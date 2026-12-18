@@ -1,3 +1,5 @@
+mod support;
+
 use std::{
     io::{self, Write},
     time::Duration,
@@ -259,7 +261,7 @@ fn emulation_template() -> Emulation {
         .build(Default::default())
 }
 
-#[tokio::test]
+#[support::test]
 async fn test_emulation() -> wreq::Result<()> {
     let client = Client::builder()
         .emulation(emulation_template())
@@ -286,7 +288,7 @@ async fn test_emulation() -> wreq::Result<()> {
     Ok(())
 }
 
-#[tokio::test]
+#[support::test]
 async fn test_request_with_emulation() -> wreq::Result<()> {
     let client = Client::builder()
         .connect_timeout(Duration::from_secs(10))
@@ -313,7 +315,7 @@ async fn test_request_with_emulation() -> wreq::Result<()> {
     Ok(())
 }
 
-#[tokio::test]
+#[support::test]
 async fn test_request_with_emulation_tls() -> wreq::Result<()> {
     let client = Client::builder()
         .connect_timeout(Duration::from_secs(10))
@@ -340,7 +342,7 @@ async fn test_request_with_emulation_tls() -> wreq::Result<()> {
     Ok(())
 }
 
-#[tokio::test]
+#[support::test]
 async fn test_request_with_emulation_http2() -> wreq::Result<()> {
     let client = Client::builder()
         .connect_timeout(Duration::from_secs(10))
