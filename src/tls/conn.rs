@@ -19,7 +19,7 @@ use btls::{
     ex_data::Index,
     ssl::{
         EchGreaseParameters, EchGreaseRounding, EchGreaseSizeInfo, Ssl, SslConnector, SslMethod,
-        SslOptions, SslRef, SslSessionCacheMode,
+        SslOptions, SslRef, SslSessionCacheMode, SslVerifyMode,
     },
 };
 use ext::SslConnectorBuilderExt;
@@ -32,7 +32,7 @@ use crate::{
     Error,
     conn::{Connected, Connection, descriptor::ConnectionDescriptor},
     tls::{
-        AlpnProtocol, AlpsProtocol, EchGrease, KeyShare, TlsOptions, TlsVersion,
+        AlpnProtocol, AlpsProtocol, EchGrease, KeyShare, TlsOptions, TlsVersion, VerifyCallback,
         keylog::KeyLog,
         session::{Key, LruTlsSessionCache, TlsSession, TlsSessionCache},
         trust::{CertStore, Identity},
@@ -97,6 +97,7 @@ pub struct TlsConnectorBuilder {
     min_version: Option<TlsVersion>,
     tls_sni: bool,
     verify: bool,
+    verify_callback: Option<VerifyCallback>,
     verify_hostname: bool,
     identity: Option<Identity>,
     cert_store: Option<CertStore>,
@@ -147,6 +148,7 @@ impl TlsConnector {
             identity: None,
             tls_sni: true,
             verify: true,
+            verify_callback: None,
             verify_hostname: true,
             cert_store: None,
             keylog: None,
@@ -330,6 +332,18 @@ impl TlsConnectorBuilder {
         self
     }
 
+    /// Sets a callback invoked during BoringSSL's default certificate verification.
+    ///
+    /// Returning `true` overrides a failed verification for the connection;
+    /// returning `false` fails verification. Return `preverify_ok` to preserve
+    /// BoringSSL's default decision. The callback runs only when certificate
+    /// verification is enabled.
+    #[inline]
+    pub fn verify_callback(mut self, callback: Option<VerifyCallback>) -> Self {
+        self.verify_callback = callback;
+        self
+    }
+
     /// Sets the hostname verification flag.
     #[inline]
     pub fn verify_hostname(mut self, enabled: bool) -> Self {
@@ -367,6 +381,14 @@ impl TlsConnectorBuilder {
             .set_identity(self.identity.as_ref())?
             .set_verify_peer(self.verify, self.cert_store.as_ref())?
             .set_cert_compressors(opts.certificate_compressors.as_deref())?;
+
+        if self.verify {
+            if let Some(callback) = self.verify_callback.clone() {
+                connector.set_verify_callback(SslVerifyMode::PEER, move |preverify_ok, ctx| {
+                    callback(preverify_ok, ctx)
+                });
+            }
+        }
 
         // The specification distinguishes an empty requested list from omitting the extension.
         // https://datatracker.ietf.org/doc/html/draft-ietf-tls-trust-anchor-ids-04#section-4.1

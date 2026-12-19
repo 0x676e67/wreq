@@ -164,3 +164,51 @@ async fn self_signed_certificate_requires_explicit_trust() {
     let other_url = format!("https://{other_addr}/");
     assert_verification_failure(send(Client::builder().tls_cert_store(store), &other_url).await);
 }
+
+#[tokio::test]
+async fn verify_callback_can_override_verification_result() {
+    use std::sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    };
+
+    let (cert, key) = tls_cert::self_signed("wreq.test", [127, 0, 0, 1].into());
+    let url = format!("https://{}/", serve(&cert, &key).await);
+    assert_verification_failure(send(Client::builder(), &url).await);
+
+    let saw_failure = Arc::new(AtomicBool::new(false));
+    let saw_failure_cb = Arc::clone(&saw_failure);
+    let client = Client::builder().tls_verify_callback(move |preverify_ok, ctx| {
+        if !preverify_ok {
+            assert!(ctx.current_cert().is_some());
+            saw_failure_cb.store(true, Ordering::SeqCst);
+        }
+        true
+    });
+    let response = send(client, &url)
+        .await
+        .expect("callback should override the verification failure");
+    assert!(response.status().is_success());
+    assert!(saw_failure.load(Ordering::SeqCst));
+
+    let der = cert.to_der().unwrap();
+    let store = CertStore::builder().add_der_cert(&der).build().unwrap();
+    assert_verification_failure(
+        send(
+            Client::builder()
+                .tls_cert_store(store.clone())
+                .tls_verify_callback(|_, _| false),
+            &url,
+        )
+        .await,
+    );
+    let response = send(
+        Client::builder()
+            .tls_cert_store(store)
+            .tls_verify_callback(|preverify_ok, _| preverify_ok),
+        &url,
+    )
+    .await
+    .expect("returning preverify_ok preserves normal verification");
+    assert!(response.status().is_success());
+}
