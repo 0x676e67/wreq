@@ -9,10 +9,18 @@ pub mod keylog;
 pub mod session;
 pub mod trust;
 
-use std::borrow::Cow;
+use std::{borrow::Cow, sync::Arc};
 
 /// Re-exports of TLS-related types from `btls` for public use.
 pub use btls::ssl::{EchGreaseAead, ExtensionType, KeyShare, Tls13Cipher};
+pub use btls::x509::{X509Ref, X509StoreContextRef};
+
+/// Callback invoked during BoringSSL's certificate verification.
+///
+/// Returning `true` overrides a failed verification for the connection;
+/// returning `false` fails verification. To preserve BoringSSL's default
+/// decision, return `preverify_ok`.
+pub type VerifyCallback = Arc<dyn Fn(bool, &mut X509StoreContextRef) -> bool + Send + Sync>;
 use bytes::{BufMut, Bytes, BytesMut};
 use compress::CertificateCompressor;
 

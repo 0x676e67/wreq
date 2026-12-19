@@ -72,7 +72,7 @@ use crate::{
     retry,
     rt::{Executor, Timer},
     tls::{
-        AlpnProtocol, TlsOptions, TlsVersion,
+        AlpnProtocol, TlsOptions, TlsVersion, VerifyCallback, X509StoreContextRef,
         keylog::KeyLog,
         session::{IntoTlsSessionCache, TlsSessionCache},
         trust::{CertStore, Identity},
@@ -215,6 +215,7 @@ struct Config {
     tls_identity: Option<Identity>,
     tls_cert_store: Option<CertStore>,
     tls_verify: bool,
+    tls_verify_callback: Option<VerifyCallback>,
     tls_verify_hostname: bool,
     tls_min_version: Option<TlsVersion>,
     tls_max_version: Option<TlsVersion>,
@@ -306,6 +307,7 @@ impl Client {
                 tls_identity: None,
                 tls_cert_store: None,
                 tls_verify: true,
+                tls_verify_callback: None,
                 tls_verify_hostname: true,
                 tls_min_version: None,
                 tls_max_version: None,
@@ -514,6 +516,7 @@ impl ClientBuilder {
                     .min_version(config.tls_min_version)
                     .tls_sni(config.tls_sni)
                     .verify(config.tls_verify)
+                    .verify_callback(config.tls_verify_callback)
                     .verify_hostname(config.tls_verify_hostname)
                     .session_store(config.tls_session_cache)
                 })
@@ -1415,6 +1418,21 @@ impl ClientBuilder {
     #[inline]
     pub fn tls_verify(mut self, verify: bool) -> ClientBuilder {
         self.config.tls_verify = verify;
+        self
+    }
+
+    /// Sets a callback invoked during BoringSSL's default certificate verification.
+    ///
+    /// Returning `true` overrides a failed verification for the connection;
+    /// returning `false` fails verification. Return `preverify_ok` to preserve
+    /// BoringSSL's default decision. The callback runs only while
+    /// [`tls_verify`](Self::tls_verify) is enabled.
+    #[inline]
+    pub fn tls_verify_callback<F>(mut self, callback: F) -> ClientBuilder
+    where
+        F: Fn(bool, &mut X509StoreContextRef) -> bool + Send + Sync + 'static,
+    {
+        self.config.tls_verify_callback = Some(Arc::new(callback));
         self
     }
 
