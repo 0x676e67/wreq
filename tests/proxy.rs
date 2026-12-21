@@ -218,6 +218,28 @@ async fn test_no_proxy() {
 }
 
 #[tokio::test]
+async fn no_proxy_wildcard_skips_only_the_current_proxy() {
+    let first = server::http(|_| async { http::Response::new("first".into()) });
+    let second = server::http(|_| async { http::Response::new("second".into()) });
+    let url = format!("http://{}/", first.addr());
+    let proxy = wreq::Proxy::all(&url)
+        .unwrap()
+        .no_proxy(wreq::NoProxy::from_string("*"));
+
+    let res = Client::builder()
+        .proxy(proxy)
+        .proxy(wreq::Proxy::all(format!("http://{}", second.addr())).unwrap())
+        .build()
+        .unwrap()
+        .get(&url)
+        .send()
+        .await
+        .unwrap();
+
+    assert_eq!(res.text().await.unwrap(), "second");
+}
+
+#[tokio::test]
 async fn test_using_system_proxy() {
     let url = "http://not.a.real.sub.hyper.rs.local/prox";
     let server = server::http(move |req| {
