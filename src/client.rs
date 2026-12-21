@@ -72,7 +72,7 @@ use crate::{
     retry,
     rt::{Executor, Timer},
     tls::{
-        AlpnProtocol, TlsOptions, TlsVersion, VerifyCallback, X509StoreContextRef,
+        AlpnProtocol, CertificateVerifyContext, TlsOptions, TlsVersion, VerifyCallback,
         keylog::KeyLog,
         session::{IntoTlsSessionCache, TlsSessionCache},
         trust::{CertStore, Identity},
@@ -1424,13 +1424,18 @@ impl ClientBuilder {
     /// Sets a callback invoked during BoringSSL's default certificate verification.
     ///
     /// Returning `true` overrides a failed verification for the connection;
-    /// returning `false` fails verification. Return `preverify_ok` to preserve
-    /// BoringSSL's default decision. The callback runs only while
+    /// returning `false` fails verification. Return
+    /// [`CertificateVerifyContext::preverify_ok`] to preserve BoringSSL's
+    /// default decision. The callback runs only while
     /// [`tls_verify`](Self::tls_verify) is enabled.
+    ///
+    /// The callback receives a [`CertificateVerifyContext`] exposing the
+    /// presented certificates as [`Certificate`](crate::tls::Certificate)
+    /// values, so callers do not depend on BoringSSL's X.509 types.
     #[inline]
     pub fn tls_verify_callback<F>(mut self, callback: F) -> ClientBuilder
     where
-        F: Fn(bool, &mut X509StoreContextRef) -> bool + Send + Sync + 'static,
+        F: Fn(&CertificateVerifyContext<'_>) -> bool + Send + Sync + 'static,
     {
         self.config.tls_verify_callback = Some(Arc::new(callback));
         self

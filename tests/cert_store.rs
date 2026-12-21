@@ -173,14 +173,25 @@ async fn verify_callback_can_override_verification_result() {
     };
 
     let (cert, key) = tls_cert::self_signed("wreq.test", [127, 0, 0, 1].into());
+    let der = cert.to_der().unwrap();
     let url = format!("https://{}/", serve(&cert, &key).await);
     assert_verification_failure(send(Client::builder(), &url).await);
 
     let saw_failure = Arc::new(AtomicBool::new(false));
     let saw_failure_cb = Arc::clone(&saw_failure);
-    let client = Client::builder().tls_verify_callback(move |preverify_ok, ctx| {
-        if !preverify_ok {
-            assert!(ctx.current_cert().is_some());
+    let expected_der = der.clone();
+    let client = Client::builder().tls_verify_callback(move |ctx| {
+        if !ctx.preverify_ok() {
+            let current = ctx.current_certificate().expect("current certificate");
+            assert_eq!(current.to_der().unwrap(), expected_der);
+            let peer = ctx.peer_certificate().expect("peer certificate");
+            assert_eq!(peer.to_der().unwrap(), expected_der);
+            let presented: Vec<_> = ctx.presented_chain().collect();
+            assert_eq!(presented.len(), 1);
+            assert_eq!(presented[0].to_der().unwrap(), expected_der);
+            let verified: Vec<_> = ctx.verified_chain().collect();
+            assert_eq!(verified.len(), 1);
+            assert_eq!(verified[0].to_der().unwrap(), expected_der);
             saw_failure_cb.store(true, Ordering::SeqCst);
         }
         true
@@ -191,13 +202,12 @@ async fn verify_callback_can_override_verification_result() {
     assert!(response.status().is_success());
     assert!(saw_failure.load(Ordering::SeqCst));
 
-    let der = cert.to_der().unwrap();
     let store = CertStore::builder().add_der_cert(&der).build().unwrap();
     assert_verification_failure(
         send(
             Client::builder()
                 .tls_cert_store(store.clone())
-                .tls_verify_callback(|_, _| false),
+                .tls_verify_callback(|_| false),
             &url,
         )
         .await,
@@ -205,10 +215,60 @@ async fn verify_callback_can_override_verification_result() {
     let response = send(
         Client::builder()
             .tls_cert_store(store)
-            .tls_verify_callback(|preverify_ok, _| preverify_ok),
+            .tls_verify_callback(|ctx| ctx.preverify_ok()),
         &url,
     )
     .await
     .expect("returning preverify_ok preserves normal verification");
     assert!(response.status().is_success());
+}
+
+#[tokio::test]
+async fn verify_callback_can_override_hostname_mismatch() {
+    let (cert, key) = tls_cert::self_signed("wreq.test", [192, 0, 2, 1].into());
+    let der = cert.to_der().unwrap();
+    let url = format!("https://{}/", serve(&cert, &key).await);
+    assert_verification_failure(send(Client::builder(), &url).await);
+
+    let store = CertStore::builder().add_der_cert(&der).build().unwrap();
+    let expected_der = der.clone();
+    let client = Client::builder()
+        .tls_cert_store(store)
+        .tls_verify_callback(move |ctx| {
+            let presented: Vec<_> = ctx.presented_chain().collect();
+            assert_eq!(presented.len(), 1);
+            assert_eq!(presented[0].to_der().unwrap(), expected_der);
+            ctx.preverify_ok()
+                || presented
+                    .iter()
+                    .any(|cert| cert.to_der().unwrap() == expected_der)
+        });
+    let response = send(client, &url)
+        .await
+        .expect("matching certificate should override hostname mismatch");
+    assert!(response.status().is_success());
+}
+
+#[tokio::test]
+async fn verify_callback_is_not_used_when_verification_is_disabled() {
+    use std::sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    };
+
+    let (cert, key) = tls_cert::self_signed("wreq.test", [127, 0, 0, 1].into());
+    let url = format!("https://{}/", serve(&cert, &key).await);
+    let called = Arc::new(AtomicBool::new(false));
+    let called_cb = Arc::clone(&called);
+    let client = Client::builder()
+        .tls_verify(false)
+        .tls_verify_callback(move |_| {
+            called_cb.store(true, Ordering::SeqCst);
+            false
+        });
+    let response = send(client, &url)
+        .await
+        .expect("tls_verify(false) should skip verification");
+    assert!(response.status().is_success());
+    assert!(!called.load(Ordering::SeqCst));
 }

@@ -32,7 +32,8 @@ use crate::{
     Error,
     conn::{Connected, Connection, descriptor::ConnectionDescriptor},
     tls::{
-        AlpnProtocol, AlpsProtocol, EchGrease, KeyShare, TlsOptions, TlsVersion, VerifyCallback,
+        AlpnProtocol, AlpsProtocol, CertificateVerifyContext, EchGrease, KeyShare, TlsOptions,
+        TlsVersion, VerifyCallback,
         keylog::KeyLog,
         session::{Key, LruTlsSessionCache, TlsSession, TlsSessionCache},
         trust::{CertStore, Identity},
@@ -335,9 +336,10 @@ impl TlsConnectorBuilder {
     /// Sets a callback invoked during BoringSSL's default certificate verification.
     ///
     /// Returning `true` overrides a failed verification for the connection;
-    /// returning `false` fails verification. Return `preverify_ok` to preserve
-    /// BoringSSL's default decision. The callback runs only when certificate
-    /// verification is enabled.
+    /// returning `false` fails verification. Return
+    /// [`CertificateVerifyContext::preverify_ok`] to preserve BoringSSL's
+    /// default decision. The callback runs only when certificate verification
+    /// is enabled.
     #[inline]
     pub fn verify_callback(mut self, callback: Option<VerifyCallback>) -> Self {
         self.verify_callback = callback;
@@ -382,12 +384,12 @@ impl TlsConnectorBuilder {
             .set_verify_peer(self.verify, self.cert_store.as_ref())?
             .set_cert_compressors(opts.certificate_compressors.as_deref())?;
 
-        if self.verify {
-            if let Some(callback) = self.verify_callback.clone() {
-                connector.set_verify_callback(SslVerifyMode::PEER, move |preverify_ok, ctx| {
-                    callback(preverify_ok, ctx)
-                });
-            }
+        if self.verify
+            && let Some(callback) = self.verify_callback.clone()
+        {
+            connector.set_verify_callback(SslVerifyMode::PEER, move |preverify_ok, ctx| {
+                callback(&CertificateVerifyContext::new(preverify_ok, ctx))
+            });
         }
 
         // The specification distinguishes an empty requested list from omitting the extension.

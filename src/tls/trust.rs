@@ -8,7 +8,7 @@ mod identity;
 mod parse;
 mod store;
 
-use btls::x509::X509;
+use btls::x509::{X509, X509Ref};
 
 pub use self::{
     identity::Identity,
@@ -70,5 +70,16 @@ impl Certificate {
     pub fn stack_from_pem<C: AsRef<[u8]>>(cert: C) -> crate::Result<Vec<Self>> {
         let certs = X509::stack_from_pem(cert.as_ref()).map_err(Error::tls)?;
         Ok(certs.into_iter().map(Self).collect())
+    }
+
+    /// Serialize the certificate to DER-encoded bytes.
+    #[inline]
+    pub fn to_der(&self) -> crate::Result<Vec<u8>> {
+        self.0.to_der().map_err(Error::tls)
+    }
+
+    #[inline]
+    pub(in crate::tls) fn from_x509_ref(cert: &X509Ref) -> Self {
+        Self(cert.to_owned())
     }
 }

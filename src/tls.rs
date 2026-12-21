@@ -11,18 +11,112 @@ pub mod trust;
 
 use std::{borrow::Cow, sync::Arc};
 
-/// Re-exports of TLS-related types from `btls` for public use.
+/// Re-exports of TLS-related types for public use.
 pub use btls::ssl::{EchGreaseAead, ExtensionType, KeyShare, Tls13Cipher};
-pub use btls::x509::{X509Ref, X509StoreContextRef};
+use bytes::{BufMut, Bytes, BytesMut};
+use compress::CertificateCompressor;
+pub use trust::Certificate;
+
+/// A view of the certificate verification currently in progress.
+///
+/// A verification callback may be invoked more than once during a single
+/// handshake, for example for each certificate in the chain that fails
+/// verification.
+pub struct CertificateVerifyContext<'a> {
+    preverify_ok: bool,
+    inner: &'a btls::x509::X509StoreContextRef,
+}
+
+impl<'a> CertificateVerifyContext<'a> {
+    #[inline]
+    pub(crate) fn new(preverify_ok: bool, inner: &'a btls::x509::X509StoreContextRef) -> Self {
+        Self {
+            preverify_ok,
+            inner,
+        }
+    }
+
+    /// Whether BoringSSL's default verification succeeded for the check that
+    /// triggered this callback.
+    #[inline]
+    pub fn preverify_ok(&self) -> bool {
+        self.preverify_ok
+    }
+
+    /// Returns the end-entity certificate being verified, if available.
+    #[inline]
+    pub fn peer_certificate(&self) -> Option<Certificate> {
+        self.inner.cert().map(Certificate::from_x509_ref)
+    }
+
+    /// Returns the certificate that caused the verification error, if any.
+    #[inline]
+    pub fn current_certificate(&self) -> Option<Certificate> {
+        self.inner.current_cert().map(Certificate::from_x509_ref)
+    }
+
+    /// Returns the certificates presented by the peer, without duplicates.
+    ///
+    /// The end-entity certificate comes first when available, followed by the
+    /// peer-supplied intermediates and the certificate that caused the current
+    /// error. Local trust anchors are not included; use
+    /// [`verified_chain`](Self::verified_chain) to inspect the chain BoringSSL
+    /// built, including trust anchors.
+    pub fn presented_chain(&self) -> impl Iterator<Item = Certificate> + '_ {
+        let mut certs = Vec::new();
+        let mut seen = Vec::new();
+        if let Some(cert) = self.inner.cert() {
+            push_certificate(&mut certs, &mut seen, cert);
+        }
+        if let Some(stack) = self.inner.untrusted() {
+            for cert in stack.iter() {
+                push_certificate(&mut certs, &mut seen, cert);
+            }
+        }
+        if let Some(cert) = self.inner.current_cert() {
+            push_certificate(&mut certs, &mut seen, cert);
+        }
+        certs.into_iter()
+    }
+
+    /// Returns the certificate chain BoringSSL built for verification, without
+    /// duplicates.
+    ///
+    /// The chain may include local trust anchors from the configured
+    /// certificate store.
+    pub fn verified_chain(&self) -> impl Iterator<Item = Certificate> + '_ {
+        let mut certs = Vec::new();
+        let mut seen = Vec::new();
+        if let Some(stack) = self.inner.chain() {
+            for cert in stack.iter() {
+                push_certificate(&mut certs, &mut seen, cert);
+            }
+        }
+        certs.into_iter()
+    }
+}
+
+fn push_certificate(
+    certs: &mut Vec<Certificate>,
+    seen: &mut Vec<Vec<u8>>,
+    cert: &btls::x509::X509Ref,
+) {
+    if let Ok(der) = cert.to_der() {
+        if seen.contains(&der) {
+            return;
+        }
+        seen.push(der);
+    }
+    certs.push(Certificate::from_x509_ref(cert));
+}
 
 /// Callback invoked during BoringSSL's certificate verification.
 ///
 /// Returning `true` overrides a failed verification for the connection;
-/// returning `false` fails verification. To preserve BoringSSL's default
-/// decision, return `preverify_ok`.
-pub type VerifyCallback = Arc<dyn Fn(bool, &mut X509StoreContextRef) -> bool + Send + Sync>;
-use bytes::{BufMut, Bytes, BytesMut};
-use compress::CertificateCompressor;
+/// returning `false` fails verification. Return
+/// [`CertificateVerifyContext::preverify_ok`] to preserve BoringSSL's default
+/// decision.
+pub(crate) type VerifyCallback = Arc<dyn Fn(&CertificateVerifyContext<'_>) -> bool + Send + Sync>;
 
 /// Http extension carrying extra TLS layer information.
 /// Made available to clients on responses when `tls_info` is set.
