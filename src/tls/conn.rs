@@ -194,9 +194,10 @@ where
         HttpsConnector { http, tls }
     }
 
-    /// Configures the TLS hop to an HTTPS forwarding proxy.
+    /// Clears the origin's ALPN list and verification callback for the proxy handshake.
+    /// The client still verifies the proxy's certificate according to its TLS settings.
     #[inline]
-    pub fn for_forward_proxy(&mut self) {
+    pub fn clear_origin_alpn_and_verify_callback(&mut self) {
         self.tls.settings.alpn_protocols = None;
         self.tls.settings.verify_origin = None;
     }

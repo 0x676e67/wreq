@@ -319,9 +319,9 @@ impl TransportConnector {
 
         let mut connector = self.build_https_connector(is_https, &descriptor)?;
 
-        // For forwarded HTTP requests the descriptor now points at the proxy.
+        // For forwarded HTTP requests, the TLS peer is the proxy.
         if proxy.is_some() && is_https {
-            connector.for_forward_proxy();
+            connector.clear_origin_alpn_and_verify_callback();
         }
 
         let io = connector.call(descriptor).await?;

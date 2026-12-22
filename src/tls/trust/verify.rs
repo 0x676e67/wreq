@@ -54,6 +54,7 @@ pub struct TlsVerifyError(X509VerifyError);
 // ===== impl TlsVerifyContext =====
 
 impl<'a> TlsVerifyContext<'a> {
+    #[inline]
     pub(in crate::tls) fn new(
         host: &'a str,
         result: X509VerifyResult,
@@ -70,17 +71,20 @@ impl<'a> TlsVerifyContext<'a> {
     /// Returns the host from the origin URI, without the port or IPv6 brackets.
     /// This stays the same if you disable SNI or set a different name with
     /// [`CertStoreBuilder::verify_host`](super::CertStoreBuilder::verify_host).
+    #[inline]
     pub fn host(&self) -> &str {
         self.host
     }
 
     /// Returns the result of the client's certificate checks, including any
     /// name check configured on the client or its certificate store.
+    #[inline]
     pub fn verify_result(&self) -> Result<(), &TlsVerifyError> {
         self.result.as_ref().copied()
     }
 
     /// Returns the server's leaf certificate, the first in [`Self::peer_certificate_chain`].
+    #[inline]
     pub fn peer_certificate(&self) -> Certificate {
         Certificate(self.leaf.to_owned())
     }
@@ -90,6 +94,7 @@ impl<'a> TlsVerifyContext<'a> {
     /// The [server's list](https://www.rfc-editor.org/rfc/rfc8446.html#section-4.4.2)
     /// can include certificates the verifier didn't use. It excludes roots
     /// that came only from the client's trust store.
+    #[inline]
     pub fn peer_certificate_chain(&self) -> impl Iterator<Item = Certificate> + '_ {
         self.chain.iter().map(|cert| Certificate(cert.to_owned()))
     }
@@ -109,16 +114,19 @@ impl fmt::Debug for TlsVerifyContext<'_> {
 
 impl TlsVerifyError {
     /// Returns whether a certificate in the chain has expired.
+    #[inline]
     pub fn is_expired(&self) -> bool {
         self.0 == X509VerifyError::CERT_HAS_EXPIRED
     }
 
     /// Returns whether a certificate in the chain is not yet valid.
+    #[inline]
     pub fn is_not_yet_valid(&self) -> bool {
         self.0 == X509VerifyError::CERT_NOT_YET_VALID
     }
 
     /// Returns whether the leaf certificate failed the DNS name or IP address check.
+    #[inline]
     pub fn is_name_mismatch(&self) -> bool {
         matches!(
             self.0,
@@ -128,6 +136,7 @@ impl TlsVerifyError {
 
     /// Returns whether the verifier could not trace the certificate to a trusted issuer.
     /// This includes untrusted self-signed certificates.
+    #[inline]
     pub fn is_untrusted_issuer(&self) -> bool {
         matches!(
             self.0,
@@ -142,6 +151,7 @@ impl TlsVerifyError {
 }
 
 impl fmt::Display for TlsVerifyError {
+    #[inline]
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         self.0.fmt(f)
     }
