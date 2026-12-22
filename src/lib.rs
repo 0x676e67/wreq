@@ -166,6 +166,8 @@
 //! wreq uses BoringSSL for TLS. By default, it verifies the peer certificate and checks that
 //! it matches the connection's DNS name or IP address. See [`ClientBuilder::tls_verify`] and
 //! [`ClientBuilder::tls_verify_hostname`] for how these settings interact.
+//! [`ClientBuilder::tls_verify_callback`] lets you inspect the certificates the server sent
+//! and apply your own policy during the handshake.
 //!
 //! ## Certificate Store
 //!
