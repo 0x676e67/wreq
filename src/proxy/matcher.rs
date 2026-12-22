@@ -529,7 +529,7 @@ mod builder {
 
 #[cfg(test)]
 mod tests {
-    #[cfg(all(feature = "system-proxy", windows))]
+    #[cfg(feature = "system-proxy")]
     use super::super::win;
     use super::*;
 
@@ -614,7 +614,7 @@ mod tests {
         }
     }
 
-    #[cfg(all(feature = "system-proxy", windows))]
+    #[cfg(feature = "system-proxy")]
     #[test]
     fn test_windows_proxy_override_ip_wildcard() {
         let normalized =
@@ -647,6 +647,81 @@ mod tests {
             Intercepted::Unix(path) => {
                 unreachable!("should not intercept unix socket: {path:?}")
             }
+        }
+    }
+
+    #[cfg(feature = "system-proxy")]
+    fn windows_proxy(mut builder: Builder, server: &str) -> Matcher {
+        win::apply_proxy_server(&mut builder, server);
+        builder.build(Extra::default())
+    }
+
+    #[cfg(feature = "system-proxy")]
+    #[test]
+    fn test_windows_proxy_server() {
+        let http = "http://example.com";
+        let https = "https://example.com";
+        let matcher = windows_proxy(
+            Matcher::builder(),
+            " HTTP = 127.0.0.1:8080 ; ;https=[::1]:8443; ",
+        );
+        assert_eq!(intercept(&matcher, http).uri(), "http://127.0.0.1:8080");
+        assert_eq!(intercept(&matcher, https).uri(), "http://[::1]:8443");
+
+        let matcher = windows_proxy(
+            Matcher::builder(),
+            "ftp=unused:21;http=;https=HTTPS://secure.test:443",
+        );
+        assert!(matcher.intercept(&http.parse().unwrap()).is_none());
+        assert_eq!(intercept(&matcher, https).uri(), "https://secure.test:443");
+
+        let matcher = windows_proxy(Matcher::builder(), "http://user:p=ss@proxy.test:3128");
+        for target in [http, https] {
+            let proxy = intercept(&matcher, target);
+            assert_eq!(proxy.uri(), "http://proxy.test:3128");
+            assert!(proxy.basic_auth().is_some());
+        }
+    }
+
+    #[cfg(feature = "system-proxy")]
+    #[test]
+    fn test_windows_proxy_precedence() {
+        let http = "http://example.com";
+        let https = "https://example.com";
+        let builder = Matcher::builder()
+            .http("env.test:8080")
+            .all("fallback.test:8000");
+        let matcher = windows_proxy(builder, "system.test:3128/");
+        assert_eq!(intercept(&matcher, http).uri(), "http://env.test:8080");
+        assert_eq!(intercept(&matcher, https).uri(), "http://system.test:3128");
+
+        let builder = Matcher::builder().all("fallback.test:8000");
+        let matcher = windows_proxy(builder, "http=system.test:8080;socks=other.test:1080");
+        assert_eq!(intercept(&matcher, http).uri(), "http://system.test:8080");
+        assert_eq!(
+            intercept(&matcher, https).uri(),
+            "http://fallback.test:8000"
+        );
+    }
+
+    #[cfg(feature = "system-proxy")]
+    #[test]
+    fn test_windows_socks_fallback() {
+        let http = "http://example.com";
+        let https = "https://example.com";
+        let matcher = windows_proxy(Matcher::builder(), "http=web.test:80;socks=proxy.test");
+        assert_eq!(intercept(&matcher, http).uri(), "http://web.test:80");
+        if cfg!(feature = "socks") {
+            assert_eq!(intercept(&matcher, https).uri(), "socks4://proxy.test:1080");
+            let matcher = windows_proxy(Matcher::builder(), "socks=socks5h://proxy.test:1081");
+            for target in [http, https] {
+                assert_eq!(
+                    intercept(&matcher, target).uri(),
+                    "socks5h://proxy.test:1081"
+                );
+            }
+        } else {
+            assert!(matcher.intercept(&https.parse().unwrap()).is_none());
         }
     }
 

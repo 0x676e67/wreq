@@ -136,13 +136,15 @@
 //!
 //! **NOTE**: System proxies are enabled by default.
 //!
-//! System proxies look in environment variables to set HTTP or HTTPS proxies.
+//! Set `HTTP_PROXY` or `http_proxy` for HTTP requests and `HTTPS_PROXY` or
+//! `https_proxy` for HTTPS requests. Use `ALL_PROXY` or `all_proxy` as a fallback for both.
 //!
-//! `HTTP_PROXY` or `http_proxy` provide HTTP proxies for HTTP connections while
-//! `HTTPS_PROXY` or `https_proxy` provide HTTPS proxies for HTTPS connections.
-//! `ALL_PROXY` or `all_proxy` provide proxies for both HTTP and HTTPS connections.
-//! If both the all proxy and HTTP or HTTPS proxy variables are set the more specific
-//! HTTP or HTTPS proxies take precedence.
+//! On Windows, the `system-proxy` feature checks WinINet's `ProxyServer` setting
+//! after `HTTP_PROXY` or `HTTPS_PROXY` and before `ALL_PROXY`. It accepts a single
+//! address for both protocols or separate addresses for each.
+//! For example, `http=proxy:8080;https=proxy:8081` uses HTTP to reach both proxies.
+//! Use `https=https://proxy:8443` for TLS to the proxy.
+//! With the `socks` feature, `socks=host:port` supplies a SOCKS4 fallback after `ALL_PROXY`.
 //!
 //! These can be overwritten by adding a [`Proxy`] to `ClientBuilder`
 //! i.e. `let proxy = wreq::Proxy::http("https://secure.example")?;`
