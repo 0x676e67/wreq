@@ -539,6 +539,7 @@ async fn test_connection_reuse_with_chunked_fragmented_multiple_frames_in_one_ch
         );
         assert!(start.elapsed() >= DELAY_BETWEEN_RESPONSE_PARTS - DELAY_MARGIN);
         // FIXME: workaround for https://github.com/0x676e67/wreq/issues/1508 with compio-rt
+        #[cfg(all(feature = "compio-rt", not(feature = "tokio-rt")))]
         support::yield_now().await;
     }
 

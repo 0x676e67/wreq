@@ -16,13 +16,13 @@ use tokio::{
 };
 use wreq::{Client, tls::trust::CertStore};
 
-fn serve(cert: &X509, key: &PKey<Private>) -> SocketAddr {
+fn serve(cert: &X509, key: &PKey<Private>) -> (SocketAddr, support::ServerGuard) {
     let acceptor = tls_cert::acceptor(cert, key);
     start_tls_server(acceptor)
 }
 
-fn start_tls_server(acceptor: btls::ssl::SslAcceptor) -> SocketAddr {
-    support::tokio_thread(move |addr_tx| async move {
+fn start_tls_server(acceptor: btls::ssl::SslAcceptor) -> (SocketAddr, support::ServerGuard) {
+    support::tokio_server(move |addr_tx| async move {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         addr_tx.send(listener.local_addr().unwrap()).unwrap();
         while let Ok((tcp, _)) = listener.accept().await {
@@ -45,7 +45,8 @@ fn start_tls_server(acceptor: btls::ssl::SslAcceptor) -> SocketAddr {
 async fn verify_host_overrides_uri_host() {
     let (cert, key) = tls_cert::self_signed("wreq.test", [192, 0, 2, 1].into());
     let der = cert.to_der().unwrap();
-    let url = format!("https://{}/", serve(&cert, &key));
+    let (addr, _server) = serve(&cert, &key);
+    let url = format!("https://{addr}/");
 
     let get = |host: &'static str| {
         let store = CertStore::builder()
@@ -97,7 +98,8 @@ async fn ca_issued_certificate_verifies_over_tls13() {
     acceptor
         .set_min_proto_version(Some(SslVersion::TLS1_3))
         .unwrap();
-    let url = format!("https://{}/", start_tls_server(acceptor.build()));
+    let (addr, _server) = start_tls_server(acceptor.build());
+    let url = format!("https://{addr}/");
 
     assert_verification_failure(send(Client::builder(), &url).await);
     let store = CertStore::builder()
@@ -115,7 +117,7 @@ async fn self_signed_certificate_requires_explicit_trust() {
     use wreq::tls::TlsInfo;
 
     let (cert, key) = tls_cert::self_signed("wreq.test", [127, 0, 0, 1].into());
-    let addr = serve(&cert, &key);
+    let (addr, _server) = serve(&cert, &key);
     let url = format!("https://{addr}/");
 
     assert_verification_failure(send(Client::builder(), &url).await);
@@ -159,7 +161,7 @@ async fn self_signed_certificate_requires_explicit_trust() {
 
     // Both certificates cover loopback, but the trust store contains only the first.
     let (other_cert, other_key) = tls_cert::self_signed("wreq.test", addr.ip());
-    let other_addr = serve(&other_cert, &other_key);
+    let (other_addr, _other_server) = serve(&other_cert, &other_key);
     let other_url = format!("https://{other_addr}/");
     assert_verification_failure(send(Client::builder().tls_cert_store(store), &other_url).await);
 }

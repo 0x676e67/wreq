@@ -38,7 +38,7 @@ fn bind_unix_listener() -> (UnixListener, SocketPath) {
 
 #[support::test]
 async fn test_unix_socket() {
-    let sock_path = support::tokio_thread(move |path_tx| async move {
+    let (sock_path, _server) = support::tokio_server(move |path_tx| async move {
         let (listener, sock_path) = bind_unix_listener();
         path_tx.send(sock_path).unwrap();
         loop {
@@ -72,7 +72,7 @@ async fn test_unix_socket() {
 #[support::test]
 async fn test_proxy_unix_socket() {
     let (done_tx, done_rx) = oneshot::channel();
-    let (upstream_addr, cert_der, sock_path) = support::tokio_thread(move |info_tx| async move {
+    let (info, _server) = support::tokio_server(move |info_tx| async move {
         let upstream = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let upstream_addr = upstream.local_addr().unwrap();
         let (cert, key) = tls_cert::self_signed("localhost", upstream_addr.ip());
@@ -140,17 +140,12 @@ async fn test_proxy_unix_socket() {
                 .unwrap();
         });
 
-        tokio::time::timeout(Duration::from_secs(5), proxy)
-            .await
-            .unwrap()
-            .unwrap();
-        tokio::time::timeout(Duration::from_secs(5), upstream)
-            .await
-            .unwrap()
-            .unwrap();
+        proxy.await.unwrap();
+        upstream.await.unwrap();
         let _ = done_tx.send(());
     });
 
+    let (upstream_addr, cert_der, sock_path) = info;
     let trust = CertStore::builder()
         .add_der_cert(&cert_der)
         .build()
@@ -171,5 +166,8 @@ async fn test_proxy_unix_socket() {
     assert_eq!(resp.status(), StatusCode::OK);
     assert_eq!(resp.text().await.unwrap(), "hello tunnel");
     drop(client);
-    done_rx.await.unwrap();
+    support::timeout(Duration::from_secs(5), done_rx)
+        .await
+        .expect("Unix proxy shutdown timed out")
+        .expect("Unix proxy server failed");
 }
