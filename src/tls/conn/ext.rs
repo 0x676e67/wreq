@@ -50,7 +50,7 @@ impl SslConnectorBuilderExt for SslConnectorBuilder {
     ) -> crate::Result<SslConnectorBuilder> {
         if enabled {
             if let Some(store) = store {
-                self.set_cert_store_ref(&store.0);
+                store.configure(&mut self);
             } else {
                 #[cfg(any(feature = "chromium-roots", feature = "webpki-roots"))]
                 {
@@ -80,16 +80,15 @@ impl SslConnectorBuilderExt for SslConnectorBuilder {
                                 .expect("failed to load bundled root certificates")
                         });
 
-                    self.set_cert_store_ref(&BUNDLED_CERT_STORE.0);
+                    BUNDLED_CERT_STORE.configure(&mut self);
                 }
 
                 #[cfg(not(any(feature = "chromium-roots", feature = "webpki-roots")))]
                 {
                     self.set_default_verify_paths().map_err(Error::tls)?;
+                    self.set_verify(SslVerifyMode::PEER);
                 }
             }
-
-            self.set_verify(SslVerifyMode::PEER);
         } else {
             // BoringSSL still runs `X509_verify_cert` under plain `SSL_VERIFY_NONE` and only
             // ignores its error; a custom no-op callback skips chain verification altogether.

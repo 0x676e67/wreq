@@ -7,9 +7,11 @@
 mod identity;
 mod parse;
 mod store;
+mod verifier;
 
 use btls::x509::X509;
 
+pub(in crate::tls) use self::verifier::{VerifyTarget, verify_target_index};
 pub use self::{
     identity::Identity,
     store::{CertStore, CertStoreBuilder},
@@ -22,18 +24,6 @@ pub enum CertificateInput<'c> {
     Raw(&'c [u8]),
     /// An already parsed certificate.
     Parsed(Certificate),
-}
-
-impl<'a> CertificateInput<'a> {
-    pub(crate) fn with_parser<F>(self, parser: F) -> crate::Result<Certificate>
-    where
-        F: Fn(&'a [u8]) -> crate::Result<Certificate>,
-    {
-        match self {
-            CertificateInput::Raw(data) => parser(data),
-            CertificateInput::Parsed(cert) => Ok(cert),
-        }
-    }
 }
 
 impl From<Certificate> for CertificateInput<'_> {
@@ -70,5 +60,9 @@ impl Certificate {
     pub fn stack_from_pem<C: AsRef<[u8]>>(cert: C) -> crate::Result<Vec<Self>> {
         let certs = X509::stack_from_pem(cert.as_ref()).map_err(Error::tls)?;
         Ok(certs.into_iter().map(Self).collect())
+    }
+
+    pub(super) fn to_der(&self) -> crate::Result<Vec<u8>> {
+        self.0.to_der().map_err(Error::tls)
     }
 }
