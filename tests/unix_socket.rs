@@ -137,8 +137,11 @@ async fn test_proxy_unix_socket() {
             .unwrap();
     });
 
+    let unix_proxy = Proxy::unix(sock_path.0.as_path())
+        .unwrap()
+        .no_proxy(wreq::NoProxy::from_string("*"));
     let client = Client::builder()
-        .proxy(Proxy::unix(sock_path.0.as_path()).unwrap())
+        .proxy(unix_proxy)
         .tls_cert_store(trust)
         .timeout(Duration::from_secs(10))
         .build()
