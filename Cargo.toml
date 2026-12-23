@@ -113,6 +113,8 @@ lru = "0.19.0"
 btls = "0.5.6"
 btls-sys = "0.5.6"
 tokio-btls = "0.5.6"
+rustls-pki-types = "1.14"
+rustls-webpki = { version = "0.103", default-features = false, features = ["std"] }
 tokio = { version = "1.52.3", default-features = false, features = ["io-util", "sync"] }
 compio = { version = "0.19.2", features = ["io", "io-compat"], optional = true }
 send_wrapper = { version = "0.6.0", features = ["futures"], optional = true }
