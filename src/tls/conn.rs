@@ -194,12 +194,18 @@ where
         HttpsConnector { http, tls }
     }
 
-    /// Clears the origin's ALPN list and verification callback for the proxy handshake.
-    /// The client still verifies the proxy's certificate according to its TLS settings.
+    /// Clears the connector's ALPN list.
     #[inline]
-    pub fn clear_origin_alpn_and_verify_callback(&mut self) {
+    pub fn no_alpn(&mut self) -> &mut Self {
         self.tls.settings.alpn_protocols = None;
+        self
+    }
+
+    /// Skips the origin's verification callback without changing certificate checks.
+    #[inline]
+    pub fn no_verify_callback(&mut self) -> &mut Self {
         self.tls.settings.verify_origin = None;
+        self
     }
 }
 

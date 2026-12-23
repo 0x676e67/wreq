@@ -321,7 +321,7 @@ impl TransportConnector {
 
         // For forwarded HTTP requests, the TLS peer is the proxy.
         if proxy.is_some() && is_https {
-            connector.clear_origin_alpn_and_verify_callback();
+            connector.no_alpn().no_verify_callback();
         }
 
         let io = connector.call(descriptor).await?;
