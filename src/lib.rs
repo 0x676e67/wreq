@@ -141,10 +141,11 @@
 //!
 //! On Windows, the `system-proxy` feature checks WinINet's `ProxyServer` setting
 //! after `HTTP_PROXY` or `HTTPS_PROXY` and before `ALL_PROXY`. It accepts a single
-//! address for both protocols or separate addresses for each.
+//! address for both protocols or a list separated by semicolons or whitespace.
 //! For example, `http=proxy:8080;https=proxy:8081` uses HTTP to reach both proxies.
 //! Use `https=https://proxy:8443` for TLS to the proxy.
 //! With the `socks` feature, `socks=host:port` supplies a SOCKS4 fallback after `ALL_PROXY`.
+//! Without it, Windows SOCKS proxies are ignored.
 //!
 //! These can be overwritten by adding a [`Proxy`] to `ClientBuilder`
 //! i.e. `let proxy = wreq::Proxy::http("https://secure.example")?;`

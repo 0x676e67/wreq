@@ -35,37 +35,99 @@ pub(super) fn normalize_proxy_override(value: &str) -> String {
         .replace("*.", "")
 }
 
+fn proxy_assignment(input: &str) -> Option<(&str, &str)> {
+    let (key, address) = input.split_once('=')?;
+    let key = key.trim_ascii_end();
+    if key.is_empty()
+        || !key
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'-' | b'.'))
+    {
+        return None;
+    }
+    Some((key, address))
+}
+
+// Reserve WinINet protocol names so that '=' in a username remains part of
+// the address. FTP and Gopher entries are recognized but never used.
+fn windows_protocol(key: &str) -> Option<&'static str> {
+    ["http", "https", "socks", "ftp", "gopher"]
+        .into_iter()
+        .find(|protocol| key.eq_ignore_ascii_case(protocol))
+}
+
+// WinINet accepts both semicolons and whitespace between entries.
+fn proxy_entries(mut input: &str) -> impl Iterator<Item = (&str, &str)> {
+    std::iter::from_fn(move || {
+        let entry = input.trim_start_matches(|c: char| c == ';' || c.is_ascii_whitespace());
+        let (key, value) = proxy_assignment(entry).unwrap_or(("", entry));
+        let address = value.trim_ascii_start();
+        if address.len() < value.len()
+            && let Some((next, _)) = proxy_assignment(address)
+            && windows_protocol(next).is_some()
+        {
+            // An empty value followed by another entry, e.g. "http= https=proxy".
+            input = address;
+            return Some((key, ""));
+        }
+        let token = address.split_ascii_whitespace().next()?;
+
+        // A semicolon before '@' can be part of the credentials. A new
+        // protocol assignment starts another entry even if it has credentials.
+        let mut host_start = 0;
+        if let Some((user, _)) = token.split_once('@')
+            && !user
+                .split(';')
+                .skip(1)
+                .filter_map(proxy_assignment)
+                .any(|(key, _)| windows_protocol(key).is_some())
+        {
+            host_start = user.len() + 1;
+        }
+        let len = token[host_start..]
+            .find(';')
+            .map_or(token.len(), |i| host_start + i);
+        let (proxy, rest) = address.split_at(len);
+        input = rest;
+        let (protocol, proxy) = match windows_protocol(key) {
+            Some(protocol) => (protocol, proxy),
+            None if key.is_empty() => ("", proxy),
+            None if proxy.contains('@') && !proxy.contains("://") => {
+                ("", &entry[..entry.len() - rest.len()])
+            }
+            None => (key, proxy),
+        };
+        let proxy = proxy.strip_suffix('/').unwrap_or(proxy);
+        Some((protocol, proxy))
+    })
+}
+
 pub(super) fn apply_proxy_server(builder: &mut Builder, value: &str) {
     let mut http = None;
     let mut https = None;
     let mut shared = None;
     let mut socks = None;
 
-    for entry in value.split(';').map(str::trim) {
-        let entry = entry.strip_suffix('/').unwrap_or(entry);
-        if entry.is_empty() {
-            continue;
-        }
-
-        // An explicit proxy URI can contain '=' in its credentials.
-        let (scheme, proxy) = match entry.split_once('=') {
-            Some((scheme, proxy)) if !scheme.contains(':') => (scheme.trim(), proxy.trim()),
-            _ => {
-                shared = Some(entry);
-                continue;
-            }
-        };
+    for (protocol, proxy) in proxy_entries(value) {
         if proxy.is_empty() {
             continue;
         }
 
+        if !cfg!(feature = "socks")
+            && let Some((scheme, _)) = proxy.split_once("://")
+            && !scheme.eq_ignore_ascii_case("http")
+            && !scheme.eq_ignore_ascii_case("https")
+        {
+            continue;
+        }
+
         // The key selects the destination. The proxy URI determines the transport.
-        if scheme.eq_ignore_ascii_case("http") {
-            http = Some(proxy);
-        } else if scheme.eq_ignore_ascii_case("https") {
-            https = Some(proxy);
-        } else if scheme.eq_ignore_ascii_case("socks") {
-            socks = Some(proxy);
+        match protocol {
+            "http" => http = Some(proxy),
+            "https" => https = Some(proxy),
+            "socks" => socks = Some(proxy),
+            "" => shared = Some(proxy),
+            _ => {}
         }
     }
 
