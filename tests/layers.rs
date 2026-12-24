@@ -463,6 +463,40 @@ async fn https_only_without_default_headers_rejects_http_before_content_layers()
 }
 
 #[tokio::test]
+async fn rejected_scheme_releases_inner_concurrency_permit() {
+    use futures_util::FutureExt;
+    use tower::Service;
+
+    let check = layer_fn(|inner: tower::util::BoxCloneSyncService<_, _, _>| {
+        service_fn(move |req: http::Request<Body>| {
+            let service = inner.clone();
+            let mut other = inner.clone();
+            async move {
+                // Keep the rejected service alive while another clone requests the only permit.
+                let mut service = service.ready_oneshot().await?;
+                let result = service.call(req).await;
+                other.ready().now_or_never().expect("permit still held")?;
+                result
+            }
+        })
+    });
+
+    for limit in [
+        Layer::Content(ConcurrencyLimitLayer::new(1)),
+        Layer::Exchange(ConcurrencyLimitLayer::new(1)),
+    ] {
+        let client = Client::builder_tokio()
+            .https_only(true)
+            .layer(check)
+            .layer(limit)
+            .build()
+            .unwrap();
+        let err = client.get("http://example.test/").send().await.unwrap_err();
+        assert!(err.is_builder());
+    }
+}
+
+#[tokio::test]
 async fn client_short_circuit_without_a_response_uri_uses_the_request_uri() {
     let cached = layer_fn(|_| {
         service_fn(|_: http::Request<Body>| async {
