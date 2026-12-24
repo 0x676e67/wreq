@@ -12,12 +12,25 @@ use btls::{
 
 /// Generates a self-signed test certificate covering a DNS name and an IP address.
 pub fn self_signed(dns_name: &str, ip: IpAddr) -> (X509, PKey<Private>) {
+    self_signed_with_validity(
+        dns_name,
+        ip,
+        Asn1Time::days_from_now(0).unwrap(),
+        Asn1Time::days_from_now(1).unwrap(),
+    )
+}
+
+pub fn self_signed_with_validity(
+    dns_name: &str,
+    ip: IpAddr,
+    not_before: Asn1Time,
+    not_after: Asn1Time,
+) -> (X509, PKey<Private>) {
     let group = EcGroup::from_curve_name(Nid::X9_62_PRIME256V1).unwrap();
     let key = PKey::from_ec_key(EcKey::generate(&group).unwrap()).unwrap();
 
     let mut name = X509NameBuilder::new().unwrap();
-    name.append_entry_by_nid(Nid::COMMONNAME, "wreq test")
-        .unwrap();
+    name.append_entry_by_nid(Nid::COMMONNAME, dns_name).unwrap();
     let name = name.build();
 
     let mut builder = X509::builder().unwrap();
@@ -28,12 +41,8 @@ pub fn self_signed(dns_name: &str, ip: IpAddr) -> (X509, PKey<Private>) {
     builder.set_subject_name(&name).unwrap();
     builder.set_issuer_name(&name).unwrap();
     builder.set_pubkey(&key).unwrap();
-    builder
-        .set_not_before(&Asn1Time::days_from_now(0).unwrap())
-        .unwrap();
-    builder
-        .set_not_after(&Asn1Time::days_from_now(1).unwrap())
-        .unwrap();
+    builder.set_not_before(&not_before).unwrap();
+    builder.set_not_after(&not_after).unwrap();
     let san = SubjectAlternativeName::new()
         .dns(dns_name)
         .ip(&ip.to_string())

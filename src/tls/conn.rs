@@ -18,12 +18,13 @@ use btls::{
     error::ErrorStack,
     ex_data::Index,
     ssl::{
-        EchGreaseParameters, EchGreaseRounding, EchGreaseSizeInfo, Ssl, SslConnector, SslMethod,
-        SslOptions, SslRef, SslSessionCacheMode,
+        EchGreaseParameters, EchGreaseRounding, EchGreaseSizeInfo, Ssl, SslConnector,
+        SslConnectorBuilder, SslMethod, SslOptions, SslRef, SslSessionCacheMode,
     },
+    x509::{X509StoreContext, X509VerifyError},
 };
 use ext::SslConnectorBuilderExt;
-use http::{Uri, Version};
+use http::{Uri, Version, uri::Authority};
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use tokio_btls::SslStream;
 use tower::{BoxError, Service};
@@ -35,7 +36,7 @@ use crate::{
         AlpnProtocol, AlpsProtocol, EchGrease, KeyShare, TlsOptions, TlsVersion,
         keylog::KeyLog,
         session::{Key, LruTlsSessionCache, TlsSession, TlsSessionCache},
-        trust::{CertStore, Identity},
+        trust::{CertStore, Identity, TlsVerifyCallback, TlsVerifyContext, TlsVerifyDecision},
     },
 };
 
@@ -47,6 +48,70 @@ fn key_index() -> Result<Index<Ssl, Key>, ErrorStack> {
 fn host_length_index() -> Result<Index<Ssl, usize>, ErrorStack> {
     static IDX: LazyLock<Result<Index<Ssl, usize>, ErrorStack>> = LazyLock::new(Ssl::new_ex_index);
     IDX.clone()
+}
+
+fn install_verify_callback(
+    connector: &mut SslConnectorBuilder,
+    callback: TlsVerifyCallback,
+) -> Result<Index<Ssl, Authority>, ErrorStack> {
+    static ORIGIN: LazyLock<Result<Index<Ssl, Authority>, ErrorStack>> =
+        LazyLock::new(Ssl::new_ex_index);
+    let origin = ORIGIN.clone()?;
+    let ssl_index = X509StoreContext::ssl_idx()?;
+
+    // This hook replaces BoringSSL's call to X509_verify_cert. Run it here so the
+    // application sees one decision for the whole chain, with the usual name checks.
+    connector.set_cert_verify_callback(move |ctx| {
+        let Ok(verified) = ctx.verify_cert() else {
+            return false;
+        };
+
+        // Proxy handshakes share this SSL context but have no origin.
+        let Some(authority) = ctx.ex_data(ssl_index).and_then(|ssl| ssl.ex_data(origin)) else {
+            return verified;
+        };
+
+        // Only certificate errors can be overridden. Internal errors must end the handshake.
+        let result = ctx.verify_result();
+        if verified != result.is_ok() {
+            ctx.set_error(Err(X509VerifyError::UNSPECIFIED));
+            return false;
+        }
+        if matches!(
+            result,
+            Err(X509VerifyError::UNSPECIFIED
+                | X509VerifyError::INVALID_CALL
+                | X509VerifyError::OUT_OF_MEM
+                | X509VerifyError::STORE_LOOKUP)
+        ) {
+            return false;
+        }
+
+        // BoringSSL passes the complete peer list, including the leaf, as the untrusted
+        // input. The chain built during verification can also contain local roots.
+        let host = TlsConnector::normalize_host(authority.host());
+        let Some(context) = ctx
+            .untrusted()
+            .and_then(|chain| TlsVerifyContext::new(host, result, chain))
+        else {
+            ctx.set_error(Err(X509VerifyError::INVALID_CALL));
+            return false;
+        };
+
+        // BoringSSL records the context error in the session independently of the return value.
+        match (callback(context), verified) {
+            (TlsVerifyDecision::Accept, false) => {
+                ctx.set_error(Ok(()));
+                true
+            }
+            (TlsVerifyDecision::Reject, true) => {
+                ctx.set_error(Err(X509VerifyError::APPLICATION_VERIFICATION));
+                false
+            }
+            _ => verified,
+        }
+    });
+    Ok(origin)
 }
 
 /// Context-level ECH GREASE policy; NSS sizing reads the URL host length that
@@ -74,6 +139,7 @@ pub struct HandshakeSettings {
     no_ticket: bool,
     ech_grease: Option<EchGrease>,
     verify: bool,
+    verify_origin: Option<Index<Ssl, Authority>>,
     verify_hostname: bool,
     tls_sni: bool,
     alpn_protocols: Option<Cow<'static, [AlpnProtocol]>>,
@@ -97,6 +163,7 @@ pub struct TlsConnectorBuilder {
     min_version: Option<TlsVersion>,
     tls_sni: bool,
     verify: bool,
+    verify_callback: Option<TlsVerifyCallback>,
     verify_hostname: bool,
     identity: Option<Identity>,
     cert_store: Option<CertStore>,
@@ -127,10 +194,17 @@ where
         HttpsConnector { http, tls }
     }
 
-    /// Disables ALPN negotiation.
+    /// Clears the connector's ALPN list.
     #[inline]
     pub fn no_alpn(&mut self) -> &mut Self {
         self.tls.settings.alpn_protocols = None;
+        self
+    }
+
+    /// Skips the origin's verification callback without changing certificate checks.
+    #[inline]
+    pub fn no_verify_callback(&mut self) -> &mut Self {
+        self.tls.settings.verify_origin = None;
         self
     }
 }
@@ -147,6 +221,7 @@ impl TlsConnector {
             identity: None,
             tls_sni: true,
             verify: true,
+            verify_callback: None,
             verify_hostname: true,
             cert_store: None,
             keylog: None,
@@ -214,9 +289,11 @@ impl TlsConnector {
             cfg.set_client_key_shares(key_shares.as_ref())?;
         }
 
-        let uri = descriptor.uri().clone();
-        let host = uri.host().ok_or("URI missing host")?;
-        let host = Self::normalize_host(host);
+        let authority = descriptor.uri().authority().ok_or("URI missing host")?;
+        let host = Self::normalize_host(authority.host());
+        if let Some(index) = self.settings.verify_origin {
+            cfg.set_ex_data(index, authority.clone());
+        }
 
         if self.settings.ech_grease.is_some() {
             cfg.set_enable_ech_grease(true);
@@ -330,6 +407,13 @@ impl TlsConnectorBuilder {
         self
     }
 
+    /// Sets the certificate policy for origin connections.
+    #[inline]
+    pub fn verify_callback(mut self, callback: Option<TlsVerifyCallback>) -> Self {
+        self.verify_callback = callback;
+        self
+    }
+
     /// Sets the hostname verification flag.
     #[inline]
     pub fn verify_hostname(mut self, enabled: bool) -> Self {
@@ -367,6 +451,14 @@ impl TlsConnectorBuilder {
             .set_identity(self.identity.as_ref())?
             .set_verify_peer(self.verify, self.cert_store.as_ref())?
             .set_cert_compressors(opts.certificate_compressors.as_deref())?;
+
+        let verify_origin = if self.verify
+            && let Some(callback) = &self.verify_callback
+        {
+            Some(install_verify_callback(&mut connector, callback.clone()).map_err(Error::tls)?)
+        } else {
+            None
+        };
 
         // The specification distinguishes an empty requested list from omitting the extension.
         // https://datatracker.ietf.org/doc/html/draft-ietf-tls-trust-anchor-ids-04#section-4.1
@@ -482,6 +574,7 @@ impl TlsConnectorBuilder {
         let settings = HandshakeSettings {
             tls_sni: self.tls_sni,
             verify: self.verify,
+            verify_origin,
             verify_hostname: self.verify && self.verify_hostname,
             no_ticket: opts.psk_skip_session_ticket,
             alpn_protocols,

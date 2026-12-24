@@ -319,9 +319,9 @@ impl TransportConnector {
 
         let mut connector = self.build_https_connector(is_https, &descriptor)?;
 
-        // When using a proxy for HTTPS targets, disable ALPN to avoid protocol negotiation issues
+        // For forwarded HTTP requests, the TLS peer is the proxy.
         if proxy.is_some() && is_https {
-            connector.no_alpn();
+            connector.no_alpn().no_verify_callback();
         }
 
         let io = connector.call(descriptor).await?;

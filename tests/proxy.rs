@@ -658,31 +658,56 @@ async fn https_connect_proxy_keeps_hostname_verification() {
     #[path = "support/tls_cert.rs"]
     mod tls_cert;
 
-    use std::pin::Pin;
+    use std::{pin::Pin, sync::mpsc};
 
     use btls::ssl::Ssl;
     use tokio::{
-        io::{AsyncReadExt, AsyncWriteExt},
+        io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader},
         net::TcpListener,
     };
-    use wreq::tls::trust::CertStore;
+    use wreq::tls::trust::{CertStore, TlsVerifyDecision};
 
     // Trusted certificate valid for `proxy.test` / 192.0.2.1, not for loopback 127.0.0.1.
     let (cert, key) = tls_cert::self_signed("proxy.test", [192, 0, 2, 1].into());
     let der = cert.to_der().unwrap();
-    let store = CertStore::from_der_certs([der.as_slice()]).unwrap();
     let acceptor = tls_cert::acceptor(&cert, &key);
+    let (origin_cert, origin_key) = tls_cert::self_signed("origin.test", [192, 0, 2, 2].into());
+    let origin_der = origin_cert.to_der().unwrap();
+    let origin = tls_cert::acceptor(&origin_cert, &origin_key);
+    let store = CertStore::from_der_certs([der.as_slice(), origin_der.as_slice()]).unwrap();
 
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
     let server = tokio::spawn(async move {
-        for _ in 0..2 {
+        for _ in 0..4 {
             let (tcp, _) = listener.accept().await.unwrap();
             let ssl = Ssl::new(acceptor.context()).unwrap();
             let mut stream = tokio_btls::SslStream::new(ssl, tcp).unwrap();
-            if Pin::new(&mut stream).accept().await.is_ok() {
+            if Pin::new(&mut stream).accept().await.is_err() {
+                continue;
+            }
+
+            let mut reader = BufReader::new(&mut stream);
+            let mut request = Vec::new();
+            while !request.ends_with(b"\r\n\r\n") {
+                assert_ne!(reader.read_until(b'\n', &mut request).await.unwrap(), 0);
+            }
+            if request.starts_with(b"CONNECT origin.test:443 ") {
+                // Act as the origin inside the established tunnel.
+                stream
+                    .write_all(b"HTTP/1.1 200 Connection Established\r\n\r\n")
+                    .await
+                    .unwrap();
+                let ssl = Ssl::new(origin.context()).unwrap();
+                let mut stream = tokio_btls::SslStream::new(ssl, stream).unwrap();
+                Pin::new(&mut stream).accept().await.unwrap();
                 let mut buf = [0u8; 512];
-                let _ = stream.read(&mut buf).await;
+                assert_ne!(stream.read(&mut buf).await.unwrap(), 0);
+                stream
+                    .write_all(b"HTTP/1.1 200 OK\r\ncontent-length: 0\r\n\r\n")
+                    .await
+                    .unwrap();
+            } else {
                 let _ = stream
                     .write_all(b"HTTP/1.1 502 Bad Gateway\r\ncontent-length: 0\r\n\r\n")
                     .await;
@@ -691,11 +716,21 @@ async fn https_connect_proxy_keeps_hostname_verification() {
     });
 
     let proxy = format!("https://{addr}");
+    let (tx, rx) = mpsc::channel();
+    let client_builder = || {
+        let tx = tx.clone();
+        Client::builder()
+            .no_proxy()
+            .resolve("proxy.test", addr)
+            .tls_cert_store(store.clone())
+            .tls_verify_callback(move |ctx| {
+                let _ = tx.send((ctx.host().to_owned(), ctx.peer_certificate()));
+                TlsVerifyDecision::UseDefault
+            })
+    };
 
     // `tls_verify_hostname(false)` must not bypass hostname verification on the HTTPS proxy hop.
-    let err = Client::builder()
-        .no_proxy()
-        .tls_cert_store(store)
+    let err = client_builder()
         .tls_verify_hostname(false)
         .proxy(wreq::Proxy::https(&proxy).unwrap())
         .build()
@@ -704,10 +739,39 @@ async fn https_connect_proxy_keeps_hostname_verification() {
         .send()
         .await
         .unwrap_err();
+    assert!(rx.try_recv().is_err());
+    assert!(err.is_proxy_connect(), "{err:?}");
     assert!(
         format!("{err:?}").contains("CERTIFICATE_VERIFY_FAILED"),
         "{err:?}"
     );
+
+    // An HTTP target only needs a TLS handshake with the proxy.
+    let trusted_proxy = format!("https://proxy.test:{}", addr.port());
+    let response = client_builder()
+        .proxy(wreq::Proxy::http(&trusted_proxy).unwrap())
+        .build()
+        .unwrap()
+        .get("http://target.test/")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), wreq::StatusCode::BAD_GATEWAY);
+    assert!(rx.try_recv().is_err());
+
+    let response = client_builder()
+        .proxy(wreq::Proxy::https(&trusted_proxy).unwrap())
+        .build()
+        .unwrap()
+        .get("https://origin.test/")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), wreq::StatusCode::OK);
+    let (host, leaf) = rx.try_recv().unwrap();
+    assert_eq!(host, "origin.test");
+    assert_eq!(leaf.to_der().unwrap(), origin_der);
+    assert!(rx.try_recv().is_err());
 
     // `tls_verify(false)` skips proxy certificate verification and reaches the CONNECT response.
     let err = Client::builder()
