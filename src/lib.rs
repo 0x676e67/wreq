@@ -177,6 +177,9 @@
 //! export https_proxy=socks5://127.0.0.1:1086
 //! ```
 //!
+//! Proxy URI schemes are case-insensitive. For example, `SOCKS5://` and `socks5://` are equivalent.
+//! See [RFC 3986, Section 3.1](https://www.rfc-editor.org/rfc/rfc3986.html#section-3.1).
+//!
 //! * `http://` is the scheme for http proxy
 //! * `https://` is the scheme for https proxy
 //! * `socks4://` is the scheme for socks4 proxy
