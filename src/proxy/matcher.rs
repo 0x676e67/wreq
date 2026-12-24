@@ -17,11 +17,7 @@ use std::net::IpAddr;
 use std::{path::Path, sync::Arc};
 
 use bytes::Bytes;
-use http::{
-    HeaderMap, Uri,
-    header::HeaderValue,
-    uri::{Authority, Scheme},
-};
+use http::{HeaderMap, Uri, header::HeaderValue, uri::Authority};
 use ipnet::IpNet;
 use percent_encoding::percent_decode_str;
 
@@ -73,10 +69,13 @@ pub enum Auth {
 /// A filter for proxy matchers.
 ///
 /// This type is based off the `NO_PROXY` rules used by curl.
-#[derive(Clone, Debug, Default, PartialEq, Eq, Hash)]
-struct NoProxy {
-    ips: IpMatcher,
-    domains: DomainMatcher,
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+enum NoProxy {
+    All,
+    Rules {
+        ips: IpMatcher,
+        domains: DomainMatcher,
+    },
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Hash)]
@@ -236,10 +235,9 @@ impl Builder {
     /// * Entries are expected to be comma-separated (whitespace between entries is ignored)
     /// * IP addresses (both IPv4 and IPv6) are allowed, as are optional subnet masks (by adding
     ///   /size, for example "`192.168.1.0/24`").
-    /// * An entry "`*`" matches all hostnames (this is the only wildcard allowed)
-    /// * Any other entry is considered a domain name (and may contain a leading dot, for example
-    ///   `google.com` and `.google.com` are equivalent) and would match both that domain AND all
-    ///   subdomains.
+    /// * A `*` entry matches all domains and IP addresses. No other wildcards are supported.
+    /// * Domain rules like `example.com` and `.example.com` match the domain and its subdomains.
+    ///   Matching ignores ASCII case and a single trailing dot on the rule or the host.
     ///
     /// For example, if `"NO_PROXY=google.com, 192.168.1.0/24"` was set, all of the following would
     /// match (and therefore would bypass the proxy):
@@ -314,32 +312,28 @@ fn get_first_env(names: &[&str]) -> String {
     String::new()
 }
 
+/// Proxy schemes this build can use, in canonical lowercase form.
+/// See [RFC 3986, Section 3.1](https://www.rfc-editor.org/rfc/rfc3986.html#section-3.1).
+const PROXY_SCHEMES: &[&str] = &["http", "https", "socks4", "socks4a", "socks5", "socks5h"];
+
 fn parse_env_uri(val: &str) -> Option<Intercept> {
     let uri = val.parse::<Uri>().ok()?;
     let mut builder = Uri::builder();
-    let mut is_httpish = false;
-    let mut is_socks = false;
     let mut auth = Auth::Empty;
 
-    builder = builder.scheme(match uri.scheme() {
-        Some(s) => {
-            if s == &Scheme::HTTP || s == &Scheme::HTTPS {
-                is_httpish = true;
-                s.clone()
-            } else if matches!(s.as_str(), "socks4" | "socks4a" | "socks5" | "socks5h") {
-                is_socks = true;
-                s.clone()
-            } else {
-                // can't use this proxy scheme
-                return None;
-            }
-        }
+    // `Uri` lowercases only `http` and `https`, so match every scheme case-insensitively.
+    let scheme = match uri.scheme_str() {
+        // can't use other proxy schemes
+        Some(s) => PROXY_SCHEMES
+            .iter()
+            .copied()
+            .find(|scheme| s.eq_ignore_ascii_case(scheme))?,
         // if no scheme provided, assume they meant 'http'
-        None => {
-            is_httpish = true;
-            Scheme::HTTP
-        }
-    });
+        None => "http",
+    };
+    let is_socks = matches!(scheme, "socks4" | "socks4a" | "socks5" | "socks5h");
+    let is_httpish = !is_socks;
+    builder = builder.scheme(scheme);
 
     let authority = {
         let authority = uri.authority()?;
@@ -382,54 +376,33 @@ fn parse_env_uri(val: &str) -> Option<Intercept> {
     })
 }
 
+// ===== impl NoProxy =====
+
 impl NoProxy {
-    fn empty() -> NoProxy {
-        NoProxy {
-            ips: IpMatcher(Vec::new()),
-            domains: DomainMatcher(Vec::new()),
+    fn empty() -> Self {
+        Self::Rules {
+            ips: IpMatcher::default(),
+            domains: DomainMatcher::default(),
         }
     }
 
-    /// Returns a new no-proxy configuration based on a `no_proxy` string (or `None` if no variables
-    /// are set)
-    /// The rules are as follows:
-    /// * The environment variable `NO_PROXY` is checked, if it is not set, `no_proxy` is checked
-    /// * If neither environment variable is set, `None` is returned
-    /// * Entries are expected to be comma-separated (whitespace between entries is ignored)
-    /// * IP addresses (both IPv4 and IPv6) are allowed, as are optional subnet masks (by adding
-    ///   /size, for example "`192.168.1.0/24`").
-    /// * An entry "`*`" matches all hostnames (this is the only wildcard allowed)
-    /// * Any other entry is considered a domain name (and may contain a leading dot, for example
-    ///   `google.com` and `.google.com` are equivalent) and would match both that domain AND all
-    ///   subdomains.
-    ///
-    /// For example, if `"NO_PROXY=google.com, 192.168.1.0/24"` was set, all of the following would
-    /// match (and therefore would bypass the proxy):
-    /// * `http://google.com/`
-    /// * `http://www.google.com/`
-    /// * `http://192.168.1.42/`
-    ///
-    /// The URI `http://notgoogle.com/` would not match.
+    /// Parses the exclusion list described by [`crate::NoProxy::from_string`].
     pub fn from_string(no_proxy_list: &str) -> Self {
         let mut ips = Vec::new();
         let mut domains = Vec::new();
-        let parts = no_proxy_list.split(',').map(str::trim);
-        for part in parts {
-            match part.parse::<IpNet>() {
-                // If we can parse an IP net or address, then use it, otherwise, assume it is a
-                // domain
-                Ok(ip) => ips.push(Ip::Network(ip)),
-                Err(_) => match part.parse::<IpAddr>() {
-                    Ok(addr) => ips.push(Ip::Address(addr)),
-                    Err(_) => {
-                        if !part.trim().is_empty() {
-                            domains.push(part.to_owned())
-                        }
-                    }
-                },
+        for part in no_proxy_list.split(',').map(str::trim) {
+            if part == "*" {
+                return Self::All;
+            }
+            if let Ok(net) = part.parse::<IpNet>() {
+                ips.push(Ip::Network(net));
+            } else if let Ok(addr) = part.parse::<IpAddr>() {
+                ips.push(Ip::Address(addr));
+            } else if !part.is_empty() {
+                domains.push(strip_trailing_dot(part).to_owned());
             }
         }
-        NoProxy {
+        Self::Rules {
             ips: IpMatcher(ips),
             domains: DomainMatcher(domains),
         }
@@ -437,11 +410,15 @@ impl NoProxy {
 
     /// Return true if this matches the host (domain or IP).
     pub fn contains(&self, host: &str) -> bool {
-        let host = crate::util::strip_ipv6_brackets(host);
-        match host.parse::<IpAddr>() {
-            // If we can parse an IP addr, then use it, otherwise, assume it is a domain
-            Ok(ip) => self.ips.contains(ip),
-            Err(_) => self.domains.contains(host),
+        match self {
+            Self::All => true,
+            Self::Rules { ips, domains } => {
+                let host = crate::util::strip_ipv6_brackets(host);
+                match host.parse::<IpAddr>() {
+                    Ok(ip) => ips.contains(ip),
+                    Err(_) => domains.contains(host),
+                }
+            }
         }
     }
 }
@@ -471,6 +448,7 @@ impl DomainMatcher {
     // * https://curl.se/libcurl/c/CURLOPT_NOPROXY.html
     // * https://github.com/curl/curl/issues/1208
     fn contains(&self, domain: &str) -> bool {
+        let domain = strip_trailing_dot(domain);
         let domain_len = domain.len();
         for d in &self.0 {
             if d.eq_ignore_ascii_case(domain)
@@ -496,12 +474,18 @@ impl DomainMatcher {
                     // then that means we must be matching a subdomain of d, and that matches
                     return true;
                 }
-            } else if d == "*" {
-                return true;
             }
         }
         false
     }
+}
+
+/// Removes one trailing dot while preserving the DNS root `.`.
+fn strip_trailing_dot(domain: &str) -> &str {
+    domain
+        .strip_suffix('.')
+        .filter(|name| !name.is_empty())
+        .unwrap_or(domain)
 }
 
 mod builder {
@@ -567,8 +551,26 @@ mod tests {
 
     #[test]
     fn test_no_proxy_wildcard() {
-        let no_proxy = NoProxy::from_string("*");
-        assert!(no_proxy.contains("any.where"));
+        for list in ["*", "example.com, * , 10.0.0.0/8"] {
+            let no_proxy = NoProxy::from_string(list);
+            for host in ["any.where", "192.0.2.1", "[2001:db8::1]"] {
+                assert!(no_proxy.contains(host), "{list:?} should match {host}");
+            }
+        }
+        assert!(!NoProxy::from_string("*.").contains("any.where"));
+    }
+
+    #[test]
+    fn test_no_proxy_trailing_dot() {
+        let no_proxy = NoProxy::from_string("example.com, .example.org.");
+        assert!(no_proxy.contains("example.com."));
+        assert!(no_proxy.contains("www.EXAMPLE.com."));
+        assert!(no_proxy.contains("example.org"));
+        assert!(no_proxy.contains("www.example.org"));
+        assert!(no_proxy.contains("www.example.org."));
+        assert!(!no_proxy.contains("notexample.com."));
+        assert!(!no_proxy.contains("example.com.."));
+        assert_eq!(strip_trailing_dot("."), ".");
     }
 
     #[test]
@@ -694,6 +696,20 @@ mod tests {
             intercept(&p, "http://example.local").uri(),
             "http://127.0.0.1:8887"
         );
+    }
+
+    #[test]
+    fn test_parse_scheme_case_insensitive() {
+        for (address, expected) in [
+            ("SOCKS4://localhost", "socks4://localhost:1080"),
+            ("Socks4A://localhost:8887", "socks4a://localhost:8887"),
+            ("SOCKS5://user:pass@localhost", "socks5://localhost:1080"),
+            ("SOCKS5H://localhost:8887", "socks5h://localhost:8887"),
+            ("HTTPS://localhost:8887", "https://localhost:8887"),
+        ] {
+            let p = p! { all = address, };
+            assert_eq!(intercept(&p, "https://example.local").uri(), expected);
+        }
     }
 
     #[test]
