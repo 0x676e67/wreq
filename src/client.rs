@@ -28,13 +28,6 @@ use tower::{
     util::{BoxCloneSyncService, BoxCloneSyncServiceLayer, Either, Oneshot},
 };
 
-#[cfg(any(
-    feature = "gzip",
-    feature = "zstd",
-    feature = "brotli",
-    feature = "deflate",
-))]
-use self::layer::decoder::{AcceptEncoding, DecompressionLayer};
 use self::{
     body::Body,
     emulate::IntoEmulation,
@@ -79,43 +72,42 @@ use crate::{
     },
 };
 
-#[cfg(not(any(
-    feature = "gzip",
-    feature = "zstd",
-    feature = "brotli",
-    feature = "deflate"
-)))]
-type MaybeDecompression<T> = T;
+cfg_select! {
+    any(
+        feature = "gzip",
+        feature = "zstd",
+        feature = "brotli",
+        feature = "deflate"
+    ) => {
+        use tower_http::set_header::SetRequestHeader;
 
-#[cfg(any(
-    feature = "gzip",
-    feature = "zstd",
-    feature = "brotli",
-    feature = "deflate"
-))]
-type MaybeDecompression<T> = self::layer::decoder::Decompression<T>;
+        use self::layer::decoder::{AcceptEncoding, DecompressionLayer};
 
-#[cfg(not(any(
-    feature = "gzip",
-    feature = "zstd",
-    feature = "brotli",
-    feature = "deflate"
-)))]
-type MaybeDecompressionBody<T> = T;
-
-#[cfg(any(
-    feature = "gzip",
-    feature = "zstd",
-    feature = "brotli",
-    feature = "deflate"
-))]
-type MaybeDecompressionBody<T> = tower_http::decompression::DecompressionBody<T>;
-
-type ClientService = Timeout<
-    ConfigService<
-        MaybeDecompression<Retry<RetryPolicy, FollowRedirect<HttpClient<Connector, Body>>>>,
-    >,
->;
+        type MaybeDecompression<T> = self::layer::decoder::Decompression<T>;
+        type MaybeDecompressionBody<T> = tower_http::decompression::DecompressionBody<T>;
+        type ClientService = Timeout<
+            ConfigService<
+                MaybeDecompression<
+                    Retry<
+                        RetryPolicy,
+                        FollowRedirect<
+                            SetRequestHeader<HttpClient<Connector, Body>, AcceptEncoding>,
+                        >,
+                    >,
+                >,
+            >,
+        >;
+    }
+    _ => {
+        type MaybeDecompression<T> = T;
+        type MaybeDecompressionBody<T> = T;
+        type ClientService = Timeout<
+            ConfigService<
+                MaybeDecompression<Retry<RetryPolicy, FollowRedirect<HttpClient<Connector, Body>>>>,
+            >,
+        >;
+    }
+}
 
 type BoxedClientService = BoxCloneSyncService<
     http::Request<Body>,
@@ -583,6 +575,18 @@ impl ClientBuilder {
 
         // Configured client service with layers
         let client = {
+            #[cfg(any(
+                feature = "gzip",
+                feature = "zstd",
+                feature = "brotli",
+                feature = "deflate",
+            ))]
+            let service = SetRequestHeader::overriding(
+                service,
+                http::header::ACCEPT_ENCODING,
+                config.accept_encoding.clone(),
+            );
+
             let service = ServiceBuilder::new()
                 .layer(RetryLayer::new(RetryPolicy::new(config.retry_policy)))
                 .layer({
@@ -939,9 +943,9 @@ impl ClientBuilder {
 
     /// Enable or disable automatic `Referer` management during redirects.
     ///
-    /// When enabled, redirect responses can control how an existing `Referer`
-    /// is forwarded through `Referrer-Policy`. No header is added when the
-    /// request has none.
+    /// When enabled, each redirect applies `Referrer-Policy` to the `Referer` left by
+    /// [`redirect::Policy::on_request`]. An absent header stays absent.
+    /// When disabled, the caller controls the header on every hop.
     ///
     /// Default is `true`.
     #[inline]

@@ -2,13 +2,13 @@
 
 use std::task::{Context, Poll};
 
-use http::{
-    HeaderValue, Request, Response,
-    header::{ACCEPT_ENCODING, RANGE},
-};
+use http::{HeaderValue, Request, Response, header::RANGE};
 use http_body::Body;
 use tower::{Layer, Service};
-use tower_http::decompression::{self, DecompressionBody, ResponseFuture};
+use tower_http::{
+    decompression::{self, DecompressionBody, ResponseFuture},
+    set_header::MakeHeaderValue,
+};
 
 use crate::config::RequestConfig;
 
@@ -41,14 +41,11 @@ pub struct DecompressionLayer {
 /// Negotiates response encodings and transparently decodes response bodies.
 ///
 /// Before forwarding a request, `Decompression` applies request-specific
-/// [`AcceptEncoding`] settings and keeps range requests on the identity representation.
+/// [`AcceptEncoding`] settings.
 /// The wrapped `tower-http` service then advertises enabled encodings and decodes matching
 /// responses.
 #[derive(Clone)]
-pub struct Decompression<S> {
-    decoder: Option<decompression::Decompression<S>>,
-    enabled: bool,
-}
+pub struct Decompression<S>(Option<decompression::Decompression<S>>);
 
 // ===== AcceptEncoding =====
 
@@ -95,6 +92,21 @@ impl AcceptEncoding {
 
 impl_request_config_value!(AcceptEncoding);
 
+impl<B> MakeHeaderValue<Request<B>> for AcceptEncoding {
+    fn make_header_value(&mut self, req: &Request<B>) -> Option<HeaderValue> {
+        if !req.headers().contains_key(RANGE) {
+            return None;
+        }
+
+        // Byte ranges apply to the encoded representation, so request identity after the
+        // hop's headers have been edited: https://www.rfc-editor.org/rfc/rfc9110.html#section-14.1.2
+        let accept = RequestConfig::<Self>::get(req.extensions()).unwrap_or(self);
+        accept
+            .is_enabled()
+            .then(|| HeaderValue::from_static("identity"))
+    }
+}
+
 // ===== impl DecompressionLayer =====
 
 impl DecompressionLayer {
@@ -115,10 +127,7 @@ impl<S> Layer<S> for DecompressionLayer {
             .no_deflate()
             .no_gzip()
             .no_zstd();
-        Decompression {
-            decoder: Some(Decompression::<S>::accept_in_place(decoder, &self.accept)),
-            enabled: self.accept.is_enabled(),
-        }
+        Decompression(Some(Decompression::accept_in_place(decoder, &self.accept)))
     }
 }
 
@@ -167,32 +176,17 @@ where
 
     #[inline(always)]
     fn poll_ready(&mut self, cx: &mut Context<'_>) -> Poll<Result<(), Self::Error>> {
-        self.decoder.as_mut().expect(Self::BUG_MSG).poll_ready(cx)
+        self.0.as_mut().expect(Self::BUG_MSG).poll_ready(cx)
     }
 
-    fn call(&mut self, mut req: Request<ReqBody>) -> Self::Future {
-        let enabled =
-            if let Some(accept_encoding) = RequestConfig::<AcceptEncoding>::get(req.extensions()) {
-                if let Some(decoder) = self.decoder.take() {
-                    self.decoder
-                        .replace(Decompression::accept_in_place(decoder, accept_encoding));
-                }
-                debug_assert!(self.decoder.is_some());
-                accept_encoding.is_enabled()
-            } else {
-                self.enabled
-            };
-
-        if enabled && req.headers().contains_key(RANGE) {
-            // tower-http does not account for Range when adding Accept-Encoding, so correct it
-            // before delegating. RFC 9110 section 14.1.2 applies byte ranges to the encoded
-            // representation, and Fetch avoids partial codings by requesting identity:
-            // https://www.rfc-editor.org/rfc/rfc9110.html#section-14.1.2
-            // https://fetch.spec.whatwg.org/#http-network-or-cache-fetch
-            req.headers_mut()
-                .insert(ACCEPT_ENCODING, HeaderValue::from_static("identity"));
+    fn call(&mut self, req: Request<ReqBody>) -> Self::Future {
+        if let Some(accept_encoding) = RequestConfig::<AcceptEncoding>::get(req.extensions())
+            && let Some(decoder) = self.0.take()
+        {
+            self.0
+                .replace(Self::accept_in_place(decoder, accept_encoding));
         }
 
-        self.decoder.as_mut().expect(Self::BUG_MSG).call(req)
+        self.0.as_mut().expect(Self::BUG_MSG).call(req)
     }
 }

@@ -111,15 +111,16 @@ where
             };
         };
 
+        let (parts, body) = req.into_parts();
+        let mut request = Request::from_parts(parts, ());
+        policy.on_request(&mut request);
+
         let service = self.inner.clone();
         let mut service = mem::replace(&mut self.inner, service);
-
         let mut body_repr = BodyRepr::None;
-        body_repr.try_clone_from(req.body());
-
-        policy.on_request(&mut req);
-        let (parts, body) = req.into_parts();
-        let request = Request::from_parts(parts, ());
+        if policy.follows_redirects() {
+            body_repr.try_clone_from(&body);
+        }
         ResponseFuture::Redirect {
             future: Either::Left(service.call(request.clone().map(|_| body))),
             pending_future: None,
