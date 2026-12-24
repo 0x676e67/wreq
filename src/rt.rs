@@ -32,6 +32,11 @@ pub mod compio;
 #[cfg(feature = "tokio-rt")]
 pub mod tokio;
 
+#[cfg(all(test, feature = "compio-rt", not(feature = "tokio-rt")))]
+pub(crate) use ::compio::test;
+#[cfg(all(test, feature = "tokio-rt"))]
+pub(crate) use ::tokio::test;
+
 /// A heap-allocated, type-erased future that is [`Send`] and resolves to `()`.
 ///
 /// This is the concrete future type passed to [`rt::Executor::execute`] by the

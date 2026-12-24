@@ -3,17 +3,17 @@ use support::server;
 use tokio::io::AsyncWriteExt;
 use wreq::Client;
 
-#[tokio::test]
+#[support::test]
 async fn zstd_response() {
     zstd_case(10_000, 4096).await;
 }
 
-#[tokio::test]
+#[support::test]
 async fn zstd_single_byte_chunks() {
     zstd_case(10, 1).await;
 }
 
-#[tokio::test]
+#[support::test]
 async fn test_zstd_empty_body() {
     let server = server::http(move |req| async move {
         assert_eq!(req.method(), "HEAD");
@@ -34,7 +34,7 @@ async fn test_zstd_empty_body() {
     assert_eq!(body, "");
 }
 
-#[tokio::test]
+#[support::test]
 async fn test_accept_header_is_not_changed_if_set() {
     let server = server::http(move |req| async move {
         assert_eq!(req.headers()["accept"], "application/json");
@@ -59,7 +59,7 @@ async fn test_accept_header_is_not_changed_if_set() {
     assert_eq!(res.status(), wreq::StatusCode::OK);
 }
 
-#[tokio::test]
+#[support::test]
 async fn test_accept_encoding_header_is_not_changed_if_set() {
     let server = server::http(move |req| async move {
         assert_eq!(req.headers()["accept"], "*/*");
@@ -150,7 +150,7 @@ fn zstd_compress(input: &[u8]) -> Vec<u8> {
     zstd::encode_all(input, 3).unwrap()
 }
 
-#[tokio::test]
+#[support::test]
 async fn test_non_chunked_non_fragmented_response() {
     let server = server::low_level_with_response(|_raw_request, client_socket| {
         Box::new(async move {
@@ -180,7 +180,7 @@ async fn test_non_chunked_non_fragmented_response() {
     assert_eq!(res.text().await.expect("text"), RESPONSE_CONTENT);
 }
 
-#[tokio::test]
+#[support::test]
 async fn test_chunked_fragmented_response_1() {
     const DELAY_BETWEEN_RESPONSE_PARTS: tokio::time::Duration =
         tokio::time::Duration::from_millis(1000);
@@ -233,7 +233,7 @@ async fn test_chunked_fragmented_response_1() {
     assert!(start.elapsed() >= DELAY_BETWEEN_RESPONSE_PARTS - DELAY_MARGIN);
 }
 
-#[tokio::test]
+#[support::test]
 async fn test_chunked_fragmented_response_2() {
     const DELAY_BETWEEN_RESPONSE_PARTS: tokio::time::Duration =
         tokio::time::Duration::from_millis(1000);
@@ -287,7 +287,7 @@ async fn test_chunked_fragmented_response_2() {
     assert!(start.elapsed() >= DELAY_BETWEEN_RESPONSE_PARTS - DELAY_MARGIN);
 }
 
-#[tokio::test]
+#[support::test]
 async fn test_chunked_fragmented_response_with_extra_bytes() {
     const DELAY_BETWEEN_RESPONSE_PARTS: tokio::time::Duration =
         tokio::time::Duration::from_millis(1000);
@@ -342,7 +342,7 @@ async fn test_chunked_fragmented_response_with_extra_bytes() {
 }
 
 // Big response can have multiple ZSTD frames in it
-#[tokio::test]
+#[support::test]
 async fn test_non_chunked_non_fragmented_multiple_frames_response() {
     let server = server::low_level_with_response(|_raw_request, client_socket| {
         Box::new(async move {
@@ -381,7 +381,7 @@ async fn test_non_chunked_non_fragmented_multiple_frames_response() {
     assert_eq!(res.text().await.expect("text"), RESPONSE_CONTENT);
 }
 
-#[tokio::test]
+#[support::test]
 async fn test_chunked_fragmented_multiple_frames_in_one_chunk() {
     // Define constants for delay and timing margin
     const DELAY_BETWEEN_RESPONSE_PARTS: tokio::time::Duration =
@@ -450,7 +450,7 @@ async fn test_chunked_fragmented_multiple_frames_in_one_chunk() {
     assert!(start.elapsed() >= DELAY_BETWEEN_RESPONSE_PARTS - DELAY_MARGIN);
 }
 
-#[tokio::test]
+#[support::test]
 async fn test_connection_reuse_with_chunked_fragmented_multiple_frames_in_one_chunk() {
     // Define constants for delay and timing margin
     const DELAY_BETWEEN_RESPONSE_PARTS: tokio::time::Duration =
@@ -538,6 +538,9 @@ async fn test_connection_reuse_with_chunked_fragmented_multiple_frames_in_one_ch
             RESPONSE_CONTENT
         );
         assert!(start.elapsed() >= DELAY_BETWEEN_RESPONSE_PARTS - DELAY_MARGIN);
+        // FIXME: workaround for https://github.com/0x676e67/wreq/issues/1508 with compio-rt
+        #[cfg(all(feature = "compio-rt", not(feature = "tokio-rt")))]
+        support::yield_now().await;
     }
 
     drop(client);

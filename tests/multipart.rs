@@ -3,7 +3,7 @@ use http_body_util::BodyExt;
 use pretty_env_logger::env_logger;
 use support::server;
 
-#[tokio::test]
+#[support::test]
 async fn text_part() {
     let _ = env_logger::try_init();
 
@@ -51,7 +51,7 @@ async fn text_part() {
     assert_eq!(res.status(), wreq::StatusCode::OK);
 }
 
-#[tokio::test]
+#[support::test]
 async fn text_part_with_custom_boundary() {
     let _ = env_logger::try_init();
 
@@ -94,7 +94,7 @@ async fn text_part_with_custom_boundary() {
 }
 
 #[cfg(feature = "stream")]
-#[tokio::test]
+#[support::test]
 async fn stream_part() {
     use futures_util::{future, stream};
 

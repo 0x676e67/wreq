@@ -729,7 +729,7 @@ mod tests {
         );
     }
 
-    #[tokio::test]
+    #[crate::rt::test]
     async fn header_quoted_values() {
         let value = "a b\\\"\r\n\\";
         let mut form = Form::with_boundary("boundary")

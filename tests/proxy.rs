@@ -8,7 +8,7 @@ use wreq::Client;
 // serialize tests that read from / write to environment variables
 static HTTP_PROXY_ENV_MUTEX: LazyLock<Mutex<()>> = LazyLock::new(|| Mutex::new(()));
 
-#[tokio::test]
+#[support::test]
 async fn http_proxy() {
     let url = "http://hyper.rs.local/prox";
     let server = server::http(move |req| {
@@ -34,7 +34,7 @@ async fn http_proxy() {
     assert_eq!(res.status(), wreq::StatusCode::OK);
 }
 
-#[tokio::test]
+#[support::test]
 async fn http_proxy_basic_auth() {
     let url = "http://hyper.rs.local/prox";
     let server = server::http(move |req| {
@@ -68,7 +68,7 @@ async fn http_proxy_basic_auth() {
     assert_eq!(res.status(), wreq::StatusCode::OK);
 }
 
-#[tokio::test]
+#[support::test]
 async fn http_proxy_headers_on_explicit_connect() {
     let server = server::http(|req| async move {
         assert_eq!(req.method(), http::Method::CONNECT);
@@ -103,7 +103,7 @@ async fn http_proxy_headers_on_explicit_connect() {
     assert_eq!(res.status(), http::StatusCode::FORBIDDEN);
 }
 
-#[tokio::test]
+#[support::test]
 async fn http_proxy_basic_auth_parsed() {
     let url = "http://hyper.rs.local/prox";
     let server = server::http(move |req| {
@@ -142,7 +142,7 @@ async fn http_proxy_basic_auth_parsed() {
     assert_eq!(res.status(), wreq::StatusCode::OK);
 }
 
-#[tokio::test]
+#[support::test]
 async fn system_http_proxy_basic_auth_parsed() {
     let url = "http://hyper.rs.local/prox";
     let server = server::http(move |req| {
@@ -191,7 +191,7 @@ async fn system_http_proxy_basic_auth_parsed() {
     }
 }
 
-#[tokio::test]
+#[support::test]
 async fn test_no_proxy() {
     let server = server::http(move |req| {
         assert_eq!(req.method(), "GET");
@@ -217,7 +217,7 @@ async fn test_no_proxy() {
     assert_eq!(res.status(), wreq::StatusCode::OK);
 }
 
-#[tokio::test]
+#[support::test]
 async fn no_proxy_wildcard_skips_only_the_current_proxy() {
     let first = server::http(|_| async { http::Response::new("first".into()) });
     let second = server::http(|_| async { http::Response::new("second".into()) });
@@ -239,7 +239,7 @@ async fn no_proxy_wildcard_skips_only_the_current_proxy() {
     assert_eq!(res.text().await.unwrap(), "second");
 }
 
-#[tokio::test]
+#[support::test]
 async fn test_using_system_proxy() {
     let url = "http://not.a.real.sub.hyper.rs.local/prox";
     let server = server::http(move |req| {
@@ -274,7 +274,7 @@ async fn test_using_system_proxy() {
     }
 }
 
-#[tokio::test]
+#[support::test]
 async fn http_over_http() {
     let url = "http://hyper.rs.local/prox";
 
@@ -301,7 +301,7 @@ async fn http_over_http() {
     assert_eq!(res.status(), wreq::StatusCode::OK);
 }
 
-#[tokio::test]
+#[support::test]
 async fn http_proxy_custom_headers() {
     let url = "http://hyper.rs.local/prox";
     let server = server::http(move |req| {
@@ -343,7 +343,7 @@ async fn http_proxy_custom_headers() {
     assert_eq!(res.status(), wreq::StatusCode::OK);
 }
 
-#[tokio::test]
+#[support::test]
 async fn tunnel_detects_auth_required() {
     let url = "https://hyper.rs.local/prox";
 
@@ -380,33 +380,38 @@ async fn tunnel_detects_auth_required() {
 #[cfg(feature = "socks")]
 async fn loopback_proxy_error(
     proxy_prefix: &str,
-    handshake: impl AsyncFnOnce(tokio::net::TcpStream),
+    handshake: impl AsyncFnOnce(tokio::net::TcpStream) + Send + 'static,
 ) -> wreq::Error {
     use std::time::Duration;
 
-    use tokio::{net::TcpListener, time::timeout};
+    use tokio::{net::TcpListener, sync::oneshot};
 
-    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let proxy = format!("{proxy_prefix}{}", listener.local_addr().unwrap());
+    let (done_tx, done_rx) = oneshot::channel();
+    let addr = support::tokio_thread(move |addr_tx| async move {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        addr_tx.send(listener.local_addr().unwrap()).unwrap();
+        let (stream, _) = listener.accept().await.unwrap();
+        handshake(stream).await;
+        let _ = done_tx.send(());
+    });
+
+    let proxy = format!("{proxy_prefix}{addr}");
     let client = Client::builder()
         .proxy(wreq::Proxy::all(proxy).unwrap())
         .build()
         .unwrap();
-    let serve = async {
-        let (stream, _) = listener.accept().await.unwrap();
-        handshake(stream).await;
-    };
     let request = client.get("https://hyper.rs.local/prox").send();
-    let (response, ()) = timeout(Duration::from_secs(5), async {
-        tokio::join!(request, serve)
+    let (response, serve) = support::timeout(Duration::from_secs(5), async {
+        futures_util::future::join(request, done_rx).await
     })
     .await
     .expect("loopback proxy exchange timed out");
+    serve.unwrap();
     response.unwrap_err()
 }
 
 #[cfg(feature = "socks")]
-#[tokio::test]
+#[support::test]
 async fn socks5_preserves_rejected_credentials_error() {
     use std::error::Error;
 
@@ -438,7 +443,7 @@ async fn socks5_preserves_rejected_credentials_error() {
 }
 
 #[cfg(feature = "socks")]
-#[tokio::test]
+#[support::test]
 async fn socks5_handshake_reset_remains_a_proxy_connect_error() {
     use std::{error::Error, io, time::Duration};
 
@@ -448,7 +453,7 @@ async fn socks5_handshake_reset_remains_a_proxy_connect_error() {
     for (proxy_prefix, expected_greeting, expected_reset) in
         [("socks5h://", [5, 1, 0], false), ("http://", *b"CON", true)]
     {
-        let err = loopback_proxy_error(proxy_prefix, async |mut stream| {
+        let err = loopback_proxy_error(proxy_prefix, async move |mut stream| {
             let mut greeting = [0; 3];
             stream.read_exact(&mut greeting).await.unwrap();
             assert_eq!(greeting, expected_greeting);
@@ -473,7 +478,7 @@ async fn socks5_handshake_reset_remains_a_proxy_connect_error() {
     }
 }
 
-#[tokio::test]
+#[support::test]
 async fn tunnel_includes_proxy_auth() {
     let url = "https://hyper.rs.local/prox";
 
@@ -512,7 +517,7 @@ async fn tunnel_includes_proxy_auth() {
     );
 }
 
-#[tokio::test]
+#[support::test]
 async fn tunnel_includes_user_agent() {
     let url = "https://hyper.rs.local/prox";
 
@@ -552,7 +557,7 @@ async fn tunnel_includes_user_agent() {
     );
 }
 
-#[tokio::test]
+#[support::test]
 async fn tunnel_reports_proxy_status() {
     use std::error::Error as _;
 
@@ -598,7 +603,7 @@ async fn tunnel_reports_proxy_status() {
     );
 }
 
-#[tokio::test]
+#[support::test]
 async fn proxy_tunnel_connect_error() {
     struct Resolver;
 
@@ -653,7 +658,7 @@ async fn proxy_tunnel_connect_error() {
     }
 }
 
-#[tokio::test]
+#[support::test]
 async fn https_connect_proxy_keeps_hostname_verification() {
     #[path = "support/tls_cert.rs"]
     mod tls_cert;
@@ -664,6 +669,7 @@ async fn https_connect_proxy_keeps_hostname_verification() {
     use tokio::{
         io::{AsyncReadExt, AsyncWriteExt},
         net::TcpListener,
+        sync::oneshot,
     };
     use wreq::tls::trust::CertStore;
 
@@ -673,9 +679,10 @@ async fn https_connect_proxy_keeps_hostname_verification() {
     let store = CertStore::from_der_certs([der.as_slice()]).unwrap();
     let acceptor = tls_cert::acceptor(&cert, &key);
 
-    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let addr = listener.local_addr().unwrap();
-    let server = tokio::spawn(async move {
+    let (done_tx, done_rx) = oneshot::channel();
+    let addr = support::tokio_thread(move |addr_tx| async move {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        addr_tx.send(listener.local_addr().unwrap()).unwrap();
         for _ in 0..2 {
             let (tcp, _) = listener.accept().await.unwrap();
             let ssl = Ssl::new(acceptor.context()).unwrap();
@@ -688,6 +695,7 @@ async fn https_connect_proxy_keeps_hostname_verification() {
                     .await;
             }
         }
+        let _ = done_tx.send(());
     });
 
     let proxy = format!("https://{addr}");
@@ -726,5 +734,5 @@ async fn https_connect_proxy_keeps_hostname_verification() {
     );
     assert!(err.is_proxy_connect(), "{err:?}");
 
-    server.await.unwrap();
+    done_rx.await.unwrap();
 }

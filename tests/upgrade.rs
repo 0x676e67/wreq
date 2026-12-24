@@ -3,7 +3,7 @@ use support::server;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use wreq::Client;
 
-#[tokio::test]
+#[support::test]
 async fn http_upgrade() {
     let server = server::http(move |req| {
         assert_eq!(req.method(), "GET");
@@ -51,7 +51,7 @@ async fn http_upgrade() {
 }
 
 #[cfg(feature = "http2")]
-#[tokio::test]
+#[support::test]
 async fn http2_upgrade() {
     let server = server::http_with_config(
         move |req| {

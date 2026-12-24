@@ -5,10 +5,12 @@ use std::time::Duration;
 use futures_util::future::join_all;
 use pretty_env_logger::env_logger;
 use support::{layer::DelayLayer, server};
-use tower::{layer::util::Identity, limit::ConcurrencyLimitLayer, timeout::TimeoutLayer};
+#[cfg(feature = "tokio-rt")]
+use tower::timeout::TimeoutLayer;
+use tower::{layer::util::Identity, limit::ConcurrencyLimitLayer};
 use wreq::Client;
 
-#[tokio::test]
+#[support::test]
 async fn non_op_layer() {
     let _ = env_logger::try_init();
 
@@ -27,7 +29,7 @@ async fn non_op_layer() {
     assert!(res.is_ok());
 }
 
-#[tokio::test]
+#[support::test]
 async fn non_op_layer_with_timeout() {
     let _ = env_logger::try_init();
 
@@ -50,6 +52,7 @@ async fn non_op_layer_with_timeout() {
     assert!(err.is_connect() && err.is_timeout());
 }
 
+#[cfg(feature = "tokio-rt")]
 #[tokio::test]
 async fn with_connect_timeout_layer_never_returning() {
     let _ = env_logger::try_init();
@@ -72,6 +75,7 @@ async fn with_connect_timeout_layer_never_returning() {
     assert!(err.is_connect() && err.is_timeout());
 }
 
+#[cfg(feature = "tokio-rt")]
 #[tokio::test]
 async fn with_connect_timeout_layer_slow() {
     let _ = env_logger::try_init();
@@ -94,6 +98,7 @@ async fn with_connect_timeout_layer_slow() {
     assert!(err.is_connect() && err.is_timeout());
 }
 
+#[cfg(feature = "tokio-rt")]
 #[tokio::test]
 async fn multiple_timeout_layers_under_threshold() {
     let _ = env_logger::try_init();
@@ -117,6 +122,7 @@ async fn multiple_timeout_layers_under_threshold() {
     assert!(res.is_ok());
 }
 
+#[cfg(feature = "tokio-rt")]
 #[tokio::test]
 async fn multiple_timeout_layers_over_threshold() {
     let _ = env_logger::try_init();
@@ -142,7 +148,7 @@ async fn multiple_timeout_layers_over_threshold() {
     assert!(err.is_connect() && err.is_timeout());
 }
 
-#[tokio::test]
+#[support::test]
 async fn with_concurrency_limit_layer_timeout() {
     let _ = env_logger::try_init();
 
@@ -178,6 +184,7 @@ async fn with_concurrency_limit_layer_timeout() {
     assert!(timed_out, "at least one request should have timed out");
 }
 
+#[cfg(feature = "tokio-rt")]
 #[tokio::test]
 async fn with_concurrency_limit_layer_success() {
     let _ = env_logger::try_init();
@@ -217,7 +224,7 @@ async fn with_concurrency_limit_layer_success() {
     }
 }
 
-#[tokio::test]
+#[support::test]
 async fn no_generic_bounds_required_for_client_new() {
     let _ = env_logger::try_init();
 
