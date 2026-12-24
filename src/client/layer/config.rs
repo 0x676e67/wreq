@@ -104,7 +104,7 @@ pub(super) fn validate_scheme(uri: &Uri, https_only: bool) -> crate::Result<()> 
 
 impl<ReqBody, ResBody, S> Service<Request<ReqBody>> for ConfigService<S>
 where
-    S: Service<Request<ReqBody>, Response = Response<ResBody>>,
+    S: Service<Request<ReqBody>, Response = Response<ResBody>> + Clone,
     S::Error: From<Error>,
 {
     type Response = S::Response;
@@ -118,6 +118,9 @@ where
 
     fn call(&mut self, mut req: Request<ReqBody>) -> Self::Future {
         if let Err(err) = validate_scheme(req.uri(), self.config.https_only) {
+            std::hint::cold_path();
+            // Drop the ready service to release any permit reserved by poll_ready.
+            self.inner = self.inner.clone();
             return Either::Right(future::err(err.into()));
         }
 
