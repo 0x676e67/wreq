@@ -572,13 +572,15 @@ impl RequestBuilder {
         self
     }
 
-    /// Set HTTP version
+    /// Overrides the client's HTTP version for this request.
+    ///
+    /// Over HTTPS, HTTP/2 uses the configured ALPN list and falls back to HTTP/1.1 if
+    /// the server does not select `h2`. A client configured with
+    /// [`http2_only`](crate::ClientBuilder#method.http2_only) requires `h2` instead.
+    /// Over cleartext, HTTP/2 uses [prior knowledge](https://www.rfc-editor.org/rfc/rfc9113.html#section-3.3).
     pub fn version(mut self, version: Version) -> RequestBuilder {
         if let Ok(ref mut req) = self.request {
-            req.version_mut().replace(version);
-            req.config_mut::<RequestOptions>()
-                .get_or_insert_default()
-                .version = Some(version);
+            *req.version_mut() = Some(version);
         }
         self
     }

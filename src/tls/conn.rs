@@ -92,7 +92,6 @@ pub struct HttpsConnector<T> {
 
 /// A builder for creating a `TlsConnector`.
 pub struct TlsConnectorBuilder {
-    alpn_protocol: Option<AlpnProtocol>,
     max_version: Option<TlsVersion>,
     min_version: Option<TlsVersion>,
     tls_sni: bool,
@@ -141,7 +140,6 @@ impl TlsConnector {
     /// Creates a new [`TlsConnectorBuilder`] with the given configuration.
     pub fn builder() -> TlsConnectorBuilder {
         TlsConnectorBuilder {
-            alpn_protocol: None,
             min_version: None,
             max_version: None,
             identity: None,
@@ -265,13 +263,6 @@ impl TlsConnector {
 // ====== impl TlsConnectorBuilder =====
 
 impl TlsConnectorBuilder {
-    /// Sets the alpn protocol to be used.
-    #[inline]
-    pub fn alpn_protocol(mut self, protocol: Option<AlpnProtocol>) -> Self {
-        self.alpn_protocol = protocol;
-        self
-    }
-
     /// Sets the TLS keylog policy.
     #[inline]
     pub fn keylog(mut self, keylog: Option<KeyLog>) -> Self {
@@ -356,10 +347,6 @@ impl TlsConnectorBuilder {
         // Replace the default configuration with the provided one
         let max_tls_version = opts.max_tls_version.or(self.max_version);
         let min_tls_version = opts.min_tls_version.or(self.min_version);
-        let alpn_protocols = self
-            .alpn_protocol
-            .map(|proto| Cow::Owned(vec![proto]))
-            .or_else(|| opts.alpn_protocols.clone());
 
         // Create the SslConnector with the provided options
         let mut connector = SslConnector::bare_builder(SslMethod::tls())
@@ -484,7 +471,7 @@ impl TlsConnectorBuilder {
             verify: self.verify,
             verify_hostname: self.verify && self.verify_hostname,
             no_ticket: opts.psk_skip_session_ticket,
-            alpn_protocols,
+            alpn_protocols: opts.alpn_protocols.clone(),
             alps_protocols: opts.alps_protocols.clone(),
             alps_use_new_codepoint: opts.alps_use_new_codepoint,
             ech_grease: opts.ech_grease,

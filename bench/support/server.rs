@@ -4,7 +4,7 @@ use std::{convert::Infallible, io, net::SocketAddr, pin::Pin, sync::Arc, time::D
 
 use btls::{
     pkey::PKey,
-    ssl::{Ssl, SslAcceptor, SslMethod},
+    ssl::{AlpnError, Ssl, SslAcceptor, SslMethod, select_next_proto},
     x509::X509,
 };
 use bytes::Bytes;
@@ -22,7 +22,7 @@ use tokio::{
 };
 use tokio_btls::SslStream;
 
-use super::{BoxError, ThreadMode, Tls, runtime::tokio_runtime};
+use super::{BenchTarget, BoxError, HttpVersion, ThreadMode, Tls, runtime::tokio_runtime};
 
 /// Owns the listener and protocol configuration for one benchmark group.
 ///
@@ -39,8 +39,8 @@ impl Server {
     /// Binds a loopback echo server with the selected transport.
     ///
     /// Returns an error if TLS setup or listener configuration fails.
-    fn new(tls: Tls) -> Result<Self, BoxError> {
-        let tls_acceptor = match tls {
+    fn new(target: BenchTarget) -> Result<Self, BoxError> {
+        let tls_acceptor = match target.tls {
             Tls::Enabled => {
                 let mut builder = SslAcceptor::mozilla_intermediate_v5(SslMethod::tls())?;
 
@@ -51,6 +51,13 @@ impl Server {
                 builder.set_certificate(&cert)?;
                 builder.set_private_key(&key)?;
                 builder.check_private_key()?;
+                let protocol = match target.http_version {
+                    HttpVersion::Http1 => b"\x08http/1.1".as_slice(),
+                    HttpVersion::Http2 => b"\x02h2".as_slice(),
+                };
+                builder.set_alpn_select_callback(move |_, offered| {
+                    select_next_proto(protocol, offered).ok_or(AlpnError::ALERT_FATAL)
+                });
 
                 Some(Arc::new(builder.build()))
             }
@@ -144,11 +151,11 @@ impl Handle {
 ///
 /// Teardown still runs when the callback fails. Setup, callback, and shutdown
 /// failures are propagated, with the callback result taking precedence.
-pub(super) fn with_server<F>(tls: Tls, f: F) -> Result<(), BoxError>
+pub(super) fn with_server<F>(target: BenchTarget, f: F) -> Result<(), BoxError>
 where
     F: FnOnce(SocketAddr) -> Result<(), BoxError>,
 {
-    let server = Server::new(tls)?;
+    let server = Server::new(target)?;
     let addr = server.local_addr()?;
 
     let (shutdown_tx, shutdown_rx) = oneshot::channel();

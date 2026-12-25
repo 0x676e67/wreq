@@ -38,7 +38,7 @@ pub fn bench(
 
     for &concurrent_limit in CONCURRENT_CASES {
         for &body in BODY_CASES {
-            with_server(target.tls, |addr| {
+            with_server(target, |addr| {
                 let mut group = criterion.benchmark_group(format!(
                     "{cpu_model}/{OS}_{ARCH}/{}/{}/{}/{concurrent_limit}/{}KB",
                     target.thread_mode,

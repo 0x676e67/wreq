@@ -47,10 +47,15 @@ pub fn self_signed(dns_name: &str, ip: IpAddr) -> (X509, PKey<Private>) {
 
 /// Builds a TLS acceptor for a test certificate and its key.
 pub fn acceptor(cert: &X509, key: &PKey<Private>) -> btls::ssl::SslAcceptor {
+    acceptor_builder(cert, key).build()
+}
+
+/// Lets a test configure protocol negotiation before accepting connections.
+pub fn acceptor_builder(cert: &X509, key: &PKey<Private>) -> btls::ssl::SslAcceptorBuilder {
     use btls::ssl::{SslAcceptor, SslMethod};
 
     let mut acceptor = SslAcceptor::mozilla_intermediate_v5(SslMethod::tls()).unwrap();
     acceptor.set_certificate(cert).unwrap();
     acceptor.set_private_key(key).unwrap();
-    acceptor.build()
+    acceptor
 }

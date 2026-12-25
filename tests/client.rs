@@ -1,4 +1,7 @@
 mod support;
+#[cfg(feature = "http2")]
+#[path = "support/tls_cert.rs"]
+mod tls_cert;
 
 #[cfg(feature = "json")]
 use std::collections::HashMap;
@@ -885,40 +888,187 @@ async fn http2_only() {
 }
 
 #[cfg(feature = "http2")]
+async fn accept_tls(
+    listener: &tokio::net::TcpListener,
+    acceptor: &btls::ssl::SslAcceptor,
+) -> tokio_btls::SslStream<tokio::net::TcpStream> {
+    let (socket, _) = listener.accept().await.unwrap();
+    let ssl = btls::ssl::Ssl::new(acceptor.context()).unwrap();
+    let mut stream = tokio_btls::SslStream::new(ssl, socket).unwrap();
+    std::pin::Pin::new(&mut stream).accept().await.unwrap();
+    stream
+}
+
+#[cfg(feature = "http2")]
+async fn serve_tls(stream: tokio_btls::SslStream<tokio::net::TcpStream>, id: &'static str) {
+    use std::convert::Infallible;
+
+    use hyper_util::{
+        rt::{TokioExecutor, TokioIo},
+        server::conn::auto::Builder,
+    };
+
+    // Select the server protocol from ALPN so request sniffing cannot hide a mismatch.
+    let builder = Builder::new(TokioExecutor::new());
+    let builder = match stream.ssl().selected_alpn_protocol() {
+        Some(b"h2") => builder.http2_only(),
+        _ => builder.http1_only(),
+    };
+    let service = hyper::service::service_fn(move |_| async move {
+        Ok::<_, Infallible>(http::Response::new(Full::new(Bytes::from(id))))
+    });
+    builder
+        .serve_connection(TokioIo::new(stream), service)
+        .await
+        .unwrap();
+}
+
+#[cfg(feature = "http2")]
 #[tokio::test]
 async fn connection_pool_cache() {
-    let client = Client::default();
-    let url = "https://hyper.rs";
+    use std::time::Duration;
 
-    let resp = client
-        .get(url)
-        .version(http::Version::HTTP_2)
-        .send()
+    use btls::ssl::{AlpnError, select_next_proto};
+    use wreq::tls::{AlpnProtocol, TlsOptions};
+
+    let (cert, key) = tls_cert::self_signed("localhost", [127, 0, 0, 1].into());
+    let h1 = Version::HTTP_11;
+    let h2 = Version::HTTP_2;
+    let only_h1 = b"\x08http/1.1".as_slice();
+    let both = b"\x02h2\x08http/1.1".as_slice();
+    let tls = TlsOptions::builder()
+        .alpn_protocols([AlpnProtocol::HTTP1])
+        .build();
+    for (protocols, builder, expected, default_id) in [
+        (b"".as_slice(), Client::builder(), h1, "first"),
+        (only_h1, Client::builder(), h1, "first"),
+        (both, Client::builder(), h2, "first"),
+        (both, Client::builder().tls_options(tls), h1, "first"),
+        (both, Client::builder().http1_only(), h2, "second"),
+        (both, Client::builder().http2_only(), h2, "first"),
+    ] {
+        let mut acceptor = tls_cert::acceptor_builder(&cert, &key);
+        if !protocols.is_empty() {
+            acceptor.set_alpn_select_callback(move |_, offered| {
+                select_next_proto(protocols, offered).ok_or(AlpnError::ALERT_FATAL)
+            });
+        }
+        let acceptor = acceptor.build();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("https://{}/", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move {
+            let mut connections = tokio::task::JoinSet::new();
+            for id in ["first", "second"] {
+                let stream = accept_tls(&listener, &acceptor).await;
+                connections.spawn(serve_tls(stream, id));
+            }
+            drop(listener);
+            while let Some(result) = connections.join_next().await {
+                result.unwrap();
+            }
+        });
+        let client = builder
+            .no_proxy()
+            .tls_verify(false)
+            .timeout(Duration::from_secs(5))
+            .build()
+            .unwrap();
+        for (version, wire, id) in [
+            (h2, expected, "first"),
+            (h1, h1, "second"),
+            (h2, expected, "first"),
+        ] {
+            let response = client.get(&url).version(version).send().await.unwrap();
+            assert_eq!(response.version(), wire);
+            assert_eq!(response.bytes().await.unwrap(), id);
+        }
+        let response = client.get(&url).send().await.unwrap();
+        assert_eq!(response.bytes().await.unwrap(), default_id);
+        drop(client);
+        tokio::time::timeout(Duration::from_secs(5), server)
+            .await
+            .unwrap()
+            .unwrap();
+    }
+}
+
+#[cfg(feature = "http2")]
+#[tokio::test]
+async fn https_forward_proxy_keeps_http1_without_alpn() {
+    use std::time::Duration;
+
+    use btls::ssl::AlpnError;
+
+    let (cert, key) = tls_cert::self_signed("localhost", [127, 0, 0, 1].into());
+    let mut acceptor = tls_cert::acceptor_builder(&cert, &key);
+    acceptor.set_alpn_select_callback(|_, _| Err(AlpnError::ALERT_FATAL));
+    let acceptor = acceptor.build();
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let proxy = format!("https://{}", listener.local_addr().unwrap());
+    let server = async {
+        let stream = accept_tls(&listener, &acceptor).await;
+        serve_tls(stream, "proxy").await;
+    };
+    let request = async {
+        let client = Client::builder()
+            .no_proxy()
+            .tls_verify(false)
+            .http1_only()
+            .proxy(wreq::Proxy::all(proxy).unwrap())
+            .build()
+            .unwrap();
+        let response = client.get("http://example.test/").send().await.unwrap();
+        assert_eq!(response.version(), Version::HTTP_11);
+        assert_eq!(response.bytes().await.unwrap(), "proxy");
+    };
+    tokio::time::timeout(Duration::from_secs(5), async {
+        tokio::join!(server, request)
+    })
+    .await
+    .unwrap();
+}
+
+#[cfg(feature = "http2")]
+#[tokio::test]
+async fn http2_only_requires_h2_alpn() {
+    use std::time::Duration;
+
+    use tokio::io::AsyncReadExt;
+
+    let (cert, key) = tls_cert::self_signed("localhost", [127, 0, 0, 1].into());
+    let acceptor = tls_cert::acceptor(&cert, &key);
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("https://{}/", listener.local_addr().unwrap());
+    let builder = || Client::builder().no_proxy().tls_verify(false).http2_only();
+    let client = builder().build().unwrap();
+    let proxied = builder()
+        .proxy(wreq::Proxy::all(&url).unwrap())
+        .build()
+        .unwrap();
+    for (request, proxy) in [
+        (client.get(&url), false),
+        (client.get(&url).version(Version::HTTP_2), false),
+        (proxied.get("http://example.test/"), true),
+    ] {
+        let server = async {
+            let mut stream = accept_tls(&listener, &acceptor).await;
+            // A failed negotiation must send neither an HTTP/2 preface nor an HTTP/1 request.
+            assert_eq!(stream.read(&mut [0]).await.unwrap(), 0);
+        };
+        let (_, result) = tokio::time::timeout(Duration::from_secs(5), async {
+            tokio::join!(server, request.send())
+        })
         .await
         .unwrap();
-
-    assert_eq!(resp.status(), wreq::StatusCode::OK);
-    assert_eq!(resp.version(), http::Version::HTTP_2);
-
-    let resp = client
-        .get(url)
-        .version(http::Version::HTTP_11)
-        .send()
-        .await
-        .unwrap();
-
-    assert_eq!(resp.status(), wreq::StatusCode::OK);
-    assert_eq!(resp.version(), http::Version::HTTP_11);
-
-    let resp = client
-        .get(url)
-        .version(http::Version::HTTP_2)
-        .send()
-        .await
-        .unwrap();
-
-    assert_eq!(resp.status(), wreq::StatusCode::OK);
-    assert_eq!(resp.version(), http::Version::HTTP_2);
+        let err = result.unwrap_err();
+        assert_eq!(err.is_connect(), !proxy, "{err:?}");
+        assert_eq!(err.is_proxy_connect(), proxy, "{err:?}");
+        assert!(
+            support::error::inspect(err)
+                .iter()
+                .any(|msg| msg.contains("h2 ALPN"))
+        );
+    }
 }
 
 #[tokio::test]

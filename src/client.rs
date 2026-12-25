@@ -56,7 +56,7 @@ use crate::dns::hickory::HickoryDnsResolver;
 #[cfg(feature = "http2")]
 use crate::http2::Http2Options;
 use crate::{
-    IntoUri, Method, Proxy,
+    IntoUri, Method, Proxy, Version,
     conn::{
         BoxedConnectorLayer, BoxedTransportConnector, Conn, Unnameable,
         connector::{Connector, ConnectorBuilder},
@@ -72,7 +72,7 @@ use crate::{
     retry,
     rt::{Executor, Timer},
     tls::{
-        AlpnProtocol, TlsOptions, TlsVersion,
+        TlsOptions, TlsVersion,
         keylog::KeyLog,
         session::{IntoTlsSessionCache, TlsSessionCache},
         trust::{CertStore, Identity},
@@ -156,15 +156,6 @@ pub struct ClientBuilder {
     config: Config,
 }
 
-/// The HTTP version preference for the client.
-#[repr(u8)]
-enum HttpVersionPref {
-    Http1,
-    #[cfg(feature = "http2")]
-    Http2,
-    All,
-}
-
 struct Config {
     error: Option<Error>,
     headers: HeaderMap,
@@ -205,7 +196,7 @@ struct Config {
     hickory_dns: bool,
     dns_overrides: HashMap<Cow<'static, str>, Vec<SocketAddr>>,
     dns_resolver: Option<Arc<dyn Resolve>>,
-    http_version_pref: HttpVersionPref,
+    http_version: Option<Version>,
     https_only: bool,
     layers: Vec<BoxedClientServiceLayer>,
     connector_layers: Vec<BoxedConnectorLayer>,
@@ -293,7 +284,7 @@ impl Client {
                 cookie_store: None,
                 dns_overrides: HashMap::new(),
                 dns_resolver: None,
-                http_version_pref: HttpVersionPref::All,
+                http_version: (!cfg!(feature = "http2")).then_some(Version::HTTP_11),
                 https_only: false,
                 http1_options: None,
                 #[cfg(feature = "http2")]
@@ -500,22 +491,15 @@ impl ClientBuilder {
                 .tcp_nodelay(config.tcp_nodelay)
                 .verbose(config.connection_verbose)
                 .with_tls(|tls| {
-                    tls.alpn_protocol(match config.http_version_pref {
-                        HttpVersionPref::All if cfg!(feature = "http2") => None,
-                        #[cfg(feature = "http2")]
-                        HttpVersionPref::Http2 => Some(AlpnProtocol::HTTP2),
-                        // Without HTTP/2 support, never let the server negotiate `h2`.
-                        _ => Some(AlpnProtocol::HTTP1),
-                    })
-                    .keylog(config.tls_keylog)
-                    .cert_store(config.tls_cert_store)
-                    .identity(config.tls_identity)
-                    .max_version(config.tls_max_version)
-                    .min_version(config.tls_min_version)
-                    .tls_sni(config.tls_sni)
-                    .verify(config.tls_verify)
-                    .verify_hostname(config.tls_verify_hostname)
-                    .session_store(config.tls_session_cache)
+                    tls.keylog(config.tls_keylog)
+                        .cert_store(config.tls_cert_store)
+                        .identity(config.tls_identity)
+                        .max_version(config.tls_max_version)
+                        .min_version(config.tls_min_version)
+                        .tls_sni(config.tls_sni)
+                        .verify(config.tls_verify)
+                        .verify_hostname(config.tls_verify_hostname)
+                        .session_store(config.tls_session_cache)
                 })
                 .with_http(|http| {
                     http.enforce_http(false);
@@ -557,7 +541,8 @@ impl ClientBuilder {
                 .build(config.tls_options, config.connector_layers)?;
 
             #[allow(unused_mut)]
-            let mut builder = HttpClient::builder(config.executor);
+            let mut builder =
+                HttpClient::builder(config.executor).http_version(config.http_version);
 
             #[cfg(feature = "cookies")]
             {
@@ -568,7 +553,6 @@ impl ClientBuilder {
             {
                 builder = builder
                     .http2_options(config.http2_options)
-                    .http2_only(matches!(config.http_version_pref, HttpVersionPref::Http2))
                     .http2_timer(config.timer.clone());
             }
 
@@ -1082,19 +1066,21 @@ impl ClientBuilder {
         self
     }
 
-    /// Only use HTTP/1.
+    /// Use HTTP/1 unless a request overrides the version.
     #[inline]
     pub fn http1_only(mut self) -> ClientBuilder {
-        self.config.http_version_pref = HttpVersionPref::Http1;
+        self.config.http_version = Some(Version::HTTP_11);
         self
     }
 
-    /// Only use HTTP/2.
+    /// Require HTTP/2 unless a request explicitly selects HTTP/1.
+    /// HTTPS connections fail before sending the request if TLS does not negotiate `h2`.
+    /// Cleartext connections use HTTP/2 prior knowledge.
     #[inline]
     #[cfg(feature = "http2")]
     #[cfg_attr(docsrs, doc(cfg(feature = "http2")))]
     pub fn http2_only(mut self) -> ClientBuilder {
-        self.config.http_version_pref = HttpVersionPref::Http2;
+        self.config.http_version = Some(Version::HTTP_2);
         self
     }
 

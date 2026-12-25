@@ -112,13 +112,16 @@ impl ConnectionDescriptor {
         &self.uri
     }
 
-    /// Returns a mutable reference to the [`Uri`].
+    /// Targets a forward proxy without changing the origin's pool key.
+    /// Only HTTP/2 requires an ALPN override on the proxy hop.
     #[inline]
-    pub(crate) fn uri_mut(&mut self) -> &mut Uri {
-        &mut self.uri
+    pub(crate) fn set_proxy_uri(&mut self, uri: Uri) {
+        self.uri = uri;
+        self.version = self.version.filter(|version| *version == Version::HTTP_2);
     }
 
-    /// Return the negotiated HTTP version, if any.
+    /// Returns the required HTTP version, or `None` to negotiate it.
+    #[inline]
     pub(crate) fn version(&self) -> Option<Version> {
         self.version
     }

@@ -319,7 +319,7 @@ impl TransportConnector {
 
         let mut connector = self.build_https_connector(is_https, &descriptor)?;
 
-        // When using a proxy for HTTPS targets, disable ALPN to avoid protocol negotiation issues
+        // A forward proxy must not inherit the origin's ALPN list.
         if proxy.is_some() && is_https {
             connector.no_alpn();
         }
@@ -435,7 +435,7 @@ impl TransportConnector {
                     return self.tunnel_conn_from_stream(io);
                 }
 
-                *descriptor.uri_mut() = proxy_uri;
+                descriptor.set_proxy_uri(proxy_uri);
                 self.connect_auto_proxy(descriptor, proxy)
                     .await
                     .map_err(ProxyConnect)

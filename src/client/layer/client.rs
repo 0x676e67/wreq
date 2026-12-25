@@ -21,8 +21,6 @@ use http::{
     uri::{Authority, PathAndQuery, Scheme},
 };
 use http_body::Body;
-#[cfg(feature = "http2")]
-use netty::http2::Http2Options;
 use netty::{
     body::Incoming,
     conn::{self, TrySendError as ConnTrySendError},
@@ -38,6 +36,8 @@ use {
     crate::cookie::{CookieStore, Cookies},
     http::header::COOKIE,
 };
+#[cfg(feature = "http2")]
+use {crate::ext::UriExt, netty::http2::Http2Options};
 
 use self::lazy::{Started as Lazy, lazy};
 use crate::{
@@ -83,7 +83,7 @@ struct Builders {
 struct Config {
     retry_canceled_requests: bool,
     set_host: bool,
-    ver: Ver,
+    http_version: Option<Version>,
 }
 
 #[derive(Debug)]
@@ -202,11 +202,24 @@ where
                 socket_bind_options,
             } = RequestConfig::<RequestOptions>::remove(req.extensions_mut()).unwrap_or_default();
 
-            #[cfg(not(feature = "http2"))]
-            if version == Some(Version::HTTP_2) {
-                warn!("Request requires HTTP/2, but the `http2` feature is disabled");
-                return Box::pin(future::err(e!(UserUnsupportedVersion).into()));
-            }
+            // Resolve the protocol before choosing the pool key and the TLS offer.
+            let client_version = self.inner.config.http_version;
+            let version = match version {
+                #[cfg(not(feature = "http2"))]
+                Some(Version::HTTP_2) => {
+                    warn!("Request requires HTTP/2, but the `http2` feature is disabled");
+                    return Box::pin(future::err(e!(UserUnsupportedVersion).into()));
+                }
+                #[cfg(feature = "http2")]
+                Some(Version::HTTP_2)
+                    if uri.is_https() && client_version != Some(Version::HTTP_2) =>
+                {
+                    // Keep the HTTP/1.1 wire version for fallback. The H2 sender replaces it.
+                    *req.version_mut() = Version::HTTP_11;
+                    None
+                }
+                _ => version.or(client_version),
+            };
 
             if let Some(opts) = http1_options {
                 let mut own = builders.unwrap_or_else(|| self.inner.builders.clone());
@@ -474,8 +487,8 @@ where
         //   available first), the started connection future is spawned into the runtime to
         //   complete, and then be inserted into the pool as an idle connection.
         let checkout = self.pool.checkout(descriptor.id());
+        let is_ver_h2 = descriptor.version() == Some(Version::HTTP_2);
         let connect = self.connect_to(descriptor, builders);
-        let is_ver_h2 = self.config.ver == Ver::Http2;
 
         // The order of the `select` is depended on below...
 
@@ -560,7 +573,7 @@ where
         } = builders.unwrap_or(&self.builders).clone();
         let ver = match descriptor.version() {
             Some(Version::HTTP_2) => Ver::Http2,
-            _ => self.config.ver,
+            _ => Ver::Auto,
         };
         #[cfg(feature = "http2")]
         let is_ver_h2 = ver == Ver::Http2;
@@ -878,7 +891,7 @@ impl Builder {
             config: Config {
                 retry_canceled_requests: true,
                 set_host: true,
-                ver: Ver::Auto,
+                http_version: None,
             },
             exec: exec.clone(),
             h1_builder: conn::http1::Builder::default(),
@@ -928,20 +941,10 @@ impl Builder {
         self
     }
 
-    /// Set whether the connection **must** use HTTP/2.
-    ///
-    /// The destination must either allow HTTP2 Prior Knowledge, or the
-    /// `Connect` should be configured to do use ALPN to upgrade to `h2`
-    /// as part of the connection process. This will not make the `HttpClient`
-    /// utilize ALPN by itself.
-    ///
-    /// Note that setting this to true prevents HTTP/1 from being allowed.
-    ///
-    /// Default is false.
+    /// Set the client's default protocol. `None` allows TLS to negotiate it.
     #[inline]
-    #[cfg(feature = "http2")]
-    pub fn http2_only(mut self, val: bool) -> Self {
-        self.config.ver = if val { Ver::Http2 } else { Ver::Auto };
+    pub fn http_version(mut self, version: Option<Version>) -> Self {
+        self.config.http_version = version;
         self
     }
 

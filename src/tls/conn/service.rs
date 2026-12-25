@@ -5,7 +5,7 @@ use std::{
     task::{Context, Poll},
 };
 
-use http::{Uri, uri::Scheme};
+use http::{Uri, Version, uri::Scheme};
 use tokio::io::{AsyncRead, AsyncWrite};
 use tokio_btls::SslStream;
 use tower::{BoxError, Service};
@@ -14,16 +14,28 @@ use super::{EstablishedConn, HttpsConnector, MaybeHttpsStream};
 use crate::{
     conn::{Connection, descriptor::ConnectionDescriptor},
     ext::UriExt,
+    tls::AlpnProtocol,
 };
 
 type BoxFuture<T, E> = Pin<Box<dyn Future<Output = Result<T, E>> + Send>>;
 
-async fn perform_handshake<T>(ssl: btls::ssl::Ssl, conn: T) -> Result<MaybeHttpsStream<T>, BoxError>
+async fn perform_handshake<T>(
+    ssl: btls::ssl::Ssl,
+    conn: T,
+    version: Option<Version>,
+) -> Result<MaybeHttpsStream<T>, BoxError>
 where
     T: AsyncRead + AsyncWrite + Unpin,
 {
     let mut stream = SslStream::new(ssl, conn)?;
     Pin::new(&mut stream).connect().await?;
+    // HTTP/2 prior knowledge applies only to cleartext, even when TLS ends at a proxy.
+    // https://www.rfc-editor.org/rfc/rfc9113.html#section-3.3
+    if version == Some(Version::HTTP_2)
+        && stream.ssl().selected_alpn_protocol() != Some(AlpnProtocol::HTTP2.0)
+    {
+        return Err("HTTP/2 over TLS requires h2 ALPN".into());
+    }
     Ok(MaybeHttpsStream::Https(stream))
 }
 
@@ -56,7 +68,7 @@ where
             }
 
             let ssl = tls.setup_ssl(uri)?;
-            perform_handshake(ssl, conn).await
+            perform_handshake(ssl, conn, None).await
         };
 
         Box::pin(f)
@@ -92,8 +104,9 @@ where
                 return Ok(MaybeHttpsStream::Http(conn));
             }
 
+            let version = descriptor.version();
             let ssl = tls.setup_ssl2(descriptor)?;
-            perform_handshake(ssl, conn).await
+            perform_handshake(ssl, conn, version).await
         };
 
         Box::pin(f)
@@ -125,8 +138,9 @@ where
                 return Ok(MaybeHttpsStream::Http(conn.io));
             }
 
+            let version = conn.descriptor.version();
             let ssl = tls.setup_ssl2(conn.descriptor)?;
-            perform_handshake(ssl, conn.io).await
+            perform_handshake(ssl, conn.io, version).await
         };
 
         Box::pin(fut)
