@@ -1,5 +1,49 @@
 use super::matcher::Builder;
 
+#[derive(Default)]
+struct WinProxyParser<'a> {
+    http: Option<&'a str>,
+    https: Option<&'a str>,
+    all: Option<&'a str>,
+    socks: Option<&'a str>,
+}
+
+impl<'a> WinProxyParser<'a> {
+    fn parse(proxy_server_setting: &'a str) -> Self {
+        let mut parsed = Self::default();
+        let proxy_server_setting = proxy_server_setting.trim();
+
+        // A standalone URI may contain ';' or '=' in its credentials or query.
+        if let Some((scheme, _)) = proxy_server_setting.split_once("://")
+            && !scheme.contains([';', '='])
+        {
+            parsed.all = Some(proxy_server_setting);
+            return parsed;
+        }
+
+        for proxy in proxy_server_setting
+            .split(';')
+            .map(str::trim)
+            .filter(|p| !p.is_empty())
+        {
+            let Some((scheme, authority)) = proxy.split_once('=') else {
+                parsed.all = Some(proxy);
+                continue;
+            };
+
+            // The key selects the destination. The matcher parses the proxy URI.
+            match scheme {
+                "http" => parsed.http = Some(authority),
+                "https" => parsed.https = Some(authority),
+                "socks" => parsed.socks = Some(authority),
+                _ => (),
+            }
+        }
+
+        parsed
+    }
+}
+
 fn ipv4_wildcard_to_cidr(value: &str) -> Option<String> {
     let parts = value.split('.').collect::<Vec<_>>();
     let wildcard = parts.iter().position(|part| *part == "*")?;
@@ -50,43 +94,23 @@ fn set_proxy(slot: &mut String, proxy: &str) {
 }
 
 fn apply_proxy_server(builder: &mut Builder, value: &str) {
-    let separator = |c: char| c == ';' || c.is_ascii_whitespace();
-    let value = value.trim_matches(separator);
-
-    // Read protocol assignments from the right so the last one wins without
-    // overwriting environment variables or splitting credentials at ';'.
-    let mut end = value.len();
-    for (index, _) in value.rmatch_indices('=') {
-        let prefix = value[..index].trim_end();
-        let key = prefix.rsplit(separator).next().unwrap_or_default();
-        if key.contains('=') {
-            continue;
-        }
-        let proxy = value[index + 1..end].trim_matches(separator);
-
-        if key.eq_ignore_ascii_case("http") {
-            set_proxy(&mut builder.http, proxy);
-        } else if key.eq_ignore_ascii_case("https") {
-            set_proxy(&mut builder.https, proxy);
-        } else if key.eq_ignore_ascii_case("socks") {
-            if cfg!(feature = "socks") && builder.all.is_empty() && !proxy.is_empty() {
-                // WinINet defaults to SOCKS4 for an unqualified address.
-                builder.all = if proxy.contains("://") {
-                    proxy.to_owned()
-                } else {
-                    format!("socks4://{proxy}")
-                };
-            }
-        } else if proxy.contains('@') {
-            // An '=' in the userinfo belongs to the address.
-            continue;
-        }
-        end = prefix.len() - key.len();
+    let parsed = WinProxyParser::parse(value);
+    if let Some(proxy) = parsed.http.or(parsed.all) {
+        set_proxy(&mut builder.http, proxy);
     }
-
-    if end == value.len() {
-        set_proxy(&mut builder.http, value);
-        set_proxy(&mut builder.https, value);
+    if let Some(proxy) = parsed.https.or(parsed.all) {
+        set_proxy(&mut builder.https, proxy);
+    }
+    if cfg!(feature = "socks")
+        && builder.all.is_empty()
+        && let Some(proxy) = parsed.socks.filter(|s| !s.is_empty())
+    {
+        // WinINet defaults to SOCKS4 for an unqualified address.
+        builder.all = if proxy.contains("://") {
+            proxy.to_owned()
+        } else {
+            format!("socks4://{proxy}")
+        };
     }
 }
 
@@ -120,12 +144,15 @@ mod tests {
     #[test]
     fn proxy_server() {
         let mut builder = Builder::default();
-        apply_proxy_server(&mut builder, "http=web:80;https=secure:443;ftp=unused:21");
+        apply_proxy_server(
+            &mut builder,
+            "http=web:80; https=secure:443;ftp=u:p@unused:21;",
+        );
         assert_eq!(builder.http, "web:80");
         assert_eq!(builder.https, "secure:443");
 
         let mut builder = Builder::default().http("env:80").all("fallback:80");
-        let proxy = "https://user:p;ss=word@proxy:8443";
+        let proxy = "https://user:p;ss@proxy:8443/?mode=local";
         apply_proxy_server(&mut builder, proxy);
         assert_eq!(builder.http, "env:80");
         assert_eq!(builder.https, proxy);
@@ -135,7 +162,7 @@ mod tests {
     #[test]
     fn socks_proxies() {
         let mut builder = Builder::default();
-        apply_proxy_server(&mut builder, "http=socks5h://web:1080 socks=local:1080");
+        apply_proxy_server(&mut builder, "http=socks5h://web:1080;socks=local:1080");
         if cfg!(feature = "socks") {
             assert_eq!(builder.http, "socks5h://web:1080");
             assert_eq!(builder.all, "socks4://local:1080");
