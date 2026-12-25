@@ -13,12 +13,17 @@ impl<'a> WinProxyParser<'a> {
         let mut parsed = Self::default();
         let proxy_server_setting = proxy_server_setting.trim();
 
-        // A standalone URI may contain ';' or '=' in its credentials or query.
-        if let Some((scheme, _)) = proxy_server_setting.split_once("://")
-            && !scheme.contains([';', '='])
+        // Keep list delimiters in a standalone URI or user:password@host.
+        if let Some((prefix, rest)) = proxy_server_setting.split_once(':')
+            && !prefix.contains([';', '='])
         {
-            parsed.all = Some(proxy_server_setting);
-            return parsed;
+            let has_credentials = rest.split_once('@').is_some_and(|(password, host)| {
+                !host.contains(';') && password.split(';').skip(1).all(|part| !part.contains('='))
+            });
+            if rest.starts_with("//") || has_credentials {
+                parsed.all = Some(proxy_server_setting);
+                return parsed;
+            }
         }
 
         for proxy in proxy_server_setting
@@ -151,12 +156,17 @@ mod tests {
         assert_eq!(builder.http, "web:80");
         assert_eq!(builder.https, "secure:443");
 
-        let mut builder = Builder::default().http("env:80").all("fallback:80");
-        let proxy = "https://user:p;ss@proxy:8443/?mode=local";
-        apply_proxy_server(&mut builder, proxy);
-        assert_eq!(builder.http, "env:80");
-        assert_eq!(builder.https, proxy);
-        assert_eq!(builder.all, "fallback:80");
+        for proxy in [
+            "https://user:p;ss@proxy:8443/?mode=local",
+            "user:p=ss@proxy:3128",
+            "user:p;ss@proxy:3128",
+        ] {
+            let mut builder = Builder::default().http("env:80").all("fallback:80");
+            apply_proxy_server(&mut builder, proxy);
+            assert_eq!(builder.http, "env:80");
+            assert_eq!(builder.https, proxy);
+            assert_eq!(builder.all, "fallback:80");
+        }
     }
 
     #[test]
