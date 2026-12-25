@@ -98,6 +98,10 @@ pub(super) fn builder<L>(layers: Layers<L>) -> Builder<L, Identity, Identity> {
 /// [`ClientBuilder::layer`](crate::ClientBuilder::layer) wraps the earlier ones.
 /// Responses pass back through the layers in reverse request order.
 ///
+/// With automatic decompression enabled, the client checks for `Range` before
+/// [`Content`](Self::Content) and [`Exchange`](Self::Exchange) run. If you add `Range`
+/// in either stage, set `Accept-Encoding: identity` to avoid a partial compressed stream.
+///
 /// A layer that returns a response directly can set its URI with
 /// [`ResponseBuilderExt::uri`](crate::ResponseBuilderExt::uri). Otherwise the response
 /// uses the URI passed to that layer.
