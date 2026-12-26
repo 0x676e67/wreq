@@ -81,6 +81,9 @@ struct PoolInner<T, K: Eq + Hash> {
     // These are internal Conns sitting in the event loop in the KeepAlive
     // state, waiting to receive a new Request to send on the socket.
     idle: LruCache<K, Vec<Idle<T>>>,
+    // Connections still finishing an exchange. One can become ready before the
+    // task returning it to `idle` has run.
+    busy: HashMap<K, Vec<Weak<Busy<T>>>>,
     max_idle_per_host: usize,
     // These are outstanding Checkouts that are waiting for a socket to be
     // able to send a Request one. This is used when "racing" for a new
@@ -99,6 +102,9 @@ struct PoolInner<T, K: Eq + Hash> {
     timer: Timer,
     timeout: Option<Duration>,
 }
+
+/// A connection its exchange still holds, unless a checkout claimed it.
+type Busy<T> = Mutex<Option<T>>;
 
 // This is because `Weak::new()` *allocates* space for `T`, even if it
 // doesn't need it!
@@ -125,6 +131,7 @@ impl<T, K: Key> Pool<T, K> {
                 idle: config
                     .max_pool_size
                     .map_or_else(LruCache::unbounded, LruCache::new),
+                busy: HashMap::default(),
                 idle_interval_ref: None,
                 max_idle_per_host: config.max_idle_per_host,
                 waiters: HashMap::default(),
@@ -335,7 +342,20 @@ impl<T: Poolable, K: Key> PoolInner<T, K> {
             self.idle.pop(key);
         }
 
-        entry.map(|e| e.value)
+        entry.map(|e| e.value).or_else(|| self.take_busy(key))
+    }
+
+    /// Claims a connection that is ready again but not yet back in `idle`.
+    fn take_busy(&mut self, key: &K) -> Option<T> {
+        self.busy.get(key)?.iter().find_map(|busy| {
+            let busy = busy.upgrade()?;
+            let mut value = busy.lock();
+            if value.as_ref().is_some_and(Poolable::is_open) {
+                value.take()
+            } else {
+                None
+            }
+        })
     }
 
     fn put(&mut self, key: &K, value: T, __pool_ref: &Arc<Mutex<PoolInner<T, K>>>) {
@@ -478,6 +498,15 @@ impl<T, K: Eq + Hash> PoolInner<T, K> {
             self.waiters.remove(key);
         }
     }
+
+    fn clean_busy(&mut self, key: &K) {
+        if let Some(busy) = self.busy.get_mut(key) {
+            busy.retain(|busy| busy.strong_count() > 0);
+            if busy.is_empty() {
+                self.busy.remove(key);
+            }
+        }
+    }
 }
 
 impl<T: Poolable, K: Key> PoolInner<T, K> {
@@ -541,6 +570,43 @@ impl<T: Poolable, K: Key> Pooled<T, K> {
 
     pub fn is_pool_enabled(&self) -> bool {
         self.pool.0.is_some()
+    }
+
+    /// Returns the connection to the pool once `poll_ready` completes.
+    ///
+    /// A checkout can claim it earlier, as soon as it is open again.
+    pub fn release_when_ready<F>(mut self, mut poll_ready: F) -> impl Future<Output = ()>
+    where
+        F: FnMut(&mut T, &mut task::Context<'_>) -> Poll<()>,
+    {
+        let busy = Arc::new(Mutex::new(self.value.take()));
+        if let Some(pool) = self.pool.upgrade() {
+            pool.lock()
+                .busy
+                .entry(self.key.clone())
+                .or_default()
+                .push(Arc::downgrade(&busy));
+        }
+
+        async move {
+            std::future::poll_fn(|cx| match busy.lock().as_mut() {
+                Some(value) => poll_ready(value, cx),
+                None => Poll::Ready(()),
+            })
+            .await;
+
+            let Some(pool) = self.pool.upgrade() else {
+                return;
+            };
+            // Hold the pool lock across the move, so a checkout never misses the connection.
+            let mut inner = pool.lock();
+            let value = busy.lock().take();
+            drop(busy);
+            inner.clean_busy(&self.key);
+            if let Some(value) = value.filter(Poolable::is_open) {
+                inner.put(&self.key, value, &pool);
+            }
+        }
     }
 
     fn as_ref(&self) -> &T {
@@ -1080,6 +1146,35 @@ mod tests {
         fn can_share(&self) -> bool {
             false
         }
+    }
+
+    #[tokio::test]
+    async fn busy_connection_is_claimed_once_open() {
+        let pool = pool_no_timer();
+        let key = host_key("foo");
+        let release = |closed| {
+            pool.pooled(c(key.clone()), CanClose { val: 57, closed })
+                .release_when_ready(|_, _| task::Poll::Ready(()))
+        };
+
+        let task = release(true);
+        assert!(pool.try_checkout(&key).is_none());
+        task.await;
+        assert!(pool.locked().busy.is_empty());
+        assert!(pool.locked().idle.get(&key).is_none());
+
+        let task = release(false);
+        let claimed = pool.try_checkout(&key).expect("open connection");
+        assert!(pool.try_checkout(&key).is_none());
+        task.await;
+        assert!(pool.locked().busy.is_empty());
+        assert!(pool.locked().idle.get(&key).is_none());
+        drop(claimed);
+        assert!(pool.try_checkout(&key).is_some());
+
+        release(false).await;
+        assert!(pool.locked().busy.is_empty());
+        assert!(pool.try_checkout(&key).is_some());
     }
 
     #[test]
