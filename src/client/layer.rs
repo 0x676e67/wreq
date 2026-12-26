@@ -9,6 +9,7 @@ pub mod config;
     feature = "deflate",
 ))]
 pub mod decoder;
+pub mod expect;
 pub mod redirect;
 pub mod retry;
 pub mod timeout;
