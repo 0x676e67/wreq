@@ -419,7 +419,7 @@ where
         if pooled.is_http2() || !pooled.is_pool_enabled() || pooled.is_ready() {
             drop(pooled);
         } else {
-            let on_idle = std::future::poll_fn(move |cx| pooled.poll_ready(cx)).map(|_| ());
+            let on_idle = pooled.release_when_ready(|tx, cx| tx.poll_ready(cx).map(|_| ()));
             self.exec.execute(on_idle);
         }
 
