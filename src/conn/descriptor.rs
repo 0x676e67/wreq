@@ -1,10 +1,7 @@
 use std::{
     hash::{BuildHasher, Hash, Hasher},
     num::NonZeroU64,
-    sync::{
-        Arc, LazyLock,
-        atomic::{AtomicU64, Ordering},
-    },
+    sync::{Arc, LazyLock},
 };
 
 use http::{Uri, Version};
@@ -17,8 +14,60 @@ use crate::{conn::net::SocketBindOptions, group::Group, proxy::Matcher, tls::Tls
 /// This ID is derived from all parameters that define a connection endpoint,
 /// such as URI, proxy, and local socket bindings. Connections with the same
 /// ID are considered equivalent and can be reused.
+#[cfg(target_has_atomic = "64")]
+mod cached_hash {
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    #[derive(Debug)]
+    pub(super) struct CachedHash(AtomicU64);
+
+    impl CachedHash {
+        #[inline]
+        pub(super) const fn new() -> Self {
+            Self(AtomicU64::new(u64::MIN))
+        }
+
+        #[inline]
+        pub(super) fn get_or_init(&self, init: impl FnOnce() -> u64) -> u64 {
+            let hash = self.0.load(Ordering::Relaxed);
+            if hash != 0 {
+                return hash;
+            }
+
+            let computed_hash = init();
+            let _ = self.0.compare_exchange(
+                u64::MIN,
+                computed_hash,
+                Ordering::Relaxed,
+                Ordering::Relaxed,
+            );
+            computed_hash
+        }
+    }
+}
+
+#[cfg(not(target_has_atomic = "64"))]
+mod cached_hash {
+    use std::sync::OnceLock;
+
+    #[derive(Debug)]
+    pub(super) struct CachedHash(OnceLock<u64>);
+
+    impl CachedHash {
+        #[inline]
+        pub(super) const fn new() -> Self {
+            Self(OnceLock::new())
+        }
+
+        #[inline]
+        pub(super) fn get_or_init(&self, init: impl FnOnce() -> u64) -> u64 {
+            *self.0.get_or_init(init)
+        }
+    }
+}
+
 #[derive(Debug, Clone)]
-pub(crate) struct ConnectionId(Arc<(Group, AtomicU64)>);
+pub(crate) struct ConnectionId(Arc<(Group, cached_hash::CachedHash)>);
 
 /// A blueprint for creating a new client connection, containing all necessary parameters.
 ///
@@ -39,24 +88,13 @@ pub(crate) struct ConnectionDescriptor {
 
 impl Hash for ConnectionId {
     fn hash<H: Hasher>(&self, state: &mut H) {
-        let hash = self.0.1.load(Ordering::Relaxed);
-        if hash != 0 {
-            state.write_u64(hash);
-            return;
-        }
-
-        static HASHER: LazyLock<DefaultHasher> = LazyLock::new(DefaultHasher::default);
-        let computed_hash = NonZeroU64::new(HASHER.hash_one(&self.0.0))
-            .map(NonZeroU64::get)
-            .unwrap_or(1);
-
-        let _ = self.0.1.compare_exchange(
-            u64::MIN,
-            computed_hash,
-            Ordering::Relaxed,
-            Ordering::Relaxed,
-        );
-        state.write_u64(computed_hash);
+        let hash = self.0.1.get_or_init(|| {
+            static HASHER: LazyLock<DefaultHasher> = LazyLock::new(DefaultHasher::default);
+            NonZeroU64::new(HASHER.hash_one(&self.0.0))
+                .map(NonZeroU64::get)
+                .unwrap_or(1)
+        });
+        state.write_u64(hash);
     }
 }
 
@@ -87,7 +125,7 @@ impl ConnectionDescriptor {
                 .version(version)
                 .proxy(proxy.clone())
                 .socket_bind(socket_bind.clone());
-            ConnectionId(Arc::new((group, AtomicU64::new(u64::MIN))))
+            ConnectionId(Arc::new((group, cached_hash::CachedHash::new())))
         };
 
         ConnectionDescriptor {
