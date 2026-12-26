@@ -42,6 +42,7 @@ use self::{
     layer::{
         client::HttpClient,
         config::{ConfigService, ConfigServiceLayer},
+        expect::{ExpectContinue, ExpectContinueLayer, ResponseBody},
         redirect::{FollowRedirect, FollowRedirectLayer},
         retry::RetryPolicy,
         timeout::{Timeout, TimeoutLayer, Timeouts, body::TimeoutBody},
@@ -113,24 +114,26 @@ type MaybeDecompressionBody<T> = tower_http::decompression::DecompressionBody<T>
 
 type ClientService = Timeout<
     ConfigService<
-        MaybeDecompression<Retry<RetryPolicy, FollowRedirect<HttpClient<Connector, Body>>>>,
+        MaybeDecompression<
+            Retry<RetryPolicy, FollowRedirect<ExpectContinue<HttpClient<Connector, Body>>>>,
+        >,
     >,
 >;
 
 type BoxedClientService = BoxCloneSyncService<
     http::Request<Body>,
-    http::Response<TimeoutBody<MaybeDecompressionBody<Incoming>>>,
+    http::Response<TimeoutBody<MaybeDecompressionBody<ResponseBody<Incoming>>>>,
     BoxError,
 >;
 
 type BoxedClientServiceLayer = BoxCloneSyncServiceLayer<
     BoxCloneSyncService<
         http::Request<Body>,
-        http::Response<MaybeDecompressionBody<Incoming>>,
+        http::Response<MaybeDecompressionBody<ResponseBody<Incoming>>>,
         BoxError,
     >,
     http::Request<Body>,
-    http::Response<MaybeDecompressionBody<Incoming>>,
+    http::Response<MaybeDecompressionBody<ResponseBody<Incoming>>>,
     BoxError,
 >;
 
@@ -199,6 +202,7 @@ struct Config {
     redirect_policy: redirect::Policy,
     referer: bool,
     timeouts: Timeouts,
+    expect_continue_timeout: Option<Duration>,
     #[cfg(feature = "cookies")]
     cookie_store: Option<Arc<dyn cookie::CookieStore>>,
     #[cfg(feature = "hickory-dns")]
@@ -287,6 +291,7 @@ impl Client {
                 redirect_policy: redirect::Policy::none(),
                 referer: true,
                 timeouts: Timeouts::default(),
+                expect_continue_timeout: None,
                 #[cfg(feature = "hickory-dns")]
                 hickory_dns: cfg!(feature = "hickory-dns"),
                 #[cfg(feature = "cookies")]
@@ -591,6 +596,10 @@ impl ClientBuilder {
                         .with_https_only(config.https_only);
                     FollowRedirectLayer::with_policy(policy)
                 })
+                .layer(ExpectContinueLayer::new(
+                    config.timer.clone(),
+                    config.expect_continue_timeout,
+                ))
                 .service(service);
 
             #[cfg(any(
@@ -1016,6 +1025,19 @@ impl ClientBuilder {
     #[inline]
     pub fn read_timeout(mut self, timeout: Duration) -> ClientBuilder {
         self.config.timeouts.read_timeout(timeout);
+        self
+    }
+
+    /// Sets how long to hold a request body while waiting for `100 Continue`.
+    ///
+    /// Only requests with an `Expect: 100-continue` header are affected. The body is sent
+    /// once the server answers `100 Continue` or the timeout passes, and is not sent if a
+    /// final response comes first. HTTP/2 always waits for the timeout or a final response.
+    ///
+    /// Default is `None`, which sends the body right away.
+    #[inline]
+    pub fn expect_continue_timeout(mut self, timeout: Duration) -> ClientBuilder {
+        self.config.expect_continue_timeout = Some(timeout);
         self
     }
 
@@ -1590,7 +1612,7 @@ impl ClientBuilder {
         L: Layer<
                 BoxCloneSyncService<
                     http::Request<Body>,
-                    http::Response<MaybeDecompressionBody<Incoming>>,
+                    http::Response<MaybeDecompressionBody<ResponseBody<Incoming>>>,
                     BoxError,
                 >,
             > + Clone
@@ -1599,7 +1621,7 @@ impl ClientBuilder {
             + 'static,
         L::Service: Service<
                 http::Request<Body>,
-                Response = http::Response<MaybeDecompressionBody<Incoming>>,
+                Response = http::Response<MaybeDecompressionBody<ResponseBody<Incoming>>>,
                 Error = BoxError,
             > + Clone
             + Send
