@@ -447,7 +447,6 @@ async fn socks5_preserves_rejected_credentials_error() {
 async fn socks5_handshake_reset_remains_a_proxy_connect_error() {
     use std::{error::Error, io, time::Duration};
 
-    use netty::proxy::tunnel::TunnelError;
     use socket2::SockRef;
     use tokio::io::AsyncReadExt;
 
@@ -465,31 +464,15 @@ async fn socks5_handshake_reset_remains_a_proxy_connect_error() {
         .await;
 
         assert!(err.is_proxy_connect(), "{proxy_prefix}: {err:?}");
-        let sources = || std::iter::successors(err.source(), |&source| source.source());
-        let kind = sources()
-            .find_map(|source| source.downcast_ref::<io::Error>())
-            .map(io::Error::kind);
-
-        // Compio's IOCP driver can complete a pending read with zero bytes on reset.
-        let eof = cfg!(all(
-            windows,
-            feature = "compio-rt",
-            not(feature = "tokio-rt")
-        )) && match proxy_prefix {
-            "socks5h://" => kind == Some(io::ErrorKind::UnexpectedEof),
-            "http://" => matches!(
-                sources().find_map(|source| source.downcast_ref::<TunnelError>()),
-                Some(TunnelError::TunnelUnexpectedEof)
-            ),
-            _ => false,
-        };
         assert!(
-            kind == Some(io::ErrorKind::ConnectionReset) || eof,
+            std::iter::successors(err.source(), |&source| source.source())
+                .filter_map(|source| source.downcast_ref::<io::Error>())
+                .any(|source| source.kind() == io::ErrorKind::ConnectionReset),
             "{proxy_prefix}: {err:?}"
         );
         assert_eq!(
             err.is_connection_reset(),
-            expected_reset && !eof,
+            expected_reset,
             "{proxy_prefix}: {err:?}"
         );
     }

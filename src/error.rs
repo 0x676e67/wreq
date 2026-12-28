@@ -615,17 +615,6 @@ mod tests {
         assert_eq!(kind, Some(io::ErrorKind::ConnectionRefused));
     }
 
-    #[cfg(feature = "socks")]
-    #[test]
-    fn proxy_handshake_reset() {
-        let reset = || io::Error::from(io::ErrorKind::ConnectionReset);
-        let socks = Error::request(SocksError::Handshake(reset().into()));
-        let tunnel = Error::request(TunnelError::Io(reset()));
-
-        assert!(!socks.is_connection_reset());
-        assert!(tunnel.is_connection_reset());
-    }
-
     #[test]
     fn is_connection_reset() {
         let err = Error::request(io::Error::new(
