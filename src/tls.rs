@@ -290,6 +290,10 @@ pub struct TlsOptions {
     /// **Default:** `true`
     pub renegotiation: bool,
 
+    /// Sends the renegotiation SCSV in the first handshake instead of the empty
+    /// `renegotiation_info` extension. No effect when `renegotiation` is `false`.
+    ///
+    /// **Default:** `false`
     pub renegotiation_scsv: bool,
 
     /// Delegated Credentials ([RFC 9345](https://datatracker.ietf.org/doc/html/rfc9345)).
@@ -481,6 +485,7 @@ impl TlsOptionsBuilder {
         self
     }
 
+    /// Sets the renegotiation SCSV flag.
     #[inline]
     pub fn renegotiation_scsv(mut self, enabled: bool) -> Self {
         self.config.renegotiation_scsv = enabled;
