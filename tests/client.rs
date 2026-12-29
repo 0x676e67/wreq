@@ -2,6 +2,7 @@ mod support;
 
 #[cfg(feature = "json")]
 use std::collections::HashMap;
+use std::time::Duration;
 
 use bytes::Bytes;
 use http::{
@@ -14,7 +15,7 @@ use http::{
 use http_body_util::{BodyExt, Full};
 use pretty_env_logger::env_logger;
 use support::server;
-use tokio::io::AsyncWriteExt;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use wreq::{Client, Emulation, header::OrigHeaderMap, http1::Http1Options, tls::TlsInfo};
 
 #[tokio::test]
@@ -1238,4 +1239,47 @@ async fn dns_resolution_failure_is_dns_error() {
 
     assert!(err.is_dns(), "expected a DNS error, got: {err:?}");
     assert!(err.is_connect(), "expected is_connect() to also be true");
+}
+
+#[tokio::test]
+async fn http1_sequential_streaming_requests_reuse_connection() {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}/", listener.local_addr().unwrap());
+
+    tokio::spawn(async move {
+        loop {
+            let (mut stream, peer) = listener.accept().await.unwrap();
+            tokio::spawn(async move {
+                let mut buf = [0; 4096];
+                while stream.read(&mut buf).await.unwrap_or(0) > 0 {
+                    stream
+                        .write_all(b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n")
+                        .await
+                        .unwrap();
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                    let body = peer.to_string();
+                    let chunk = format!("{:x}\r\n{body}\r\n0\r\n\r\n", body.len());
+                    stream.write_all(chunk.as_bytes()).await.unwrap();
+                }
+            });
+        }
+    });
+
+    let peers = tokio::spawn(async move {
+        let client = Client::builder()
+            .no_proxy()
+            .pool_max_idle_per_host(1)
+            .build()
+            .unwrap();
+        let mut peers = Vec::new();
+        for _ in 0..5 {
+            let res = client.get(&url).send().await.unwrap();
+            peers.push(res.text().await.unwrap());
+        }
+        peers
+    })
+    .await
+    .unwrap();
+
+    assert!(peers.iter().all(|peer| peer == &peers[0]), "{peers:?}");
 }
