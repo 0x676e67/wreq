@@ -313,10 +313,26 @@ impl Error {
         matches!(self.inner.kind, Kind::Body)
     }
 
-    /// Returns true if the error is related to TLS
-    #[inline]
+    /// Returns `true` if the error is related to TLS.
+    ///
+    /// TLS protocol errors during the handshake may also be reported by
+    /// [`Self::is_connect`]. A connection loss alone is not a TLS error.
     pub fn is_tls(&self) -> bool {
-        matches!(self.inner.kind, Kind::Tls)
+        if matches!(self.inner.kind, Kind::Tls) {
+            return true;
+        }
+
+        let mut source = self.source();
+
+        while let Some(err) = source {
+            if let Some(err) = err.downcast_ref::<btls::ssl::Error>() {
+                return err.code() == btls::ssl::ErrorCode::SSL;
+            }
+
+            source = err.source();
+        }
+
+        false
     }
 
     /// Returns true if the error is related to decoding the response's body
