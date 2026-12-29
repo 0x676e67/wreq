@@ -147,6 +147,12 @@
 //! to the proxy. With the `socks` feature, `socks=host:port` provides a SOCKS4
 //! fallback after `ALL_PROXY`.
 //!
+//! When the Windows proxy is enabled and `NO_PROXY` is unset or empty, wreq
+//! honors [WinINet's bypass list](https://learn.microsoft.com/en-us/windows/win32/wininet/enabling-internet-functionality#listing-the-proxy-bypass)
+//! (`ProxyOverride`). `<local>` bypasses the proxy for hostnames without dots.
+//! `<-loopback>` removes the default exceptions for `localhost`, `loopback`,
+//! `127.0.0.1`, and `[::1]`.
+//!
 //! These can be overwritten by adding a [`Proxy`] to `ClientBuilder`
 //! i.e. `let proxy = wreq::Proxy::http("https://secure.example")?;`
 //! or disabled by calling `ClientBuilder::no_proxy()`.

@@ -1,4 +1,8 @@
+use std::borrow::Cow;
+
 use super::matcher::Builder;
+
+const LOOPBACK_BYPASS: [&str; 4] = ["localhost", "loopback", "127.0.0.1", "::1"];
 
 #[derive(Default)]
 struct WinProxyParser<'a> {
@@ -72,16 +76,33 @@ fn ipv4_wildcard_to_cidr(value: &str) -> Option<String> {
     ))
 }
 
-pub(super) fn normalize_proxy_override(value: &str) -> String {
-    value
+pub(super) fn apply_proxy_override(builder: &mut Builder, value: &str) {
+    let mut no_local = false;
+    let mut disable_loopback_bypass = false;
+    let mut no = value
         .split(';')
-        .map(|entry| {
-            let entry = entry.trim();
-            ipv4_wildcard_to_cidr(entry).unwrap_or_else(|| entry.to_string())
+        .map(str::trim)
+        .filter_map(|part| {
+            if part.is_empty() {
+                None
+            } else if part.eq_ignore_ascii_case("<local>") {
+                no_local = true;
+                None
+            } else if part.eq_ignore_ascii_case("<-loopback>") {
+                disable_loopback_bypass = true;
+                None
+            } else {
+                Some(ipv4_wildcard_to_cidr(part).map_or(Cow::Borrowed(part), Cow::Owned))
+            }
         })
-        .collect::<Vec<_>>()
-        .join(",")
-        .replace("*.", "")
+        .collect::<Vec<_>>();
+
+    if !disable_loopback_bypass {
+        no.extend(LOOPBACK_BYPASS.map(Cow::Borrowed));
+    }
+
+    builder.no = no.join(",").replace("*.", "");
+    builder.no_local = no_local;
 }
 
 fn set_proxy(slot: &mut String, proxy: &str) {
@@ -135,10 +156,9 @@ pub(super) fn with_system(builder: &mut Builder) {
         apply_proxy_server(builder, &val);
     }
 
-    if builder.no.is_empty()
-        && let Ok(val) = settings.get_string("ProxyOverride")
-    {
-        builder.no = normalize_proxy_override(&val);
+    if builder.no.is_empty() {
+        let val = settings.get_string("ProxyOverride").unwrap_or_default();
+        apply_proxy_override(builder, &val);
     }
 }
 

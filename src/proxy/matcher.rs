@@ -55,6 +55,7 @@ pub struct Builder {
     pub(super) http: String,
     pub(super) https: String,
     pub(super) no: String,
+    pub(super) no_local: bool,
     #[cfg(unix)]
     pub(super) unix: Option<Arc<Path>>,
 }
@@ -75,6 +76,7 @@ enum NoProxy {
     Rules {
         ips: IpMatcher,
         domains: DomainMatcher,
+        local_names: bool,
     },
 }
 
@@ -184,6 +186,7 @@ impl Builder {
             http: get_first_env(&["HTTP_PROXY", "http_proxy"]),
             https: get_first_env(&["HTTPS_PROXY", "https_proxy"]),
             no: get_first_env(&["NO_PROXY", "no_proxy"]),
+            no_local: false,
             #[cfg(unix)]
             unix: None,
         }
@@ -295,7 +298,7 @@ impl Builder {
         Matcher {
             http: http.or_else(|| all.clone()),
             https: https.or(all),
-            no: NoProxy::from_string(&self.no),
+            no: NoProxy::from_string(&self.no).with_local_names(self.no_local),
             #[cfg(unix)]
             unix: self.unix,
         }
@@ -383,6 +386,7 @@ impl NoProxy {
         Self::Rules {
             ips: IpMatcher::default(),
             domains: DomainMatcher::default(),
+            local_names: false,
         }
     }
 
@@ -405,18 +409,30 @@ impl NoProxy {
         Self::Rules {
             ips: IpMatcher(ips),
             domains: DomainMatcher(domains),
+            local_names: false,
         }
+    }
+
+    fn with_local_names(mut self, enabled: bool) -> Self {
+        if let Self::Rules { local_names, .. } = &mut self {
+            *local_names = enabled;
+        }
+        self
     }
 
     /// Return true if this matches the host (domain or IP).
     pub fn contains(&self, host: &str) -> bool {
         match self {
             Self::All => true,
-            Self::Rules { ips, domains } => {
+            Self::Rules {
+                ips,
+                domains,
+                local_names,
+            } => {
                 let host = crate::util::strip_ipv6_brackets(host);
                 match host.parse::<IpAddr>() {
                     Ok(ip) => ips.contains(ip),
-                    Err(_) => domains.contains(host),
+                    Err(_) => *local_names && !host.contains('.') || domains.contains(host),
                 }
             }
         }
@@ -626,12 +642,14 @@ mod tests {
 
     #[cfg(feature = "system-proxy")]
     #[test]
-    fn test_windows_proxy_override_ip_wildcard() {
-        let normalized =
-            win::normalize_proxy_override("127.*; 10.*.*.*; 192.168.*; 192.168.1.*; *.example.com");
-        let no_proxy = NoProxy::from_string(&normalized);
-
-        assert!(no_proxy.contains("127.0.0.1"));
+    fn test_windows_proxy_override() {
+        let rules = |value: &str| {
+            let mut builder = Builder::default();
+            win::apply_proxy_override(&mut builder, value);
+            builder.build(Extra::default()).no
+        };
+        let no_proxy = rules("127.*; 10.*.*.*; 192.168.*; 192.168.1.*; *.example.com; <LoCaL>");
+        assert!(no_proxy.contains("127.0.0.2"));
         assert!(no_proxy.contains("10.12.34.56"));
         assert!(no_proxy.contains("192.168.42.1"));
         assert!(no_proxy.contains("192.168.1.42"));
@@ -639,8 +657,17 @@ mod tests {
         assert!(!no_proxy.contains("128.0.0.1"));
         assert!(!no_proxy.contains("192.169.42.1"));
 
-        let subnet = NoProxy::from_string(&win::normalize_proxy_override("192.168.1.*"));
+        assert!(no_proxy.contains("intranet"));
+        assert!(!no_proxy.contains("intranet.test"));
+        assert!(!no_proxy.contains("[2001:db8::1]"));
+
+        let defaults = rules("");
+        let subnet = rules("192.168.1.*; <-loopback>");
         assert!(!subnet.contains("192.168.2.42"));
+        for host in ["localhost", "loopback", "127.0.0.1", "[::1]"] {
+            assert!(defaults.contains(host), "{host}");
+            assert!(!subnet.contains(host), "{host}");
+        }
     }
 
     macro_rules! p {
