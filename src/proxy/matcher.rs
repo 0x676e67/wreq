@@ -521,7 +521,7 @@ mod builder {
 
 #[cfg(test)]
 mod tests {
-    #[cfg(all(feature = "system-proxy", windows))]
+    #[cfg(feature = "system-proxy")]
     use super::super::win;
     use super::*;
 
@@ -624,7 +624,7 @@ mod tests {
         }
     }
 
-    #[cfg(all(feature = "system-proxy", windows))]
+    #[cfg(feature = "system-proxy")]
     #[test]
     fn test_windows_proxy_override_ip_wildcard() {
         let normalized =

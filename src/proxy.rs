@@ -2,7 +2,7 @@
 mod mac;
 #[cfg(unix)]
 mod uds;
-#[cfg(all(windows, feature = "system-proxy"))]
+#[cfg(all(feature = "system-proxy", any(windows, test)))]
 mod win;
 
 pub(crate) mod matcher;
