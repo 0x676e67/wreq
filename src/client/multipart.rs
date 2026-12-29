@@ -131,19 +131,21 @@ impl Form {
         self
     }
 
-    /// Configure this `Form` to percent-encode using the `path-segment` rules.
+    /// Percent-encode field names using `path-segment` rules (the default).
     pub fn percent_encode_path_segment(mut self) -> Form {
         self.percent_encoding = PercentEncoding::PathSegment;
         self
     }
 
-    /// Configure this `Form` to percent-encode using the `attr-char` rules.
+    /// Percent-encode field names using `attr-char` rules.
     pub fn percent_encode_attr_chars(mut self) -> Form {
         self.percent_encoding = PercentEncoding::AttrChar;
         self
     }
 
-    /// Configure this `Form` to skip percent-encoding
+    /// Always send field names as quoted `name` parameters, skipping `name*` encoding.
+    /// Double quotes and backslashes are still escaped, and CR and LF are
+    /// encoded as `%0D` and `%0A`.
     pub fn percent_encode_noop(mut self) -> Form {
         self.percent_encoding = PercentEncoding::NoOp;
         self
@@ -339,7 +341,9 @@ impl Part {
         self.with_inner(move |inner| inner.mime(mime))
     }
 
-    /// Sets the filename, builder style.
+    /// Sets the filename for this part.
+    /// Double quotes and backslashes are escaped, and CR and LF are encoded
+    /// as `%0D` and `%0A` regardless of the field name encoding.
     pub fn file_name<T>(self, filename: T) -> Part
     where
         T: Into<Cow<'static, str>>,
@@ -421,6 +425,9 @@ const PATH_ENCODE_SET: &AsciiSet = &FRAGMENT_ENCODE_SET.add(b'#').add(b'?').add(
 
 const PATH_SEGMENT_ENCODE_SET: &AsciiSet = &PATH_ENCODE_SET.add(b'/').add(b'%');
 
+// Escape these only in unquoted `name*` values so `foo;bar` stays quoted.
+const EXTENDED_NAME_DELIMITERS: &AsciiSet = &percent_encoding::CONTROLS.add(b';').add(b'\\');
+
 // https://tools.ietf.org/html/rfc8187#section-3.2.1
 const ATTR_CHAR_ENCODE_SET: &AsciiSet = &NON_ALPHANUMERIC
     .remove(b'!')
@@ -450,29 +457,23 @@ impl PercentEncoding {
 
         match self.percent_encode(name) {
             Cow::Borrowed(value) => {
-                // nothing has been percent encoded
-                buf.extend_from_slice(b"name=\"");
-                buf.extend_from_slice(value.as_bytes());
-                buf.extend_from_slice(b"\"");
+                buf.extend_from_slice(b"name=");
+                write_quoted_value(&mut buf, value);
             }
             Cow::Owned(value) => {
-                // something has been percent encoded
                 buf.extend_from_slice(b"name*=utf-8''");
-                buf.extend_from_slice(value.as_bytes());
+                for chunk in percent_encoding::utf8_percent_encode(&value, EXTENDED_NAME_DELIMITERS)
+                {
+                    buf.extend_from_slice(chunk.as_bytes());
+                }
             }
         }
 
         // According to RFC7578 Section 4.2, `filename*=` syntax is invalid.
         // See https://github.com/seanmonstar/reqwest/issues/419.
         if let Some(filename) = &field.file_name {
-            buf.extend_from_slice(b"; filename=\"");
-            let legal_filename = filename
-                .replace('\\', "\\\\")
-                .replace('"', "\\\"")
-                .replace('\r', "\\\r")
-                .replace('\n', "\\\n");
-            buf.extend_from_slice(legal_filename.as_bytes());
-            buf.extend_from_slice(b"\"");
+            buf.extend_from_slice(b"; filename=");
+            write_quoted_value(&mut buf, filename);
         }
 
         if let Some(mime) = &field.mime {
@@ -498,6 +499,19 @@ impl PercentEncoding {
             Self::NoOp => value.into(),
         }
     }
+}
+
+fn write_quoted_value(buf: &mut Vec<u8>, value: &str) {
+    buf.push(b'"');
+    for byte in value.bytes() {
+        match byte {
+            b'\\' | b'"' => buf.extend_from_slice(&[b'\\', byte]),
+            b'\r' => buf.extend_from_slice(b"%0D"),
+            b'\n' => buf.extend_from_slice(b"%0A"),
+            _ => buf.push(byte),
+        }
+    }
+    buf.push(b'"');
 }
 
 /// See chromium's implementation: <https://source.chromium.org/chromium/chromium/src/+/main:third_party/blink/renderer/platform/network/form_data_encoder.cc>
@@ -693,6 +707,47 @@ mod tests {
             PercentEncoding::AttrChar.encode_headers(name, &field.meta),
             &b"Content-Disposition: form-data; name*=utf-8''start%25%27%22%0D%0A%C3%9Fend"[..]
         );
+    }
+
+    #[test]
+    fn header_name_delimiters() {
+        let encoding = Form::new().percent_encoding;
+        let field = Part::text("");
+        assert_eq!(
+            encoding.encode_headers("foo;bar", &field.meta),
+            br#"Content-Disposition: form-data; name="foo;bar""#
+        );
+        assert_eq!(
+            encoding.encode_headers("foo/bar;baz\\", &field.meta),
+            b"Content-Disposition: form-data; name*=utf-8''foo%2Fbar%3Bbaz%5C"
+        );
+        assert_eq!(
+            PercentEncoding::AttrChar.encode_headers("foo;bar\\", &field.meta),
+            b"Content-Disposition: form-data; name*=utf-8''foo%3Bbar%5C"
+        );
+
+        let file = field.file_name("report.txt");
+        assert_eq!(
+            encoding.encode_headers("field\\", &file.meta),
+            br#"Content-Disposition: form-data; name="field\\"; filename="report.txt""#
+        );
+    }
+
+    #[tokio::test]
+    async fn header_quoted_values() {
+        let value = "a b\\\"\r\n\\";
+        let mut form = Form::with_boundary("boundary")
+            .percent_encode_noop()
+            .part(value, Part::text("data").file_name(value));
+        let length = form.compute_length().unwrap();
+        let body = form.stream().collect().await.unwrap().to_bytes();
+        let expected = concat!(
+            "--boundary\r\n",
+            r#"Content-Disposition: form-data; name="a b\\\"%0D%0A\\"; filename="a b\\\"%0D%0A\\""#,
+            "\r\n\r\ndata\r\n--boundary--\r\n",
+        );
+        assert_eq!(body, expected);
+        assert_eq!(length, body.len() as u64);
     }
 
     #[test]
