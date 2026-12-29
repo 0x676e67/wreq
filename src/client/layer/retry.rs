@@ -19,6 +19,7 @@ pub(crate) use self::{
     classify::{Action, Classifier, ClassifyFn, ReqRep},
     scope::{ScopeFn, Scoped},
 };
+use super::expect::ResponseBody;
 use crate::{Body, retry};
 
 /// A retry policy for HTTP requests.
@@ -49,7 +50,7 @@ impl RetryPolicy {
 
 type Req = Request<Body>;
 
-type Res = Response<Incoming>;
+type Res = Response<ResponseBody<Incoming>>;
 
 impl Policy<Req, Res, BoxError> for RetryPolicy {
     type Future = Ready<()>;

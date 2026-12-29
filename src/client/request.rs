@@ -26,6 +26,7 @@ use super::{
     future::Pending,
     layer::{
         config::{DefaultHeaders, RequestOptions},
+        expect::ExpectContinueTimeout,
         timeout::Timeouts,
     },
 };
@@ -382,6 +383,17 @@ impl RequestBuilder {
             req.config_mut::<Timeouts>()
                 .get_or_insert_default()
                 .read_timeout(timeout);
+        }
+        self
+    }
+
+    /// Sets how long to hold the body while waiting for `100 Continue`.
+    ///
+    /// It has no effect without an `Expect: 100-continue` header. It affects only this
+    /// request and overrides `ClientBuilder::expect_continue_timeout()`.
+    pub fn expect_continue_timeout(mut self, timeout: Duration) -> RequestBuilder {
+        if let Ok(ref mut req) = self.request {
+            req.config_mut::<ExpectContinueTimeout>().replace(timeout);
         }
         self
     }
