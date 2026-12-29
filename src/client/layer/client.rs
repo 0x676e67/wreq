@@ -41,13 +41,14 @@ use {
 
 use self::lazy::{Started as Lazy, lazy};
 use crate::{
-    client::layer::config::RequestOptions,
+    client::layer::config::{RequestOptions, validate_scheme},
     config::RequestConfig,
     conn::{
         Connected, Connection,
         descriptor::{ConnectionDescriptor, ConnectionId},
     },
     error::ProxyConnect,
+    ext::RequestUri,
     rt::{Executor, Timer},
 };
 
@@ -81,6 +82,8 @@ struct Builders {
 
 #[derive(Clone, Copy)]
 struct Config {
+    https_only: bool,
+    response_uri: bool,
     retry_canceled_requests: bool,
     set_host: bool,
     ver: Ver,
@@ -187,6 +190,11 @@ where
             }
         };
 
+        // Middleware can change the destination after client defaults have been applied.
+        if let Err(err) = validate_scheme(req.uri(), self.inner.config.https_only) {
+            return Box::pin(future::err(err.into()));
+        }
+
         // Extract per-request options from the request extensions. Its own protocol options
         // apply to a connection opened for it.
         let mut builders = None;
@@ -254,10 +262,15 @@ where
 
         loop {
             req = match self
-                .try_send_request(req, &descriptor, builders.as_deref())
+                .try_send_request(req, &uri, &descriptor, builders.as_deref())
                 .await
             {
-                Ok(resp) => return Ok(resp),
+                Ok(mut res) => {
+                    if self.config.response_uri {
+                        res.extensions_mut().insert(RequestUri(uri));
+                    }
+                    return Ok(res);
+                }
                 Err(TrySendError::Nope(err)) => return Err(err),
                 Err(TrySendError::Retryable {
                     mut req,
@@ -285,6 +298,7 @@ where
     async fn try_send_request(
         &self,
         mut req: Request<B>,
+        uri: &Uri,
         descriptor: &ConnectionDescriptor,
         builders: Option<&Builders>,
     ) -> Result<Response<Incoming>, TrySendError<B>> {
@@ -300,8 +314,6 @@ where
                 .map_err(TrySendError::Nope)?,
         };
 
-        let uri = req.uri().clone();
-
         if pooled.is_http1() {
             if req.version() == Version::HTTP_2 {
                 warn!("Connection is HTTP/1, but request requires HTTP/2");
@@ -313,7 +325,7 @@ where
             if self.config.set_host {
                 req.headers_mut()
                     .entry(HOST)
-                    .or_insert_with(|| generate_host_header(&uri));
+                    .or_insert_with(|| generate_host_header(uri));
             }
 
             let is_proxied = pooled.conn_info.is_proxied();
@@ -355,7 +367,7 @@ where
                     Version::HTTP_11
                 };
 
-                match cookie_store.cookies(&uri, version) {
+                match cookie_store.cookies(uri, version) {
                     Cookies::Compressed(value) => {
                         headers.insert(COOKIE, value);
                     }
@@ -396,7 +408,7 @@ where
                 .iter()
                 .peekable();
             if cookies.peek().is_some() {
-                cookie_store.set_cookies(&mut cookies, &uri);
+                cookie_store.set_cookies(&mut cookies, uri);
             }
         }
 
@@ -876,6 +888,8 @@ impl Builder {
     pub fn new(exec: Executor) -> Self {
         Self {
             config: Config {
+                https_only: false,
+                response_uri: false,
                 retry_canceled_requests: true,
                 set_host: true,
                 ver: Ver::Auto,
@@ -893,6 +907,18 @@ impl Builder {
             #[cfg(feature = "cookies")]
             cookie_store: None,
         }
+    }
+
+    /// Restricts outgoing requests to HTTPS, including destinations selected by middleware.
+    pub fn https_only(mut self, enabled: bool) -> Self {
+        self.config.https_only = enabled;
+        self
+    }
+
+    /// Exposes the transport URI to user middleware before the response reaches the client.
+    pub fn response_uri(mut self, enabled: bool) -> Self {
+        self.config.response_uri = enabled;
+        self
     }
 
     /// Set an optional timeout for idle sockets being kept-alive.
@@ -1210,4 +1236,28 @@ fn is_schema_secure(uri: &Uri) -> bool {
     uri.scheme_str()
         .map(|scheme_str| matches!(scheme_str, "wss" | "https"))
         .unwrap_or_default()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn transport_validates_the_outgoing_scheme_before_connecting() {
+        for (https_only, uri) in [
+            (true, "http://example.invalid/path"),
+            (false, "ftp://example.invalid/path"),
+        ] {
+            let connector =
+                tower::service_fn(|_| future::err::<crate::conn::Conn, _>("unexpected connection"));
+            let client = HttpClient::builder(Executor::default())
+                .https_only(https_only)
+                .build(connector);
+            let req = Request::get(uri).body(crate::Body::empty()).unwrap();
+            let err = client.request(req).await.unwrap_err();
+            let err = err.downcast::<crate::Error>().unwrap();
+            assert!(err.is_builder());
+            assert_eq!(err.uri().unwrap(), uri);
+        }
+    }
 }
