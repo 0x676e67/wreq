@@ -290,6 +290,8 @@ pub struct TlsOptions {
     /// **Default:** `true`
     pub renegotiation: bool,
 
+    pub renegotiation_scsv: bool,
+
     /// Delegated Credentials ([RFC 9345](https://datatracker.ietf.org/doc/html/rfc9345)).
     ///
     /// Allows TLS 1.3 endpoints to use temporary delegated credentials
@@ -479,6 +481,12 @@ impl TlsOptionsBuilder {
         self
     }
 
+    #[inline]
+    pub fn renegotiation_scsv(mut self, enabled: bool) -> Self {
+        self.config.renegotiation_scsv = enabled;
+        self
+    }
+
     /// Sets the delegated credentials.
     #[inline]
     pub fn delegated_credentials<T>(mut self, creds: T) -> Self
@@ -626,6 +634,7 @@ impl Default for TlsOptions {
             pre_shared_key: false,
             psk_skip_session_ticket: false,
             renegotiation: true,
+            renegotiation_scsv: false,
             delegated_credentials: None,
             curves_list: None,
             sigalgs_list: None,
