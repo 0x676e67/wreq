@@ -77,6 +77,7 @@ pub struct HandshakeSettings {
     verify_hostname: bool,
     tls_sni: bool,
     alpn_protocols: Option<Cow<'static, [AlpnProtocol]>>,
+    omit_http1_alpn: bool,
     alps_protocols: Option<Cow<'static, [AlpsProtocol]>>,
     alps_use_new_codepoint: bool,
     key_shares: Option<Cow<'static, [KeyShare]>>,
@@ -177,7 +178,9 @@ impl TlsConnector {
         if let Some(version) = descriptor.version() {
             match version {
                 Version::HTTP_11 | Version::HTTP_10 | Version::HTTP_09 => {
-                    cfg.set_alpn_protos(&AlpnProtocol::HTTP1.encode())?;
+                    if !self.settings.omit_http1_alpn {
+                        cfg.set_alpn_protos(&AlpnProtocol::HTTP1.encode())?;
+                    }
                 }
                 Version::HTTP_2 => {
                     cfg.set_alpn_protos(&AlpnProtocol::HTTP2.encode())?;
@@ -356,8 +359,13 @@ impl TlsConnectorBuilder {
         // Replace the default configuration with the provided one
         let max_tls_version = opts.max_tls_version.or(self.max_version);
         let min_tls_version = opts.min_tls_version.or(self.min_version);
+        let omit_http1_alpn = opts
+            .alpn_protocols
+            .as_deref()
+            .is_some_and(|protocols| protocols.is_empty());
         let alpn_protocols = self
             .alpn_protocol
+            .filter(|proto| !(omit_http1_alpn && *proto == AlpnProtocol::HTTP1))
             .map(|proto| Cow::Owned(vec![proto]))
             .or_else(|| opts.alpn_protocols.clone());
 
@@ -485,6 +493,7 @@ impl TlsConnectorBuilder {
             verify_hostname: self.verify && self.verify_hostname,
             no_ticket: opts.psk_skip_session_ticket,
             alpn_protocols,
+            omit_http1_alpn,
             alps_protocols: opts.alps_protocols.clone(),
             alps_use_new_codepoint: opts.alps_use_new_codepoint,
             ech_grease: opts.ech_grease,
@@ -642,5 +651,118 @@ impl<IO> EstablishedConn<IO> {
     #[inline]
     pub fn new(io: IO, descriptor: ConnectionDescriptor) -> EstablishedConn<IO> {
         EstablishedConn { io, descriptor }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::mpsc;
+
+    use btls::ssl::{ExtensionType, SelectCertError, SslContext};
+
+    use super::*;
+    use crate::group::Group;
+
+    async fn offered_alpn(
+        preference: Option<AlpnProtocol>,
+        version: Option<Version>,
+        mut opts: TlsOptions,
+    ) -> Option<Vec<u8>> {
+        opts.key_shares = Some(Cow::Borrowed(&[KeyShare::P256]));
+        let connector = TlsConnector::builder()
+            .alpn_protocol(preference)
+            .build(Cow::Owned(opts))
+            .unwrap();
+        let descriptor = ConnectionDescriptor::new(
+            Uri::from_static("https://example.com"),
+            Group::default(),
+            None,
+            version,
+            None,
+            None,
+        );
+        let client = connector.setup_ssl2(descriptor).unwrap();
+
+        let (tx, rx) = mpsc::channel();
+        let mut server = SslContext::builder(SslMethod::tls()).unwrap();
+        server.set_select_certificate_callback(move |hello| {
+            let extension = |ty| hello.get_extension(ty).map(<[u8]>::to_vec);
+            tx.send((
+                extension(ExtensionType::APPLICATION_LAYER_PROTOCOL_NEGOTIATION),
+                extension(ExtensionType::KEY_SHARE),
+            ))
+            .unwrap();
+            Err(SelectCertError::ERROR)
+        });
+        let server = Ssl::new(&server.build()).unwrap();
+
+        let (client_io, server_io) = tokio::io::duplex(16 * 1024);
+        let mut client = SslStream::new(client, client_io).unwrap();
+        let mut server = SslStream::new(server, server_io).unwrap();
+        let (client, server) = tokio::join!(
+            Pin::new(&mut client).connect(),
+            Pin::new(&mut server).accept()
+        );
+        assert!(client.is_err());
+        assert!(server.is_err());
+
+        let (alpn, key_share) = rx.try_recv().unwrap();
+        assert_eq!(key_share.unwrap()[2..4], [0x00, 0x17]);
+        alpn.map(|extension| extension[2..].to_vec())
+    }
+
+    fn empty_alpn() -> TlsOptions {
+        TlsOptions::builder().alpn_protocols([]).build()
+    }
+
+    #[tokio::test]
+    async fn explicit_empty_alpn_is_omitted_for_http1() {
+        for (preference, version) in [
+            (None, None),
+            (Some(AlpnProtocol::HTTP1), None),
+            (None, Some(Version::HTTP_10)),
+            (None, Some(Version::HTTP_11)),
+            (Some(AlpnProtocol::HTTP1), Some(Version::HTTP_11)),
+        ] {
+            assert_eq!(offered_alpn(preference, version, empty_alpn()).await, None);
+        }
+    }
+
+    #[tokio::test]
+    async fn http1_alpn_is_offered_without_explicit_empty_list() {
+        let unset = TlsOptions {
+            alpn_protocols: None,
+            ..Default::default()
+        };
+        let http2 = TlsOptions::builder()
+            .alpn_protocols([AlpnProtocol::HTTP2])
+            .build();
+
+        for opts in [TlsOptions::default(), unset, http2] {
+            for (preference, version) in [
+                (Some(AlpnProtocol::HTTP1), None),
+                (None, Some(Version::HTTP_10)),
+                (None, Some(Version::HTTP_11)),
+            ] {
+                assert_eq!(
+                    offered_alpn(preference, version, opts.clone()).await,
+                    Some(AlpnProtocol::HTTP1.encode().to_vec())
+                );
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn explicit_empty_alpn_does_not_suppress_h2_or_h3() {
+        for (preference, version, expected) in [
+            (Some(AlpnProtocol::HTTP2), None, AlpnProtocol::HTTP2),
+            (None, Some(Version::HTTP_2), AlpnProtocol::HTTP2),
+            (None, Some(Version::HTTP_3), AlpnProtocol::HTTP3),
+        ] {
+            assert_eq!(
+                offered_alpn(preference, version, empty_alpn()).await,
+                Some(expected.encode().to_vec())
+            );
+        }
     }
 }
