@@ -3,6 +3,7 @@
 //! - Various parts of TLS can also be configured or even disabled on the `ClientBuilder`.
 
 pub(super) mod conn;
+mod connector;
 
 pub mod compress;
 pub mod keylog;
@@ -15,6 +16,9 @@ use std::borrow::Cow;
 pub use btls::ssl::{EchGreaseAead, ExtensionType, KeyShare, Tls13Cipher};
 use bytes::{BufMut, Bytes, BytesMut};
 use compress::CertificateCompressor;
+
+pub(crate) use self::connector::DynTlsConnector;
+pub use self::connector::{TlsConnector, TlsIo, TlsPeer};
 
 /// Http extension carrying extra TLS layer information.
 /// Made available to clients on responses when `tls_info` is set.
@@ -72,9 +76,10 @@ impl AlpnProtocol {
     /// Prefer HTTP/3
     pub const HTTP3: AlpnProtocol = AlpnProtocol(b"h3");
 
+    /// Returns the protocol identifier without a length prefix.
     #[inline]
-    fn encode(self) -> Bytes {
-        Self::encode_sequence(std::iter::once(&self))
+    pub const fn as_bytes(&self) -> &'static [u8] {
+        self.0
     }
 
     fn encode_sequence<'a, I>(items: I) -> Bytes
@@ -665,13 +670,13 @@ mod tests {
 
     #[test]
     fn alpn_protocol_encode_single() {
-        let alpn = AlpnProtocol::HTTP1.encode();
+        let alpn = AlpnProtocol::encode_sequence(&[AlpnProtocol::HTTP1]);
         assert_eq!(alpn, b"\x08http/1.1".as_ref());
 
-        let alpn = AlpnProtocol::HTTP2.encode();
+        let alpn = AlpnProtocol::encode_sequence(&[AlpnProtocol::HTTP2]);
         assert_eq!(alpn, b"\x02h2".as_ref());
 
-        let alpn = AlpnProtocol::HTTP3.encode();
+        let alpn = AlpnProtocol::encode_sequence(&[AlpnProtocol::HTTP3]);
         assert_eq!(alpn, b"\x02h3".as_ref());
     }
 }

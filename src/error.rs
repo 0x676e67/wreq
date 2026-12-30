@@ -64,6 +64,13 @@ impl Error {
         Error::new(Kind::Body, Some(e))
     }
 
+    /// The built-in TLS setting `name` is set where a TLS connector would ignore it.
+    pub(crate) fn tls_connector_conflict(name: &str) -> Error {
+        Error::builder(format!(
+            "`{name}` has no effect with a TLS connector; configure the connector instead"
+        ))
+    }
+
     #[inline]
     pub(crate) fn tls<E: Into<BoxError>>(e: E) -> Error {
         Error::new(Kind::Tls, Some(e))

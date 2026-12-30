@@ -10,7 +10,12 @@ use std::{
 use http::{Uri, Version};
 use lru::DefaultHasher;
 
-use crate::{conn::net::SocketBindOptions, group::Group, proxy::Matcher, tls::TlsOptions};
+use crate::{
+    conn::net::SocketBindOptions,
+    group::Group,
+    proxy::Matcher,
+    tls::{DynTlsConnector, TlsOptions},
+};
 
 /// A key that uniquely identifies a group of interchangeable connections for pooling.
 ///
@@ -31,6 +36,7 @@ pub(crate) struct ConnectionDescriptor {
     version: Option<Version>,
     proxy: Option<Matcher>,
     tls_options: Option<TlsOptions>,
+    tls_connector: Option<Arc<dyn DynTlsConnector>>,
     socket_bind: Option<SocketBindOptions>,
     connection_id: ConnectionId,
 }
@@ -79,6 +85,7 @@ impl ConnectionDescriptor {
         proxy: Option<Matcher>,
         version: Option<Version>,
         tls_options: Option<TlsOptions>,
+        tls_connector: Option<Arc<dyn DynTlsConnector>>,
         socket_bind: Option<SocketBindOptions>,
     ) -> ConnectionDescriptor {
         let connection_id = {
@@ -95,6 +102,7 @@ impl ConnectionDescriptor {
             proxy,
             version,
             tls_options,
+            tls_connector,
             socket_bind,
             connection_id,
         }
@@ -127,6 +135,12 @@ impl ConnectionDescriptor {
     #[inline]
     pub(crate) fn tls_options(&self) -> Option<&TlsOptions> {
         self.tls_options.as_ref()
+    }
+
+    /// Return a reference to the external TLS connector.
+    #[inline]
+    pub(crate) fn tls_connector(&self) -> Option<&Arc<dyn DynTlsConnector>> {
+        self.tls_connector.as_ref()
     }
 
     /// Return a reference to the [`Matcher`].

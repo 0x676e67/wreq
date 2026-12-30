@@ -41,6 +41,7 @@ impl<T: TlsInfoFactory> TlsInfoFactory for MaybeHttpsStream<T> {
     fn tls_info(&self) -> Option<TlsInfo> {
         match self {
             MaybeHttpsStream::Https(tls) => tls.tls_info(),
+            MaybeHttpsStream::External(tls) => tls.tls_info(),
             MaybeHttpsStream::Http(_) => None,
         }
     }

@@ -23,7 +23,7 @@ use ::http::{Extensions, HeaderMap, HeaderValue};
 #[cfg(any(feature = "tokio-rt", feature = "compio-rt"))]
 use net::TcpConnector;
 use pin_project_lite::pin_project;
-use tls_info::TlsInfoFactory;
+pub(crate) use tls_info::TlsInfoFactory;
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use tokio_btls::SslStream;
 use tower::{
@@ -60,13 +60,16 @@ pub struct Unnameable(pub(super) descriptor::ConnectionDescriptor);
 /// - [`AsyncRead`] + [`AsyncWrite`]: For I/O operations
 /// - [`Connection`]: For connection metadata
 /// - [`Send`] + [`Sync`] + [`Unpin`] + `'static`: For async/await compatibility
-trait AsyncConn: AsyncRead + AsyncWrite + Connection + Send + Sync + Unpin + 'static {}
+pub(crate) trait AsyncConn:
+    AsyncRead + AsyncWrite + Connection + Send + Sync + Unpin + 'static
+{
+}
 
 /// An async connection that can also provide TLS information.
 ///
 /// This extends [`AsyncConn`] with the ability to extract TLS certificate information
 /// when available. Useful for connections that may be either plain TCP or TLS-encrypted.
-trait AsyncConnWithInfo: AsyncConn + TlsInfoFactory {}
+pub(crate) trait AsyncConnWithInfo: AsyncConn + TlsInfoFactory {}
 
 impl<T> AsyncConn for T where T: AsyncRead + AsyncWrite + Connection + Send + Sync + Unpin + 'static {}
 
@@ -297,6 +300,22 @@ where
     #[inline]
     fn tls_info(&self) -> Option<TlsInfo> {
         self.stream.tls_info()
+    }
+}
+
+// ===== impl Box<dyn AsyncConnWithInfo> =====
+
+impl Connection for Box<dyn AsyncConnWithInfo> {
+    #[inline]
+    fn connected(&self) -> Connected {
+        (**self).connected()
+    }
+}
+
+impl TlsInfoFactory for Box<dyn AsyncConnWithInfo> {
+    #[inline]
+    fn tls_info(&self) -> Option<TlsInfo> {
+        (**self).tls_info()
     }
 }
 

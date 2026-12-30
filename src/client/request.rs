@@ -782,6 +782,7 @@ impl RequestBuilder {
             let opts = req.config_mut::<RequestOptions>().get_or_insert_default();
             opts.group.emulate(emulation.group);
             opts.tls_options = emulation.tls_options;
+            opts.tls_connector = emulation.tls_connector;
             opts.http1_options = emulation.http1_options;
             #[cfg(feature = "http2")]
             {

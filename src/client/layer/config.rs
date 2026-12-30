@@ -11,8 +11,14 @@ use netty::http2::Http2Options;
 use tower::{Layer, Service};
 
 use crate::{
-    Error, config::RequestConfig, conn::net::SocketBindOptions, ext::UriExt, group::Group,
-    header::OrigHeaderMap, proxy::Matcher, tls::TlsOptions,
+    Error,
+    config::RequestConfig,
+    conn::net::SocketBindOptions,
+    ext::UriExt,
+    group::Group,
+    header::OrigHeaderMap,
+    proxy::Matcher,
+    tls::{DynTlsConnector, TlsOptions},
 };
 
 /// A marker type for the default headers configuration value.
@@ -28,6 +34,7 @@ pub(crate) struct RequestOptions {
     pub proxy: Option<Matcher>,
     pub version: Option<Version>,
     pub tls_options: Option<TlsOptions>,
+    pub tls_connector: Option<Arc<dyn DynTlsConnector>>,
     pub http1_options: Option<Http1Options>,
     #[cfg(feature = "http2")]
     pub http2_options: Option<Http2Options>,
@@ -37,6 +44,7 @@ pub(crate) struct RequestOptions {
 /// Configuration for the [`ConfigService`].
 struct Config {
     https_only: bool,
+    tls_setting: Option<&'static str>,
     headers: HeaderMap,
     orig_headers: RequestConfig<OrigHeaderMap>,
     default_headers: RequestConfig<DefaultHeaders>,
@@ -66,11 +74,20 @@ impl_request_config_value!(RequestOptions);
 
 impl ConfigServiceLayer {
     /// Creates a new [`ConfigServiceLayer`].
-    pub fn new(https_only: bool, headers: HeaderMap, orig_headers: OrigHeaderMap) -> Self {
+    ///
+    /// `tls_setting` names a built-in TLS setting of the client, which the TLS connector of a
+    /// request would ignore.
+    pub fn new(
+        https_only: bool,
+        tls_setting: Option<&'static str>,
+        headers: HeaderMap,
+        orig_headers: OrigHeaderMap,
+    ) -> Self {
         let org_headers = (!orig_headers.is_empty()).then_some(orig_headers);
         ConfigServiceLayer {
             config: Arc::new(Config {
                 https_only,
+                tls_setting,
                 headers,
                 orig_headers: RequestConfig::new(org_headers),
                 default_headers: RequestConfig::new(Some(true)),
@@ -113,6 +130,14 @@ where
         // check if the request URI scheme is valid.
         if !(uri.is_http() || uri.is_https()) || (self.config.https_only && !uri.is_https()) {
             return Either::Right(future::err(Error::uri_bad_scheme(uri.clone()).into()));
+        }
+
+        // A pooled connection would hide the conflict, so it is checked before checkout.
+        if let Some(name) = self.config.tls_setting
+            && RequestConfig::<RequestOptions>::get(req.extensions())
+                .is_some_and(|options| options.tls_connector.is_some())
+        {
+            return Either::Right(future::err(Error::tls_connector_conflict(name).into()));
         }
 
         // check if the request ignores the default headers.

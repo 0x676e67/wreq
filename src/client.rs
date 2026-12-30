@@ -72,7 +72,7 @@ use crate::{
     retry,
     rt::{Executor, Timer},
     tls::{
-        AlpnProtocol, TlsOptions, TlsVersion,
+        AlpnProtocol, DynTlsConnector, TlsConnector, TlsOptions, TlsVersion,
         keylog::KeyLog,
         session::{IntoTlsSessionCache, TlsSessionCache},
         trust::{CertStore, Identity},
@@ -220,6 +220,7 @@ struct Config {
     tls_max_version: Option<TlsVersion>,
     tls_session_cache: Option<Arc<dyn TlsSessionCache>>,
     tls_options: Option<TlsOptions>,
+    tls_connector: Option<Arc<dyn DynTlsConnector>>,
     http1_options: Option<Http1Options>,
     #[cfg(feature = "http2")]
     http2_options: Option<Http2Options>,
@@ -311,6 +312,7 @@ impl Client {
                 tls_max_version: None,
                 tls_session_cache: None,
                 tls_options: None,
+                tls_connector: None,
                 timer: Timer::default(),
                 executor: Executor::default(),
             },
@@ -453,6 +455,27 @@ impl tower::Service<Request> for &'_ Client {
     }
 }
 
+// ===== impl Config =====
+
+impl Config {
+    /// Returns a built-in TLS setting that a TLS connector would silently ignore.
+    fn tls_setting(&self) -> Option<&'static str> {
+        [
+            ("tls_identity", self.tls_identity.is_some()),
+            ("tls_cert_store", self.tls_cert_store.is_some()),
+            ("tls_keylog", self.tls_keylog.is_some()),
+            ("tls_min_version", self.tls_min_version.is_some()),
+            ("tls_max_version", self.tls_max_version.is_some()),
+            ("tls_session_cache", self.tls_session_cache.is_some()),
+            ("tls_sni", !self.tls_sni),
+            ("tls_verify", !self.tls_verify),
+            ("tls_verify_hostname", !self.tls_verify_hostname),
+        ]
+        .into_iter()
+        .find_map(|(name, set)| set.then_some(name))
+    }
+}
+
 // ===== impl ClientBuilder =====
 
 impl ClientBuilder {
@@ -467,6 +490,14 @@ impl ClientBuilder {
 
         if let Some(err) = config.error {
             return Err(err);
+        }
+
+        let tls_setting = config.tls_setting();
+        if config.tls_connector.is_some() {
+            let tls_options = config.tls_options.as_ref().map(|_| "tls_options");
+            if let Some(name) = tls_options.or(tls_setting) {
+                return Err(Error::tls_connector_conflict(name));
+            }
         }
 
         // Prepare proxies
@@ -554,7 +585,11 @@ impl ClientBuilder {
                         config.socket_bind_options.ipv6_address,
                     );
                 })
-                .build(config.tls_options, config.connector_layers)?;
+                .build(
+                    config.tls_options,
+                    config.tls_connector,
+                    config.connector_layers,
+                )?;
 
             #[allow(unused_mut)]
             let mut builder = HttpClient::builder(config.executor);
@@ -606,6 +641,7 @@ impl ClientBuilder {
             let service = ServiceBuilder::new()
                 .layer(ConfigServiceLayer::new(
                     config.https_only,
+                    tls_setting,
                     config.headers,
                     config.orig_headers,
                 ))
@@ -1502,6 +1538,20 @@ impl ClientBuilder {
         self
     }
 
+    /// Sets a connector that performs every TLS handshake of the client, including those with
+    /// HTTPS proxies, in place of the built-in BoringSSL backend.
+    ///
+    /// The connector owns the TLS configuration. Building the client fails if a built-in TLS
+    /// setting other than [`tls_info`](Self::tls_info) has a non-default value, which includes
+    /// [`tls_options`](Self::tls_options) and an [`emulation`](Self::emulation) with TLS
+    /// options.
+    ///
+    /// A request whose emulation has TLS options or a connector of its own uses that instead.
+    pub fn tls_connector(mut self, connector: impl TlsConnector) -> ClientBuilder {
+        self.config.tls_connector = Some(Arc::new(connector));
+        self
+    }
+
     // DNS options
 
     /// Disables the hickory-dns async resolver.
@@ -1661,11 +1711,14 @@ impl ClientBuilder {
     #[inline]
     pub fn emulation<T: IntoEmulation>(self, emulation: T) -> ClientBuilder {
         let emulation = emulation.into_emulation();
-        let builder = self
+        let mut builder = self
             .tls_options(emulation.tls_options)
             .http1_options(emulation.http1_options)
             .default_headers(emulation.headers)
             .orig_headers(emulation.orig_headers);
+        if emulation.tls_connector.is_some() {
+            builder.config.tls_connector = emulation.tls_connector;
+        }
         #[cfg(feature = "http2")]
         let builder = builder.http2_options(emulation.http2_options);
         builder

@@ -30,9 +30,10 @@ use tower::{BoxError, Service};
 
 use crate::{
     Error,
-    conn::{Connected, Connection, descriptor::ConnectionDescriptor},
+    conn::{AsyncConnWithInfo, Connected, Connection, descriptor::ConnectionDescriptor},
     tls::{
-        AlpnProtocol, AlpsProtocol, EchGrease, KeyShare, TlsOptions, TlsVersion,
+        AlpnProtocol, AlpsProtocol, DynTlsConnector, EchGrease, KeyShare, TlsIo, TlsOptions,
+        TlsPeer, TlsVersion,
         keylog::KeyLog,
         session::{Key, LruTlsSessionCache, TlsSession, TlsSessionCache},
         trust::{CertStore, Identity},
@@ -68,7 +69,7 @@ fn ech_grease_parameters(
     }
 }
 
-/// Settings for [`TlsConnector`]
+/// Settings for [`BoringConnector`]
 #[derive(Clone)]
 pub struct HandshakeSettings {
     no_ticket: bool,
@@ -87,10 +88,10 @@ pub struct HandshakeSettings {
 #[derive(Clone)]
 pub struct HttpsConnector<T> {
     http: T,
-    tls: TlsConnector,
+    tls: TlsBackend,
 }
 
-/// A builder for creating a `TlsConnector`.
+/// A builder for creating a [`TlsBackend`].
 pub struct TlsConnectorBuilder {
     alpn_protocol: Option<AlpnProtocol>,
     max_version: Option<TlsVersion>,
@@ -104,9 +105,24 @@ pub struct TlsConnectorBuilder {
     session_cache: Arc<dyn TlsSessionCache>,
 }
 
+/// The implementation that performs the TLS handshakes of a client.
+#[derive(Clone)]
+pub enum TlsBackend {
+    /// The built-in BoringSSL backend.
+    Boring(BoringConnector),
+    /// A connector set with `ClientBuilder::tls_connector`.
+    External {
+        connector: Arc<dyn DynTlsConnector>,
+        /// The protocol the client is pinned to, if any.
+        alpn_protocol: Option<AlpnProtocol>,
+        /// Set once every handshake is one with an HTTPS proxy.
+        proxy: bool,
+    },
+}
+
 /// A layer which wraps services in an `SslConnector`.
 #[derive(Clone)]
-pub struct TlsConnector {
+pub struct BoringConnector {
     ssl: SslConnector,
     cache: Option<Arc<dyn TlsSessionCache>>,
     settings: HandshakeSettings,
@@ -121,23 +137,26 @@ where
     S::Future: Unpin + Send + 'static,
     T: AsyncRead + AsyncWrite + Connection + Unpin + Debug + Sync + Send + 'static,
 {
-    /// Creates a new [`HttpsConnector`] with a given [`TlsConnector`].
+    /// Creates a new [`HttpsConnector`] with a given [`TlsBackend`].
     #[inline]
-    pub fn new(http: S, tls: TlsConnector) -> HttpsConnector<S> {
+    pub fn new(http: S, tls: TlsBackend) -> HttpsConnector<S> {
         HttpsConnector { http, tls }
     }
 
-    /// Disables ALPN negotiation.
+    /// Disables ALPN negotiation, for connections to an HTTPS proxy.
     #[inline]
     pub fn no_alpn(&mut self) -> &mut Self {
-        self.tls.settings.alpn_protocols = None;
+        match &mut self.tls {
+            TlsBackend::Boring(tls) => tls.settings.alpn_protocols = None,
+            TlsBackend::External { proxy, .. } => *proxy = true,
+        }
         self
     }
 }
 
-// ===== impl TlsConnector =====
+// ===== impl TlsBackend =====
 
-impl TlsConnector {
+impl TlsBackend {
     /// Creates a new [`TlsConnectorBuilder`] with the given configuration.
     pub fn builder() -> TlsConnectorBuilder {
         TlsConnectorBuilder {
@@ -154,6 +173,102 @@ impl TlsConnector {
         }
     }
 
+    /// Performs the handshake with the HTTPS proxy at `uri`, which offers no ALPN.
+    pub(super) async fn connect_proxy<T>(
+        &self,
+        io: T,
+        uri: Uri,
+    ) -> Result<MaybeHttpsStream<T>, BoxError>
+    where
+        T: AsyncRead + AsyncWrite + Connection + Send + Sync + Unpin + 'static,
+    {
+        match self {
+            TlsBackend::Boring(tls) => perform_handshake(tls.setup_ssl(uri)?, io).await,
+            TlsBackend::External { connector, .. } => {
+                external_handshake(&**connector, io, &uri, &[], true).await
+            }
+        }
+    }
+
+    /// Performs the handshake with the host of `descriptor`.
+    pub(super) async fn connect<T>(
+        &self,
+        io: T,
+        descriptor: ConnectionDescriptor,
+    ) -> Result<MaybeHttpsStream<T>, BoxError>
+    where
+        T: AsyncRead + AsyncWrite + Connection + Send + Sync + Unpin + 'static,
+    {
+        match self {
+            TlsBackend::Boring(tls) => perform_handshake(tls.setup_ssl2(descriptor)?, io).await,
+            TlsBackend::External {
+                connector,
+                alpn_protocol,
+                proxy,
+            } => {
+                let configured = match alpn_protocol.as_slice() {
+                    [] => &[AlpnProtocol::HTTP2, AlpnProtocol::HTTP1],
+                    pinned => pinned,
+                };
+                let alpn = alpn_protocols_for(descriptor.version(), Some(configured))
+                    .filter(|_| !proxy)
+                    .unwrap_or_default();
+                external_handshake(&**connector, io, descriptor.uri(), alpn, *proxy).await
+            }
+        }
+    }
+}
+
+async fn perform_handshake<T>(ssl: Ssl, conn: T) -> Result<MaybeHttpsStream<T>, BoxError>
+where
+    T: AsyncRead + AsyncWrite + Unpin,
+{
+    let mut stream = SslStream::new(ssl, conn)?;
+    Pin::new(&mut stream).connect().await?;
+    Ok(MaybeHttpsStream::Https(stream))
+}
+
+/// Returns the ALPN protocols to offer: the one of a pinned HTTP version, otherwise `configured`.
+fn alpn_protocols_for(
+    version: Option<Version>,
+    configured: Option<&[AlpnProtocol]>,
+) -> Option<&[AlpnProtocol]> {
+    match version {
+        Some(Version::HTTP_11 | Version::HTTP_10 | Version::HTTP_09) => {
+            Some(&[AlpnProtocol::HTTP1])
+        }
+        Some(Version::HTTP_2) => Some(&[AlpnProtocol::HTTP2]),
+        Some(Version::HTTP_3) => Some(&[AlpnProtocol::HTTP3]),
+        // For unknown versions, we don't set any ALPN protocols.
+        Some(_) => None,
+        // Default use the connector configuration.
+        None => configured,
+    }
+}
+
+async fn external_handshake<T>(
+    connector: &dyn DynTlsConnector,
+    io: T,
+    uri: &Uri,
+    alpn: &[AlpnProtocol],
+    is_proxy: bool,
+) -> Result<MaybeHttpsStream<T>, BoxError>
+where
+    T: AsyncRead + AsyncWrite + Connection + Send + Sync + Unpin + 'static,
+{
+    let host = uri.host().filter(|host| !host.is_empty());
+    let peer = TlsPeer {
+        host: BoringConnector::normalize_host(host.ok_or("URI missing host")?),
+        alpn,
+        is_proxy,
+    };
+    let stream = connector.connect(TlsIo::new(io), peer).await?;
+    Ok(MaybeHttpsStream::External(stream))
+}
+
+// ===== impl BoringConnector =====
+
+impl BoringConnector {
     fn setup_ssl(&self, uri: Uri) -> Result<Ssl, BoxError> {
         let mut cfg = self.ssl.configure()?;
         // Proxy hops keep hostname verification whenever peer verification is enabled.
@@ -174,27 +289,10 @@ impl TlsConnector {
         cfg.set_verify_hostname(self.settings.verify_hostname);
 
         // Set ALPN protocols
-        if let Some(version) = descriptor.version() {
-            match version {
-                Version::HTTP_11 | Version::HTTP_10 | Version::HTTP_09 => {
-                    cfg.set_alpn_protos(&AlpnProtocol::HTTP1.encode())?;
-                }
-                Version::HTTP_2 => {
-                    cfg.set_alpn_protos(&AlpnProtocol::HTTP2.encode())?;
-                }
-                Version::HTTP_3 => {
-                    cfg.set_alpn_protos(&AlpnProtocol::HTTP3.encode())?;
-                }
-                _ => {
-                    // For unknown versions, we don't set any ALPN protocols.
-                }
-            }
-        } else {
-            // Default use the connector configuration.
-            if let Some(ref alpn_values) = self.settings.alpn_protocols {
-                let encoded = AlpnProtocol::encode_sequence(alpn_values.as_ref());
-                cfg.set_alpn_protos(&encoded)?;
-            }
+        let configured = self.settings.alpn_protocols.as_deref();
+        if let Some(alpn_values) = alpn_protocols_for(descriptor.version(), configured) {
+            let encoded = AlpnProtocol::encode_sequence(alpn_values);
+            cfg.set_alpn_protos(&encoded)?;
         }
 
         // Set ALPS protos
@@ -346,8 +444,18 @@ impl TlsConnectorBuilder {
         self
     }
 
-    /// Build the `TlsConnector` with the provided configuration.
-    pub fn build<'a, T>(&self, opts: T) -> crate::Result<TlsConnector>
+    /// Returns a [`TlsBackend`] that performs its handshakes with `connector`.
+    #[inline]
+    pub(crate) fn external(&self, connector: Arc<dyn DynTlsConnector>) -> TlsBackend {
+        TlsBackend::External {
+            connector,
+            alpn_protocol: self.alpn_protocol,
+            proxy: false,
+        }
+    }
+
+    /// Build the BoringSSL [`TlsBackend`] with the provided configuration.
+    pub fn build<'a, T>(&self, opts: T) -> crate::Result<TlsBackend>
     where
         T: Into<Cow<'a, TlsOptions>>,
     {
@@ -509,11 +617,11 @@ impl TlsConnectorBuilder {
             session_cache
         });
 
-        Ok(TlsConnector {
+        Ok(TlsBackend::Boring(BoringConnector {
             ssl: connector.build(),
             cache,
             settings,
-        })
+        }))
     }
 }
 
@@ -523,6 +631,8 @@ pub enum MaybeHttpsStream<T> {
     Http(T),
     /// An SSL-wrapped HTTP stream.
     Https(SslStream<T>),
+    /// A stream wrapped by an external TLS connector.
+    External(Box<dyn AsyncConnWithInfo>),
 }
 
 /// A connection that has been established with a TLS handshake.
@@ -533,12 +643,16 @@ pub struct EstablishedConn<IO> {
 
 // ===== impl MaybeHttpsStream =====
 
-impl<T> AsRef<T> for MaybeHttpsStream<T> {
-    #[inline]
-    fn as_ref(&self) -> &T {
-        match self {
-            MaybeHttpsStream::Http(s) => s,
-            MaybeHttpsStream::Https(s) => s.get_ref(),
+if_tokio_rt! {
+    impl<T> MaybeHttpsStream<T> {
+        /// Returns the underlying stream, which an external TLS connector does not expose.
+        #[inline]
+        pub fn get_ref(&self) -> Option<&T> {
+            match self {
+                MaybeHttpsStream::Http(s) => Some(s),
+                MaybeHttpsStream::Https(s) => Some(s.get_ref()),
+                MaybeHttpsStream::External(_) => None,
+            }
         }
     }
 }
@@ -552,6 +666,7 @@ where
         match self {
             MaybeHttpsStream::Http(s) => s.connected(),
             MaybeHttpsStream::Https(s) => s.get_ref().connected(),
+            MaybeHttpsStream::External(s) => s.connected(),
         }
     }
 }
@@ -561,6 +676,7 @@ impl<T> fmt::Debug for MaybeHttpsStream<T> {
         match *self {
             MaybeHttpsStream::Http(..) => f.pad("Http(..)"),
             MaybeHttpsStream::Https(..) => f.pad("Https(..)"),
+            MaybeHttpsStream::External(..) => f.pad("External(..)"),
         }
     }
 }
@@ -578,6 +694,7 @@ where
         match self.as_mut().get_mut() {
             MaybeHttpsStream::Http(inner) => Pin::new(inner).poll_read(cx, buf),
             MaybeHttpsStream::Https(inner) => Pin::new(inner).poll_read(cx, buf),
+            MaybeHttpsStream::External(inner) => Pin::new(inner).poll_read(cx, buf),
         }
     }
 }
@@ -595,6 +712,7 @@ where
         match self.as_mut().get_mut() {
             MaybeHttpsStream::Http(inner) => Pin::new(inner).poll_write(ctx, buf),
             MaybeHttpsStream::Https(inner) => Pin::new(inner).poll_write(ctx, buf),
+            MaybeHttpsStream::External(inner) => Pin::new(inner).poll_write(ctx, buf),
         }
     }
 
@@ -603,6 +721,7 @@ where
         match self.as_mut().get_mut() {
             MaybeHttpsStream::Http(inner) => Pin::new(inner).poll_flush(ctx),
             MaybeHttpsStream::Https(inner) => Pin::new(inner).poll_flush(ctx),
+            MaybeHttpsStream::External(inner) => Pin::new(inner).poll_flush(ctx),
         }
     }
 
@@ -611,6 +730,7 @@ where
         match self.as_mut().get_mut() {
             MaybeHttpsStream::Http(inner) => Pin::new(inner).poll_shutdown(ctx),
             MaybeHttpsStream::Https(inner) => Pin::new(inner).poll_shutdown(ctx),
+            MaybeHttpsStream::External(inner) => Pin::new(inner).poll_shutdown(ctx),
         }
     }
 
@@ -619,6 +739,7 @@ where
         match self {
             MaybeHttpsStream::Http(inner) => inner.is_write_vectored(),
             MaybeHttpsStream::Https(inner) => inner.is_write_vectored(),
+            MaybeHttpsStream::External(inner) => inner.is_write_vectored(),
         }
     }
 
@@ -631,6 +752,7 @@ where
         match self.get_mut() {
             MaybeHttpsStream::Http(inner) => Pin::new(inner).poll_write_vectored(cx, bufs),
             MaybeHttpsStream::Https(inner) => Pin::new(inner).poll_write_vectored(cx, bufs),
+            MaybeHttpsStream::External(inner) => Pin::new(inner).poll_write_vectored(cx, bufs),
         }
     }
 }

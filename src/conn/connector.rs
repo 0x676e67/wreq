@@ -31,9 +31,9 @@ use crate::{
     proxy::{Intercepted, Matcher as ProxyMatcher, matcher::Intercept},
     rt::Timer,
     tls::{
-        TlsOptions,
+        DynTlsConnector, TlsOptions,
         conn::{
-            EstablishedConn, HttpsConnector, MaybeHttpsStream, TlsConnector, TlsConnectorBuilder,
+            EstablishedConn, HttpsConnector, MaybeHttpsStream, TlsBackend, TlsConnectorBuilder,
         },
     },
 };
@@ -86,7 +86,7 @@ pub struct TransportConnector {
     config: Config,
     #[cfg(feature = "socks")]
     resolver: DynResolver,
-    tls: TlsConnector,
+    tls: TlsBackend,
     http: HttpConnector,
     builder: Arc<TlsConnectorBuilder>,
 }
@@ -108,7 +108,7 @@ impl ConnectorBuilder {
             #[cfg(feature = "socks")]
             resolver: resolver.clone(),
             http: HttpConnector::new(resolver, TcpConnector::new()),
-            builder: TlsConnector::builder(),
+            builder: TlsBackend::builder(),
         }
     }
 
@@ -171,6 +171,7 @@ impl ConnectorBuilder {
     pub fn build(
         self,
         tls_options: Option<TlsOptions>,
+        tls_connector: Option<Arc<dyn DynTlsConnector>>,
         layers: Vec<BoxedConnectorLayer>,
     ) -> crate::Result<Connector> {
         let timeout = TimeoutLayer::new(self.timer, self.timeout);
@@ -179,9 +180,12 @@ impl ConnectorBuilder {
             #[cfg(feature = "socks")]
             resolver: self.resolver.clone(),
             http: self.http,
-            tls: self
-                .builder
-                .build(tls_options.map(Cow::Owned).unwrap_or_default())?,
+            tls: match tls_connector {
+                Some(connector) => self.builder.external(connector),
+                None => self
+                    .builder
+                    .build(tls_options.map(Cow::Owned).unwrap_or_default())?,
+            },
             builder: Arc::new(self.builder),
         };
 
@@ -222,17 +226,32 @@ impl ConnectorBuilder {
 // ===== impl TransportConnector =====
 
 impl TransportConnector {
+    /// Returns the backend for `descriptor`: its own connector or TLS options, or else the
+    /// client's.
+    fn tls_backend(&self, descriptor: &ConnectionDescriptor) -> crate::Result<TlsBackend> {
+        if let Some(connector) = descriptor.tls_connector() {
+            return Ok(self.builder.external(connector.clone()));
+        }
+        match descriptor.tls_options() {
+            Some(opts) => self.builder.build(Cow::Borrowed(opts)),
+            None => Ok(self.tls.clone()),
+        }
+    }
+
     fn build_https_connector(
         &self,
         https: bool,
         descriptor: &ConnectionDescriptor,
     ) -> Result<HttpsConnector<HttpConnector>, BoxError> {
         let mut http = self.http.clone();
+        let tls = self.tls_backend(descriptor)?;
 
         // Disable Nagle's algorithm for TLS handshake
         //
         // https://www.openssl.org/docs/man1.1.1/man3/SSL_connect.html#NOTES
-        if https && !self.config.nodelay {
+        //
+        // An external TLS connector hides the socket, so Nagle could not be re-enabled.
+        if https && !self.config.nodelay && matches!(tls, TlsBackend::Boring(_)) {
             http.set_nodelay(true);
         }
 
@@ -256,13 +275,6 @@ impl TransportConnector {
             }
         }
 
-        // Prefer TLS options from metadata, fallback to default
-        let tls = descriptor
-            .tls_options()
-            .map(|opts| self.builder.build(Cow::Borrowed(opts)))
-            .transpose()?
-            .unwrap_or_else(|| self.tls.clone());
-
         Ok(HttpsConnector::new(http, tls))
     }
 
@@ -283,6 +295,11 @@ impl TransportConnector {
                 tls_info: self.config.tls_info,
                 proxy: None,
             },
+            MaybeHttpsStream::External(stream) => Conn {
+                stream: self.config.verbose.wrap(stream),
+                tls_info: self.config.tls_info,
+                proxy: None,
+            },
         };
 
         Ok(conn)
@@ -298,6 +315,7 @@ impl TransportConnector {
         let conn = match io {
             MaybeHttpsStream::Http(stream) => self.config.verbose.wrap(stream),
             MaybeHttpsStream::Https(stream) => self.config.verbose.wrap(TlsConn { stream }),
+            MaybeHttpsStream::External(stream) => self.config.verbose.wrap(stream),
         };
 
         Ok(Conn {
@@ -328,8 +346,8 @@ impl TransportConnector {
 
         // Re-enable Nagle's algorithm if it was disabled earlier
         if_tokio_rt!(block:{
-            if is_https && !self.config.nodelay {
-                io.as_ref().set_nodelay(false)?;
+            if is_https && !self.config.nodelay && let Some(tcp) = io.get_ref() {
+                tcp.set_nodelay(false)?;
             }
         });
 
@@ -387,8 +405,8 @@ impl TransportConnector {
 
                         // Re-enable Nagle's algorithm if it was disabled earlier
                         if_tokio_rt!(block:{
-                            if is_https && !self.config.nodelay {
-                                io.as_ref().set_nodelay(false)?;
+                            if is_https && !self.config.nodelay && let Some(tcp) = io.get_ref() {
+                                tcp.set_nodelay(false)?;
                             }
                         });
 
@@ -427,8 +445,10 @@ impl TransportConnector {
 
                     // Re-enable Nagle's algorithm if it was disabled earlier
                     if_tokio_rt!(block:{
-                        if !self.config.nodelay {
-                            io.as_ref().as_ref().set_nodelay(false)?;
+                        if !self.config.nodelay
+                            && let Some(tcp) = io.get_ref().and_then(|io| io.get_ref())
+                        {
+                            tcp.set_nodelay(false)?;
                         }
                     });
 
@@ -446,8 +466,10 @@ impl TransportConnector {
                 trace!("connecting via Unix socket: {:?}", unix_socket);
 
                 // Create a Unix connector with the specified socket path.
-                let mut connector =
-                    HttpsConnector::new(UnixConnector::new(unix_socket), self.tls.clone());
+                let mut connector = HttpsConnector::new(
+                    UnixConnector::new(unix_socket),
+                    self.tls_backend(&descriptor)?,
+                );
 
                 // If the target URI is HTTPS, establish a CONNECT tunnel over the Unix socket,
                 // then upgrade the tunneled stream to TLS.

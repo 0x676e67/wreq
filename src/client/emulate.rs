@@ -1,9 +1,15 @@
+use std::sync::Arc;
+
 use http::HeaderMap;
 use netty::http1::Http1Options;
 #[cfg(feature = "http2")]
 use netty::http2::Http2Options;
 
-use crate::{group::Group, header::OrigHeaderMap, tls::TlsOptions};
+use crate::{
+    group::Group,
+    header::OrigHeaderMap,
+    tls::{DynTlsConnector, TlsConnector, TlsOptions},
+};
 
 /// Converts a value into an [`Emulation`] configuration.
 ///
@@ -31,6 +37,8 @@ pub struct EmulationBuilder {
 #[derive(Debug, Clone)]
 pub struct Emulation {
     pub(crate) group: Group,
+
+    pub(crate) tls_connector: Option<Arc<dyn DynTlsConnector>>,
 
     /// Default headers applied to outgoing requests.
     pub headers: HeaderMap,
@@ -76,6 +84,17 @@ impl EmulationBuilder {
         self
     }
 
+    /// Sets a connector that performs the TLS handshakes, in place of
+    /// [`tls_options`](Self::tls_options).
+    ///
+    /// Emulations with different connectors need different groups, or they share pooled
+    /// connections.
+    #[inline]
+    pub fn tls_connector(mut self, connector: impl TlsConnector) -> Self {
+        self.emulation.tls_connector = Some(Arc::new(connector));
+        self
+    }
+
     /// Sets the default headers.
     #[inline]
     pub fn headers(mut self, src: HeaderMap) -> Self {
@@ -107,6 +126,7 @@ impl Emulation {
         EmulationBuilder {
             emulation: Emulation {
                 group: Group::default(),
+                tls_connector: None,
                 headers: HeaderMap::new(),
                 orig_headers: OrigHeaderMap::new(),
                 tls_options: None,
