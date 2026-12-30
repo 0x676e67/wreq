@@ -6,7 +6,7 @@ use http::{Version, header::COOKIE};
 use support::server;
 use wreq::{Client, cookie::Jar};
 
-#[tokio::test]
+#[support::test]
 async fn cookie_response_accessor() {
     let server = server::http(move |_req| async move {
         http::Response::builder()
@@ -74,7 +74,7 @@ async fn cookie_response_accessor() {
     assert!(cookies[8].same_site_strict());
 }
 
-#[tokio::test]
+#[support::test]
 async fn cookie_store_simple() {
     let server = server::http(move |req| async move {
         if req.uri() == "/2" {
@@ -95,7 +95,7 @@ async fn cookie_store_simple() {
     client.get(&url).send().await.unwrap();
 }
 
-#[tokio::test]
+#[support::test]
 async fn cookie_store_overwrite_existing() {
     let server = server::http(move |req| async move {
         if req.uri() == "/" {
@@ -128,7 +128,7 @@ async fn cookie_store_overwrite_existing() {
     client.get(&url).send().await.unwrap();
 }
 
-#[tokio::test]
+#[support::test]
 async fn cookie_store_max_age() {
     let server = server::http(move |req| async move {
         assert_eq!(req.headers().get("cookie"), None);
@@ -144,7 +144,7 @@ async fn cookie_store_max_age() {
     client.get(&url).send().await.unwrap();
 }
 
-#[tokio::test]
+#[support::test]
 async fn cookie_store_expires() {
     let server = server::http(move |req| async move {
         assert_eq!(req.headers().get("cookie"), None);
@@ -164,7 +164,7 @@ async fn cookie_store_expires() {
     client.get(&url).send().await.unwrap();
 }
 
-#[tokio::test]
+#[support::test]
 async fn cookie_store_path() {
     let server = server::http(move |req| async move {
         if req.uri() == "/" {
@@ -190,7 +190,7 @@ async fn cookie_store_path() {
     client.get(&url).send().await.unwrap();
 }
 
-#[tokio::test]
+#[support::test]
 async fn cookie_store_stores_response_cookie_with_manual_cookie() {
     let server = server::http(|req| async move {
         if req.uri() == "/1" {
@@ -221,7 +221,7 @@ async fn cookie_store_stores_response_cookie_with_manual_cookie() {
     let _ = client.get(&check_url).send().await.unwrap();
 }
 
-#[tokio::test]
+#[support::test]
 async fn cookie_request_level_compression() {
     let server = server::http(|req| async move {
         match req.uri().path() {
@@ -305,7 +305,7 @@ async fn cookie_request_level_compression() {
         .unwrap();
 }
 
-#[tokio::test]
+#[support::test]
 async fn cookie_request_order_matches_chromium() {
     let server = server::http(|req| async move {
         match req.uri().path() {

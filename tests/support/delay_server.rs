@@ -34,66 +34,63 @@ impl Server {
         let (shutdown_tx, shutdown_rx) = oneshot::channel();
         let (server_terminated_tx, server_terminated_rx) = oneshot::channel();
 
-        let tcp_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let addr = tcp_listener.local_addr().unwrap();
+        let addr = super::tokio_thread(move |addr_tx| async move {
+            let tcp_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            addr_tx.send(tcp_listener.local_addr().unwrap()).unwrap();
 
-        tokio::spawn(async move {
             let mut builder =
                 hyper_util::server::conn::auto::Builder::new(hyper_util::rt::TokioExecutor::new());
             apply_config(&mut builder);
 
-            tokio::spawn(async move {
-                let builder = builder;
-                let (connection_shutdown_tx, connection_shutdown_rx) = oneshot::channel();
-                let connection_shutdown_rx = connection_shutdown_rx.shared();
-                let mut shutdown_rx = std::pin::pin!(shutdown_rx);
+            let (connection_shutdown_tx, connection_shutdown_rx) = oneshot::channel();
+            let connection_shutdown_rx = connection_shutdown_rx.shared();
+            let mut shutdown_rx = std::pin::pin!(shutdown_rx);
 
-                let mut handles = Vec::new();
-                loop {
-                    select! {
-                        _ = shutdown_rx.as_mut() => {
-                            connection_shutdown_tx.send(()).unwrap();
-                            break;
-                        }
-                        res = tcp_listener.accept() => {
-                            let (stream, _) = res.unwrap();
-                            let io = hyper_util::rt::TokioIo::new(stream);
+            let mut handles = Vec::new();
+            loop {
+                select! {
+                    _ = shutdown_rx.as_mut() => {
+                        connection_shutdown_tx.send(()).unwrap();
+                        break;
+                    }
+                    res = tcp_listener.accept() => {
+                        let (stream, _) = res.unwrap();
+                        let io = hyper_util::rt::TokioIo::new(stream);
 
-
-                            let handle = tokio::spawn({
-                                let connection_shutdown_rx = connection_shutdown_rx.clone();
-                                let func = func.clone();
-                                let svc = service_fn(move |req| {
-                                    let fut = func(req);
-                                    async move {
-                                    Ok::<_, Infallible>(fut.await)
-                                }});
-                                let builder = builder.clone();
-
+                        let handle = tokio::spawn({
+                            let connection_shutdown_rx = connection_shutdown_rx.clone();
+                            let func = func.clone();
+                            let svc = service_fn(move |req| {
+                                let fut = func(req);
                                 async move {
-                                    let fut = builder.serve_connection_with_upgrades(io, svc);
-                                    tokio::time::sleep(delay).await;
-
-                                    let mut conn = std::pin::pin!(fut);
-
-                                    select! {
-                                        _ = conn.as_mut() => {}
-                                        _ = connection_shutdown_rx => {
-                                            conn.as_mut().graceful_shutdown();
-                                            conn.await.unwrap();
-                                        }
-                                    }
+                                    Ok::<_, Infallible>(fut.await)
                                 }
                             });
+                            let builder = builder.clone();
 
-                            handles.push(handle);
-                        }
+                            async move {
+                                let fut = builder.serve_connection_with_upgrades(io, svc);
+                                tokio::time::sleep(delay).await;
+
+                                let mut conn = std::pin::pin!(fut);
+
+                                select! {
+                                    _ = conn.as_mut() => {}
+                                    _ = connection_shutdown_rx => {
+                                        conn.as_mut().graceful_shutdown();
+                                        conn.await.unwrap();
+                                    }
+                                }
+                            }
+                        });
+
+                        handles.push(handle);
                     }
                 }
+            }
 
-                futures_util::future::join_all(handles).await;
-                server_terminated_tx.send(()).unwrap();
-            });
+            futures_util::future::join_all(handles).await;
+            let _ = server_terminated_tx.send(());
         });
 
         Self {

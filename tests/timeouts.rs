@@ -8,7 +8,7 @@ use pretty_env_logger::env_logger;
 use support::{layer::DelayLayer, server};
 use wreq::Client;
 
-#[tokio::test]
+#[support::test]
 async fn client_timeout() {
     let _ = env_logger::try_init();
 
@@ -33,7 +33,7 @@ async fn client_timeout() {
     assert_eq!(err.uri().map(|u| u.to_string()), Some(url));
 }
 
-#[tokio::test]
+#[support::test]
 async fn request_timeout() {
     let _ = env_logger::try_init();
 
@@ -60,7 +60,7 @@ async fn request_timeout() {
     assert_eq!(err.uri().map(|u| u.to_string()), Some(url));
 }
 
-#[tokio::test]
+#[support::test]
 async fn connect_timeout() {
     let _ = env_logger::try_init();
 
@@ -85,7 +85,7 @@ async fn connect_timeout() {
     assert!(err.is_timeout());
 }
 
-#[tokio::test]
+#[support::test]
 async fn connect_many_timeout_succeeds() {
     let _ = env_logger::try_init();
 
@@ -112,7 +112,7 @@ async fn connect_many_timeout_succeeds() {
         .unwrap();
 }
 
-#[tokio::test]
+#[support::test]
 async fn connect_many_timeout() {
     let _ = env_logger::try_init();
 
@@ -143,7 +143,7 @@ async fn connect_many_timeout() {
 }
 
 #[cfg(feature = "stream")]
-#[tokio::test]
+#[support::test]
 async fn response_timeout() {
     let _ = env_logger::try_init();
 
@@ -173,7 +173,7 @@ async fn response_timeout() {
 }
 
 #[cfg(feature = "stream")]
-#[tokio::test]
+#[support::test]
 async fn total_timeout_includes_response_head_and_body() {
     let _ = env_logger::try_init();
 
@@ -200,7 +200,7 @@ async fn total_timeout_includes_response_head_and_body() {
     assert!(err.is_body() && err.is_timeout());
 }
 
-#[tokio::test]
+#[support::test]
 async fn read_timeout_applies_to_headers() {
     let _ = env_logger::try_init();
 
@@ -227,7 +227,7 @@ async fn read_timeout_applies_to_headers() {
 }
 
 #[cfg(feature = "stream")]
-#[tokio::test]
+#[support::test]
 async fn read_timeout_applies_to_body() {
     let _ = env_logger::try_init();
 
@@ -257,7 +257,7 @@ async fn read_timeout_applies_to_body() {
 }
 
 #[cfg(feature = "stream")]
-#[tokio::test]
+#[support::test]
 async fn read_timeout_allows_slow_response_body() {
     let _ = env_logger::try_init();
 
@@ -296,7 +296,7 @@ async fn read_timeout_allows_slow_response_body() {
 }
 
 #[cfg(feature = "stream")]
-#[tokio::test]
+#[support::test]
 async fn read_timeout_ignores_time_between_reads() {
     use futures_util::StreamExt;
 
@@ -315,12 +315,12 @@ async fn read_timeout_ignores_time_between_reads() {
     let mut stream = res.bytes_stream();
     assert_eq!(stream.next().await.unwrap().unwrap(), "Hello");
 
-    tokio::time::sleep(Duration::from_millis(300)).await;
+    support::sleep(Duration::from_millis(300)).await;
     let next = stream.next().await.transpose().expect("read after pause");
     assert!(next.is_none());
 }
 
-#[tokio::test]
+#[support::test]
 async fn response_body_timeout_forwards_size_hint() {
     let _ = env_logger::try_init();
 

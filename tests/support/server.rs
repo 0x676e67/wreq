@@ -18,6 +18,7 @@ pub enum Event {
 }
 
 impl Server {
+    #[allow(unused)]
     pub fn addr(&self) -> net::SocketAddr {
         self.addr
     }
