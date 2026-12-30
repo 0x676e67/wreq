@@ -65,9 +65,8 @@ impl Policy {
 
     /// Create a retry policy scoped to requests for a specific host.
     ///
-    /// This is a convenience method that creates a retry policy which only applies
-    /// to requests targeting the specified host. Requests to other hosts will not
-    /// be retried under this policy.
+    /// Requests to other hosts bypass the classifier and are never retried by
+    /// this policy. They do not affect its retry budget.
     ///
     /// # Arguments
     /// * `host` - The hostname to match against request URIs (e.g., "api.example.com")
