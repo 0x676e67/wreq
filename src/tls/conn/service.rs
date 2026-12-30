@@ -7,7 +7,6 @@ use std::{
 
 use http::{Uri, uri::Scheme};
 use tokio::io::{AsyncRead, AsyncWrite};
-use tokio_btls::SslStream;
 use tower::{BoxError, Service};
 
 use super::{EstablishedConn, HttpsConnector, MaybeHttpsStream};
@@ -17,15 +16,6 @@ use crate::{
 };
 
 type BoxFuture<T, E> = Pin<Box<dyn Future<Output = Result<T, E>> + Send>>;
-
-async fn perform_handshake<T>(ssl: btls::ssl::Ssl, conn: T) -> Result<MaybeHttpsStream<T>, BoxError>
-where
-    T: AsyncRead + AsyncWrite + Unpin,
-{
-    let mut stream = SslStream::new(ssl, conn)?;
-    Pin::new(&mut stream).connect().await?;
-    Ok(MaybeHttpsStream::Https(stream))
-}
 
 impl<T, S> Service<Uri> for HttpsConnector<S>
 where
@@ -55,8 +45,7 @@ where
                 return Ok(MaybeHttpsStream::Http(conn));
             }
 
-            let ssl = tls.setup_ssl(uri)?;
-            perform_handshake(ssl, conn).await
+            tls.connect_proxy(conn, uri).await
         };
 
         Box::pin(f)
@@ -92,8 +81,7 @@ where
                 return Ok(MaybeHttpsStream::Http(conn));
             }
 
-            let ssl = tls.setup_ssl2(descriptor)?;
-            perform_handshake(ssl, conn).await
+            tls.connect(conn, descriptor).await
         };
 
         Box::pin(f)
@@ -106,7 +94,7 @@ where
     S::Error: Into<BoxError>,
     S::Future: Unpin + Send + 'static,
     T: AsyncRead + AsyncWrite + Connection + Unpin + Debug + Sync + Send + 'static,
-    IO: AsyncRead + AsyncWrite + Unpin + Send + Sync + Debug + 'static,
+    IO: AsyncRead + AsyncWrite + Connection + Unpin + Send + Sync + Debug + 'static,
 {
     type Response = MaybeHttpsStream<IO>;
     type Error = BoxError;
@@ -125,8 +113,7 @@ where
                 return Ok(MaybeHttpsStream::Http(conn.io));
             }
 
-            let ssl = tls.setup_ssl2(conn.descriptor)?;
-            perform_handshake(ssl, conn.io).await
+            tls.connect(conn.io, conn.descriptor).await
         };
 
         Box::pin(fut)
