@@ -50,6 +50,46 @@ async fn retries_apply_in_scope() {
     assert_eq!(resp.status(), 200);
 }
 
+#[tokio::test]
+async fn retries_do_not_apply_out_of_scope() {
+    let requests = Arc::new(AtomicUsize::new(0));
+    let server = server::http({
+        let requests = requests.clone();
+        move |_| {
+            requests.fetch_add(1, Ordering::Relaxed);
+            async {
+                http::Response::builder()
+                    .status(http::StatusCode::SERVICE_UNAVAILABLE)
+                    .body(Default::default())
+                    .unwrap()
+            }
+        }
+    });
+
+    let classifications = Arc::new(AtomicUsize::new(0));
+    let policy = wreq::retry::Policy::for_host("out-of-scope.invalid").classify_fn({
+        let classifications = classifications.clone();
+        move |req_rep| {
+            classifications.fetch_add(1, Ordering::Relaxed);
+            req_rep.retryable()
+        }
+    });
+
+    let resp = Client::builder()
+        .no_proxy()
+        .retry(policy)
+        .build()
+        .unwrap()
+        .get(format!("http://{}", server.addr()))
+        .send()
+        .await
+        .unwrap();
+
+    assert_eq!(resp.status(), http::StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(requests.load(Ordering::Relaxed), 1);
+    assert_eq!(classifications.load(Ordering::Relaxed), 0);
+}
+
 #[cfg(feature = "http2")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn default_retries_have_a_limit() {
