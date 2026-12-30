@@ -254,46 +254,48 @@ fn timed_out_body_can_be_polled_again() {
 }
 
 #[cfg(feature = "http3")]
-#[test]
-fn compio_http3_fails_without_affecting_tcp() {
-    use std::{error::Error as _, io};
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn compio_http3_multiplexes_without_tokio_and_keeps_tcp_usable() {
+    use support::h3;
 
-    let server = support::server::http(|_| async { http::Response::new(Body::from("ok")) });
-    compio::runtime::Runtime::new().unwrap().block_on(async {
-        let client = Client::builder_compio()
-            .http3_only()
-            .no_proxy()
-            .timeout(Duration::from_secs(5))
-            .build()
-            .unwrap();
-        // Compio keeps the default `Runtime::udp_socket`, so registering the QUIC socket fails.
-        // A failed attempt must not leave a broken endpoint behind for the next one.
-        for _ in 0..2 {
-            let err = client
-                .get(format!("https://{}/", server.addr()))
-                .send()
-                .await
-                .unwrap_err();
-            assert!(err.is_connect(), "{err:?}");
-            let unsupported = std::iter::successors(err.source(), |&source| source.source())
-                .filter_map(|source| source.downcast_ref::<io::Error>())
-                .any(|error| error.kind() == io::ErrorKind::Unsupported);
-            assert!(unsupported, "{err:?}");
-        }
-
-        // Explicit TCP versions override `http3_only` and still work on the same client.
-        let send = async |version| {
-            let response = client
-                .get(format!("http://{}/", server.addr()))
-                .version(version)
-                .send()
-                .await
-                .unwrap();
-            assert_eq!(response.version(), version);
-            assert_eq!(response.text().await.unwrap(), "ok");
-        };
-        send(Version::HTTP_11).await;
-        #[cfg(feature = "http2")]
-        send(Version::HTTP_2).await;
+    let cert = h3::Certificate::new("localhost");
+    let origin = h3::Server::serve(h3::endpoint(&cert, None), false, |_, stream| {
+        h3::echo(stream)
     });
+    let addr = origin.addr();
+    let store = cert.cert_store();
+    let server = support::server::http(|_| async { http::Response::new(Body::from("ok")) });
+    thread::spawn(move || {
+        assert!(tokio::runtime::Handle::try_current().is_err());
+        compio::runtime::Runtime::new().unwrap().block_on(async {
+            let client = Client::builder_compio()
+                .http3_only()
+                .no_proxy()
+                .resolve("localhost", addr)
+                .tls_cert_store(store)
+                .timeout(Duration::from_secs(5))
+                .build()
+                .unwrap();
+            let url = format!("https://localhost:{}/echo", addr.port());
+            h3::concurrent_echoes(&client, &url).await;
+
+            // Explicit TCP versions override `http3_only` and still work on the same client.
+            let send = async |version| {
+                let response = client
+                    .get(format!("http://{}/", server.addr()))
+                    .version(version)
+                    .send()
+                    .await
+                    .unwrap();
+                assert_eq!(response.version(), version);
+                assert_eq!(response.text().await.unwrap(), "ok");
+            };
+            send(Version::HTTP_11).await;
+            #[cfg(feature = "http2")]
+            send(Version::HTTP_2).await;
+        });
+    })
+    .join()
+    .unwrap();
+    assert_eq!(origin.connections(), 1);
 }

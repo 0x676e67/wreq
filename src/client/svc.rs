@@ -191,6 +191,15 @@ impl<C, R> Client<C, R> {
                 .with_context("HTTP/3 requires an https URI"));
         }
 
+        #[cfg(feature = "http3")]
+        if mode == Mode::Http3
+            && let Err(reason) = origin.checked_port()
+        {
+            return Err(
+                error::Error::from_kind(ErrorKind::UserAbsoluteUriRequired).with_context(reason)
+            );
+        }
+
         // Keep the HTTP/1 wire version for ALPN fallback. Multiplexed senders replace it.
         if http10 {
             *request.version_mut() = Version::HTTP_10;

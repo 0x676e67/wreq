@@ -76,6 +76,68 @@ async fn request_tls_config_error_follows_stream_route() {
     }
 }
 
+#[cfg(not(feature = "socks"))]
+#[tokio::test]
+async fn disabled_socks_never_sends_http_to_the_proxy() {
+    let client = Client::builder_tokio()
+        .no_proxy()
+        .dns_resolver(NoResolver)
+        .build()
+        .unwrap();
+    for scheme in ["socks4", "socks4a", "socks5", "socks5h"] {
+        let proxy = wreq::Proxy::all(format!("{scheme}://proxy.invalid")).unwrap();
+        for url in ["http://origin.invalid/", "https://origin.invalid/"] {
+            let error = client
+                .get(url)
+                .proxy(proxy.clone())
+                .send()
+                .await
+                .unwrap_err();
+            assert!(
+                support::error::inspect(error)
+                    .iter()
+                    .any(|message| message.contains("SOCKS proxies require the socks feature"))
+            );
+        }
+    }
+}
+
+#[cfg(feature = "http3")]
+#[tokio::test]
+async fn http3_rejects_invalid_target_ports_before_dns_or_proxy_setup() {
+    for proxy in [
+        None,
+        Some("quic://proxy.test"),
+        #[cfg(feature = "socks")]
+        Some("socks5://proxy.test"),
+        #[cfg(feature = "socks")]
+        Some("socks5h://proxy.test"),
+    ] {
+        let mut builder = Client::builder_tokio()
+            .no_proxy()
+            .http3_only()
+            .dns_resolver(NoResolver);
+        if let Some(proxy) = proxy {
+            builder = builder.proxy(wreq::Proxy::all(proxy).unwrap());
+        }
+        let client = builder
+            .timeout(std::time::Duration::from_secs(5))
+            .build()
+            .unwrap();
+        for port in ["0", "65536", "bad", "+443"] {
+            let error = client
+                .get(format!("https://origin.test:{port}/"))
+                .send()
+                .await
+                .unwrap_err();
+            assert!(
+                error.is_request() && !error.is_connect() && !error.is_proxy_connect(),
+                "{error:?}"
+            );
+        }
+    }
+}
+
 #[cfg(feature = "http3")]
 #[tokio::test]
 async fn quic_proxy_rejects_stream_requests_before_dns() {

@@ -164,7 +164,8 @@ pub(super) async fn open(
                         .map(|result| result.map_err(Into::into))
                 })
                 .await?
-                .map(|addr| SocketAddr::new(addr.ip().to_canonical(), addr.port()))
+                .map(super::canonical_addr)
+                .filter(|addr| !addr.ip().is_unspecified())
                 .collect::<Vec<_>>();
 
                 // Prefer the control peer's family, then try other locally usable addresses.

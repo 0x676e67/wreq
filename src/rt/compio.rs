@@ -3,6 +3,8 @@
 mod future;
 mod gai;
 mod io;
+#[cfg(feature = "http3")]
+mod udp;
 
 use std::{
     fmt::{self, Debug, Formatter},
@@ -27,7 +29,6 @@ use crate::{
 };
 
 /// Runtime that uses Compio for task execution, timers, system DNS and socket I/O.
-/// UDP sockets are not supported yet, so HTTP/3 connections fail with an unsupported error.
 ///
 /// Compio is thread-per-core, and a client's clones share one pool that hands connections
 /// and timers between requests. Keep a client, its clones, futures and responses on one
@@ -74,6 +75,14 @@ impl Runtime for CompioRuntime {
             let stream = TcpSocket::from_std_stream(socket)?.connect(address).await?;
             Ok(Box::new(Compat::new(stream)) as _)
         }))
+    }
+
+    #[cfg(feature = "http3")]
+    fn udp_socket(
+        &self,
+        socket: std::net::UdpSocket,
+    ) -> std::io::Result<Box<dyn super::AsyncUdpSocket>> {
+        Ok(Box::new(udp::Socket::new(socket)?))
     }
 
     #[inline]

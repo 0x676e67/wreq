@@ -347,11 +347,7 @@ impl Endpoints {
             .await?;
         // The IPv6 endpoint is V6ONLY and cannot reach a v4-mapped address, so such an address
         // dials, filters and races as IPv4.
-        let addresses = SocketAddrs::new(
-            addresses
-                .map(|address| SocketAddr::new(address.ip().to_canonical(), address.port()))
-                .collect(),
-        );
+        let addresses = SocketAddrs::new(addresses.map(super::canonical_addr).collect());
         let local = Slots::default();
         let slots = if shared { &self.slots } else { &local };
         let local_addresses = (

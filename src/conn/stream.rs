@@ -89,12 +89,24 @@ impl Service<Routed> for Connect {
 
     #[inline]
     fn call(&mut self, Routed { request, proxy }: Routed) -> Self::Future {
-        if let Some(Intercepted::Proxy(proxy)) = &proxy
-            && proxy.uri().scheme_str() == Some("quic")
-        {
-            return Either::Right(future::err(
-                ProxyMismatch("QUIC proxies require HTTP/3").into(),
-            ));
+        if let Some(Intercepted::Proxy(proxy)) = &proxy {
+            match proxy.uri().scheme_str() {
+                Some("quic") => {
+                    return Either::Right(future::err(
+                        ProxyMismatch("QUIC proxies require HTTP/3").into(),
+                    ));
+                }
+                #[cfg(not(feature = "socks"))]
+                Some("socks4" | "socks4a" | "socks5" | "socks5h") => {
+                    return Either::Right(future::err(
+                        ProxyMismatch("SOCKS proxies require the socks feature").into(),
+                    ));
+                }
+                _ => {}
+            }
+            if let Err(error) = proxy.uri().checked_port() {
+                return Either::Right(future::err(ProxyConnect::Source(error.into()).into()));
+            }
         }
 
         Either::Left(Box::pin(self.state.clone().connect(request, proxy)))
