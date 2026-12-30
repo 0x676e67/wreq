@@ -99,7 +99,7 @@ impl Policy<Req, Res, BoxError> for RetryPolicy {
     }
 
     fn clone_request(&mut self, req: &Req) -> Option<Req> {
-        if self.retry_cnt > 0 && !self.scope.applies_to(req) {
+        if !self.scope.applies_to(req) {
             trace!("not in scope, not retrying");
             return None;
         }
