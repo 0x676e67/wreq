@@ -316,3 +316,36 @@ async fn request_tls_options_use_the_built_in_backend() {
     assert!(error.unwrap_err().is_connect());
     assert!(connector.peers().is_empty());
 }
+
+#[tokio::test]
+async fn an_emulation_brings_its_own_connector() {
+    let (cert, key) = test_cert();
+    let addr = serve(&cert, &key);
+    let connector = TestConnector::new(&cert);
+    let emulation = Emulation::builder()
+        .tls_connector(connector.clone())
+        .build(Default::default());
+    let builder = || Client::builder().no_proxy().resolve("wreq.test", addr);
+    let url = format!("https://wreq.test:{}/", addr.port());
+
+    // On a request it replaces BoringSSL, which does not trust the test certificate.
+    let client = builder().build().unwrap();
+    let response = client.get(&url).emulation(emulation.clone()).send().await;
+    response.unwrap().bytes().await.unwrap();
+    assert_eq!(connector.peers().len(), 1);
+    let error = client.get(&url).send().await.unwrap_err();
+    assert!(error.is_connect(), "{error:?}");
+    assert!(connector.peers().is_empty());
+
+    // On a client it is the default.
+    let client = builder().emulation(emulation.clone()).build().unwrap();
+    client.get(&url).send().await.unwrap();
+    assert_eq!(connector.peers().len(), 1);
+
+    // The connector would ignore how the client was told to verify certificates.
+    let client = builder().tls_verify(false).build().unwrap();
+    let error = client.get(&url).emulation(emulation).send().await;
+    let error = error.unwrap_err();
+    assert!(error.is_builder(), "{error:?}");
+    assert!(format!("{error:?}").contains("tls_verify"), "{error:?}");
+}

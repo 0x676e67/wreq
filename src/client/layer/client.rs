@@ -196,6 +196,7 @@ where
                 proxy,
                 version,
                 tls_options,
+                tls_connector,
                 http1_options,
                 #[cfg(feature = "http2")]
                 http2_options,
@@ -220,7 +221,15 @@ where
                 builders = Some(own);
             }
 
-            ConnectionDescriptor::new(uri, group, proxy, version, tls_options, socket_bind_options)
+            ConnectionDescriptor::new(
+                uri,
+                group,
+                proxy,
+                version,
+                tls_options,
+                tls_connector,
+                socket_bind_options,
+            )
         };
 
         let this = self.inner.clone();

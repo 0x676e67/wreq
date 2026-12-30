@@ -458,11 +458,9 @@ impl tower::Service<Request> for &'_ Client {
 // ===== impl Config =====
 
 impl Config {
-    /// Returns a built-in TLS setting that an external TLS connector would silently ignore.
-    fn tls_connector_conflict(&self) -> Option<&'static str> {
-        self.tls_connector.as_ref()?;
+    /// Returns a built-in TLS setting that a TLS connector would silently ignore.
+    fn tls_setting(&self) -> Option<&'static str> {
         [
-            ("tls_options", self.tls_options.is_some()),
             ("tls_identity", self.tls_identity.is_some()),
             ("tls_cert_store", self.tls_cert_store.is_some()),
             ("tls_keylog", self.tls_keylog.is_some()),
@@ -494,10 +492,12 @@ impl ClientBuilder {
             return Err(err);
         }
 
-        if let Some(name) = config.tls_connector_conflict() {
-            return Err(Error::builder(format!(
-                "`{name}` has no effect with `tls_connector`; configure the connector instead"
-            )));
+        let tls_setting = config.tls_setting();
+        if config.tls_connector.is_some() {
+            let tls_options = config.tls_options.as_ref().map(|_| "tls_options");
+            if let Some(name) = tls_options.or(tls_setting) {
+                return Err(Error::tls_connector_conflict(name));
+            }
         }
 
         // Prepare proxies
@@ -641,6 +641,7 @@ impl ClientBuilder {
             let service = ServiceBuilder::new()
                 .layer(ConfigServiceLayer::new(
                     config.https_only,
+                    tls_setting,
                     config.headers,
                     config.orig_headers,
                 ))
@@ -1545,7 +1546,7 @@ impl ClientBuilder {
     /// [`tls_options`](Self::tls_options) and an [`emulation`](Self::emulation) with TLS
     /// options.
     ///
-    /// A request whose emulation has TLS options uses the built-in backend instead.
+    /// A request whose emulation has TLS options or a connector of its own uses that instead.
     pub fn tls_connector(mut self, connector: impl TlsConnector) -> ClientBuilder {
         self.config.tls_connector = Some(Arc::new(connector));
         self
@@ -1710,11 +1711,14 @@ impl ClientBuilder {
     #[inline]
     pub fn emulation<T: IntoEmulation>(self, emulation: T) -> ClientBuilder {
         let emulation = emulation.into_emulation();
-        let builder = self
+        let mut builder = self
             .tls_options(emulation.tls_options)
             .http1_options(emulation.http1_options)
             .default_headers(emulation.headers)
             .orig_headers(emulation.orig_headers);
+        if emulation.tls_connector.is_some() {
+            builder.config.tls_connector = emulation.tls_connector;
+        }
         #[cfg(feature = "http2")]
         let builder = builder.http2_options(emulation.http2_options);
         builder

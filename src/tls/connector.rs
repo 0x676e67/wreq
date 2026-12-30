@@ -19,7 +19,8 @@ use crate::conn::{AsyncConnWithInfo, Connected, Connection, TlsInfoFactory};
 
 /// Performs the TLS handshakes of a [`Client`](crate::Client) in place of the built-in BoringSSL
 /// backend, once installed with
-/// [`ClientBuilder::tls_connector`](crate::ClientBuilder::tls_connector).
+/// [`ClientBuilder::tls_connector`](crate::ClientBuilder::tls_connector) or
+/// [`EmulationBuilder::tls_connector`](crate::EmulationBuilder::tls_connector).
 ///
 /// The connector owns the whole TLS configuration: trust roots, verification, SNI, protocol
 /// versions and the ALPN list it sends. `connect` runs once for every TLS handshake of the
@@ -83,6 +84,12 @@ pub(crate) trait DynTlsConnector: Send + Sync {
         io: TlsIo,
         peer: TlsPeer<'a>,
     ) -> BoxFuture<'a, Result<Box<dyn AsyncConnWithInfo>, BoxError>>;
+}
+
+impl fmt::Debug for dyn DynTlsConnector {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.pad("TlsConnector")
+    }
 }
 
 /// The stream of a [`TlsConnector`] with what the client keeps about its transport.

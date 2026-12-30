@@ -226,8 +226,12 @@ impl ConnectorBuilder {
 // ===== impl TransportConnector =====
 
 impl TransportConnector {
-    /// Returns the backend for `descriptor`: its own TLS options, or else the client's.
+    /// Returns the backend for `descriptor`: its own connector or TLS options, or else the
+    /// client's.
     fn tls_backend(&self, descriptor: &ConnectionDescriptor) -> crate::Result<TlsBackend> {
+        if let Some(connector) = descriptor.tls_connector() {
+            return Ok(self.builder.external(connector.clone()));
+        }
         match descriptor.tls_options() {
             Some(opts) => self.builder.build(Cow::Borrowed(opts)),
             None => Ok(self.tls.clone()),
