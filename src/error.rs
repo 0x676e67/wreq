@@ -32,6 +32,7 @@ struct Inner {
 enum Kind {
     Builder,
     Request,
+    RequestBody,
     Tls,
     Redirect,
     Status(StatusCode, Option<ReasonPhrase>),
@@ -97,6 +98,21 @@ impl Error {
     #[inline]
     pub(crate) fn uri_bad_scheme(uri: Uri) -> Error {
         Error::new(Kind::Builder, Some(BadScheme)).with_uri(uri)
+    }
+
+    pub(crate) fn outgoing_body(err: BoxError) -> Error {
+        err.downcast::<Error>()
+            .map_or_else(|err| Error::new(Kind::RequestBody, Some(err)), |err| *err)
+    }
+
+    pub(crate) fn incoming_body(err: BoxError) -> Error {
+        err.downcast::<Error>()
+            .map_or_else(Error::decode, |mut err| {
+                if matches!(err.inner.kind, Kind::RequestBody) {
+                    err.inner.kind = Kind::Decode;
+                }
+                *err
+            })
     }
 }
 
@@ -206,7 +222,7 @@ impl Error {
     /// Returns true if the error is related to the request
     #[inline]
     pub fn is_request(&self) -> bool {
-        matches!(self.inner.kind, Kind::Request)
+        matches!(self.inner.kind, Kind::Request | Kind::RequestBody)
     }
 
     /// Returns `true` for errors classified as connection failures.
@@ -376,25 +392,12 @@ impl Error {
     }
 }
 
-/// Maps external timeout errors (such as `tower::timeout::error::Elapsed`)
-/// to the internal `TimedOut` error type used for connector operations.
-/// Returns the original error if it is not a timeout.
+/// Converts a directly returned Tower `Elapsed` into the timeout recognized by wreq.
+/// Other errors pass through with their original source chains.
 #[inline]
-pub(crate) fn map_timeout_to_connector_error(error: BoxError) -> BoxError {
+pub(crate) fn map_tower_timeout(error: BoxError) -> BoxError {
     if error.is::<tower::timeout::error::Elapsed>() {
         Box::new(TimedOut)
-    } else {
-        error
-    }
-}
-
-/// Maps external timeout errors (such as `tower::timeout::error::Elapsed`)
-/// to the internal request-level `Error` type.
-/// Returns the original error if it is not a timeout.
-#[inline]
-pub(crate) fn map_timeout_to_request_error(error: BoxError) -> BoxError {
-    if error.is::<tower::timeout::error::Elapsed>() {
-        Box::new(Error::request(TimedOut))
     } else {
         error
     }
@@ -422,7 +425,7 @@ impl fmt::Display for Error {
     fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
         match self.inner.kind {
             Kind::Builder => f.write_str("builder error")?,
-            Kind::Request => f.write_str("error sending request")?,
+            Kind::Request | Kind::RequestBody => f.write_str("error sending request")?,
             Kind::Body => f.write_str("request or response body error")?,
             Kind::Tls => f.write_str("tls error")?,
             Kind::Decode => f.write_str("error decoding response body")?,

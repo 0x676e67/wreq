@@ -439,15 +439,21 @@ impl FollowRedirectPolicy {
         Ok(action)
     }
 
-    pub(crate) fn for_request<B>(&mut self, request: &mut http::Request<B>) -> Option<Self> {
-        self.policy
-            .load(request.extensions_mut())
-            .is_some_and(|policy| !matches!(policy.inner, PolicyKind::None))
-            .then(|| {
-                let mut policy = self.clone();
-                policy.referrer = policy.referrer.map(|_| Referrer::new(request.headers()));
-                policy
-            })
+    /// Starts a redirect chain without changing the policy for later calls on this service.
+    pub(crate) fn for_request<B>(&self, request: &mut http::Request<B>) -> Option<Self> {
+        let policy = self.policy.take(request.extensions_mut())?;
+        if matches!(policy.inner, PolicyKind::None) {
+            return None;
+        }
+
+        Some(Self {
+            referrer: self
+                .referrer
+                .as_ref()
+                .map(|_| Referrer::new(request.headers())),
+            https_only: self.https_only,
+            ..Self::new(policy)
+        })
     }
 
     pub(crate) fn on_request<B>(&mut self, req: &mut http::Request<B>) {

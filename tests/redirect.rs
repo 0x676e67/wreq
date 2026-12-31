@@ -1,11 +1,23 @@
 #![cfg(feature = "tokio-rt")]
 
 mod support;
+use std::{
+    task::{Context, Poll},
+    time::Duration,
+};
+
+use futures_util::future::BoxFuture;
 use http::StatusCode;
 use http_body_util::BodyExt;
 use support::server;
+use tower::{
+    BoxError, Service, ServiceExt,
+    layer::layer_fn,
+    limit::{ConcurrencyLimitLayer, GlobalConcurrencyLimitLayer},
+    util::BoxCloneSyncService,
+};
 use wreq::{
-    Body, Client, header,
+    Body, Client, Layer, header,
     redirect::{History, Policy},
 };
 
@@ -422,6 +434,55 @@ async fn test_redirect_307_and_308_tries_to_post_again() {
         assert_eq!(res.status(), wreq::StatusCode::OK);
         assert_eq!(res.headers().get(header::SERVER).unwrap(), &"test-dst");
     }
+}
+
+#[tokio::test]
+async fn test_redirect_replays_request_rewritten_by_content_layer() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    let server = server::http(|mut req| async move {
+        assert_eq!(req.method(), http::Method::PUT);
+        let body = req.body_mut().collect().await.unwrap().to_bytes();
+        assert_eq!(&body[..], b"replacement");
+
+        let (status, location) = match req.uri().path() {
+            "/start" => (StatusCode::TEMPORARY_REDIRECT, "/middle"),
+            "/middle" => (StatusCode::PERMANENT_REDIRECT, "/end"),
+            "/end" => return http::Response::default(),
+            path => panic!("unexpected redirect path: {path}"),
+        };
+        http::Response::builder()
+            .status(status)
+            .header(header::LOCATION, location)
+            .body(Body::default())
+            .unwrap()
+    });
+
+    let called = std::sync::Arc::new(AtomicBool::new(false));
+    let rewrite = tower::util::MapRequestLayer::new(move |mut req: http::Request<Body>| {
+        assert!(
+            !called.swap(true, Ordering::Relaxed),
+            "content layer ran twice"
+        );
+        *req.method_mut() = http::Method::PUT;
+        *req.body_mut() = Body::from("replacement");
+        req
+    });
+    let original = http_body::Frame::data(bytes::Bytes::from_static(b"original"));
+    let frames = futures_util::stream::iter([Ok::<_, std::io::Error>(original)]);
+    let res = Client::builder_tokio()
+        .no_proxy()
+        .redirect(Policy::default())
+        .layer(wreq::Layer::Content(rewrite))
+        .build()
+        .unwrap()
+        .post(format!("http://{}/start", server.addr()))
+        .body(Body::wrap(http_body_util::StreamBody::new(frames)))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(res.status(), StatusCode::OK);
+    assert_eq!(res.uri().path(), "/end");
 }
 
 #[tokio::test]
@@ -942,6 +1003,97 @@ async fn test_redirect_applies_set_cookie_from_redirect() {
     assert_eq!(res.status(), wreq::StatusCode::OK);
 }
 
+#[derive(Clone)]
+struct CachedRedirect(BoxCloneSyncService<http::Request<Body>, http::Response<Body>, BoxError>);
+
+impl Service<http::Request<Body>> for CachedRedirect {
+    type Response = http::Response<Body>;
+    type Error = BoxError;
+    type Future = BoxFuture<'static, Result<Self::Response, Self::Error>>;
+
+    fn poll_ready(&mut self, cx: &mut Context<'_>) -> Poll<Result<(), Self::Error>> {
+        self.0.poll_ready(cx)
+    }
+
+    fn call(&mut self, req: http::Request<Body>) -> Self::Future {
+        if req.uri().path() != "/cached" {
+            return self.0.call(req);
+        }
+        // A cache hit skips call after the inner service has reserved a permit.
+        let res = http::Response::builder()
+            .status(StatusCode::FOUND)
+            .header(header::LOCATION, "/dst")
+            .body(Body::default())
+            .unwrap();
+        Box::pin(std::future::ready(Ok(res)))
+    }
+}
+
+#[tokio::test]
+async fn redirect_override_is_scoped_to_one_call_on_a_reused_service() {
+    let server = server::http(|req| async move {
+        assert_eq!(req.uri(), "/dst");
+        http::Response::default()
+    });
+
+    for (client_policy, request_policy, first, second) in [
+        (Policy::none(), Policy::default(), 200, 302),
+        (Policy::default(), Policy::none(), 302, 200),
+    ] {
+        let content = layer_fn(move |inner: BoxCloneSyncService<_, _, _>| {
+            tower::service_fn(move |req: http::Request<Body>| {
+                let mut inner = inner.clone();
+                async move {
+                    // Only the first call carries a request-specific policy.
+                    let next = http::Request::get(req.uri().clone()).body(Body::default())?;
+                    let res: http::Response<_> = inner.ready().await?.call(req).await?;
+                    assert_eq!(res.status(), first);
+                    inner.ready().await?.call(next).await
+                }
+            })
+        });
+
+        let res = Client::builder_tokio()
+            .no_proxy()
+            .redirect(client_policy)
+            .layer(Layer::Content(content))
+            .layer(Layer::Exchange(layer_fn(CachedRedirect)))
+            .build()
+            .unwrap()
+            .get(format!("http://{}/cached", server.addr()))
+            .redirect(request_policy)
+            .send()
+            .await
+            .unwrap();
+
+        assert_eq!(res.status(), second);
+    }
+}
+
+#[tokio::test]
+async fn cached_redirect_releases_the_exchange_readiness_permit() {
+    let server = server::http(|req| async move {
+        assert_eq!(req.uri(), "/dst");
+        http::Response::default()
+    });
+    let client = Client::builder_tokio()
+        .no_proxy()
+        .redirect(Policy::default())
+        .layer(Layer::Exchange(ConcurrencyLimitLayer::new(1)))
+        .layer(Layer::Exchange(layer_fn(CachedRedirect)))
+        .timeout(Duration::from_secs(3))
+        .build()
+        .unwrap();
+
+    let res = client
+        .get(format!("http://{}/cached", server.addr()))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(res.uri().path(), "/dst");
+    assert_eq!(res.status(), StatusCode::OK);
+}
+
 #[tokio::test]
 async fn test_redirect_async_pending_follow() {
     let server = server::http(move |req| async move {
@@ -960,24 +1112,46 @@ async fn test_redirect_async_pending_follow() {
         }
     });
 
-    let url = format!("http://{}/async-redirect", server.addr());
     let dst = format!("http://{}/dst", server.addr());
 
+    let limit = GlobalConcurrencyLimitLayer::new(1);
+    let probe = Client::builder_tokio()
+        .no_proxy()
+        .layer(Layer::Exchange(limit.clone()))
+        .build()
+        .unwrap();
+    // Keep the inner service alive while the redirect policy runs.
+    let content = layer_fn(|inner: BoxCloneSyncService<_, _, _>| {
+        tower::service_fn(move |req| {
+            let mut inner = inner.clone();
+            async move { inner.ready().await?.call(req).await }
+        })
+    });
     let client = Client::builder_tokio()
-        .redirect(Policy::custom(|attempt| {
-            attempt.pending(|attempt| async move {
-                // Simulate async decision-making
-                tokio::time::sleep(tokio::time::Duration::from_secs(1)).await;
+        .no_proxy()
+        .layer(Layer::Content(content))
+        .layer(Layer::Exchange(limit))
+        .layer(Layer::Exchange(layer_fn(CachedRedirect)))
+        .timeout(Duration::from_secs(3))
+        .redirect(Policy::custom(move |attempt| {
+            let probe = probe.clone();
+            attempt.pending(move |attempt| async move {
+                // The first hop must release the shared permit before this request.
+                let res = probe.head(attempt.uri.as_ref()).send().await.unwrap();
+                assert_eq!(res.status(), StatusCode::OK);
                 attempt.follow()
             })
         }))
         .build()
         .unwrap();
 
-    let res = client.get(&url).send().await.unwrap();
-    assert_eq!(res.uri(), dst.as_str());
-    assert_eq!(res.status(), wreq::StatusCode::OK);
-    assert_eq!(res.headers().get(header::SERVER).unwrap(), &"test-dst");
+    for path in ["/async-redirect", "/cached"] {
+        let url = format!("http://{}{path}", server.addr());
+        let res = client.get(url).send().await.unwrap();
+        assert_eq!(res.uri(), dst.as_str());
+        assert_eq!(res.status(), StatusCode::OK);
+        assert_eq!(res.headers()[header::SERVER], "test-dst");
+    }
 }
 
 #[tokio::test]

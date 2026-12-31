@@ -24,7 +24,6 @@ use crate::cookie;
 use crate::{
     Body, Error, Version,
     conn::{Connected, HttpInfo},
-    error::BoxError,
     ext::RequestUri,
 };
 
@@ -37,18 +36,13 @@ pub struct Response {
 
 impl Response {
     #[inline]
-    pub(super) fn new<B>(mut res: http::Response<B>, uri: Uri) -> Response
-    where
-        B: HttpBody + Send + Sync + 'static,
-        B::Data: Into<Bytes>,
-        B::Error: Into<BoxError>,
-    {
+    pub(super) fn new(mut res: http::Response<Body>, uri: Uri) -> Response {
         Response {
             uri: res
                 .extensions_mut()
                 .remove::<RequestUri>()
                 .map_or(uri, |request_uri| request_uri.0),
-            res: res.map(Body::wrap),
+            res,
         }
     }
 

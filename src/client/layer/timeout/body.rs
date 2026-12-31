@@ -158,7 +158,8 @@ where
     B::Error: Into<BoxError>,
 {
     Poll::Ready(
-        ready!(body.poll_frame(cx)).map(|opt| opt.map_err(Error::decode).map_err(Into::into)),
+        ready!(body.poll_frame(cx))
+            .map(|opt| opt.map_err(crate::client::body::map_response_body_error)),
     )
 }
 

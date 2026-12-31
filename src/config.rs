@@ -171,15 +171,6 @@ where
         Self::get(extensions).or(self.as_ref())
     }
 
-    /// Moves any override out of `extensions` into `self` and returns the effective value.
-    #[must_use]
-    pub(crate) fn load(&mut self, extensions: &mut Extensions) -> Option<&T::Value> {
-        if let Some(value) = self.remove(extensions) {
-            self.0.replace(value);
-        }
-        self.as_ref()
-    }
-
     /// Removes the [`RequestConfig<T>`] entry from `extensions`, falling back to a clone of `self`.
     #[must_use]
     pub(crate) fn take<'a>(&'a self, extensions: &'a mut Extensions) -> Option<T::Value> {
