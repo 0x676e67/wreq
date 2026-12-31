@@ -75,7 +75,7 @@ use crate::{
         AlpnProtocol, TlsOptions, TlsVersion,
         keylog::KeyLog,
         session::{IntoTlsSessionCache, TlsSessionCache},
-        trust::{CertStore, Identity},
+        trust::{CertStore, Identity, TlsVerifyCallback, TlsVerifyContext, TlsVerifyDecision},
     },
 };
 
@@ -215,6 +215,7 @@ struct Config {
     tls_identity: Option<Identity>,
     tls_cert_store: Option<CertStore>,
     tls_verify: bool,
+    tls_verify_callback: Option<TlsVerifyCallback>,
     tls_verify_hostname: bool,
     tls_min_version: Option<TlsVersion>,
     tls_max_version: Option<TlsVersion>,
@@ -306,6 +307,7 @@ impl Client {
                 tls_identity: None,
                 tls_cert_store: None,
                 tls_verify: true,
+                tls_verify_callback: None,
                 tls_verify_hostname: true,
                 tls_min_version: None,
                 tls_max_version: None,
@@ -514,6 +516,7 @@ impl ClientBuilder {
                     .min_version(config.tls_min_version)
                     .tls_sni(config.tls_sni)
                     .verify(config.tls_verify)
+                    .verify_callback(config.tls_verify_callback)
                     .verify_hostname(config.tls_verify_hostname)
                     .session_store(config.tls_session_cache)
                 })
@@ -1402,11 +1405,12 @@ impl ClientBuilder {
         self
     }
 
-    /// Requires the TLS peer's certificate to pass verification. Defaults to `true`.
+    /// Enables TLS certificate verification. Defaults to `true`.
     ///
     /// Setting this to `false` lets the handshake continue after a certificate verification
     /// failure, including an untrusted issuer, an expired certificate, or a name mismatch.
     /// This applies even when [`tls_verify_hostname`](Self::tls_verify_hostname) is enabled.
+    /// It also skips any [verification callback](Self::tls_verify_callback).
     /// TLS still checks handshake signatures and integrity.
     ///
     /// # Warning
@@ -1415,6 +1419,62 @@ impl ClientBuilder {
     #[inline]
     pub fn tls_verify(mut self, verify: bool) -> ClientBuilder {
         self.config.tls_verify = verify;
+        self
+    }
+
+    /// Lets you review the server's certificate during the TLS handshake.
+    ///
+    /// The callback runs once when the verifier accepts or rejects the origin server's
+    /// certificate chain. Return [`TlsVerifyDecision::UseDefault`] to keep that result.
+    /// If the client can't parse the certificates or the verifier encounters an internal
+    /// error, the handshake fails before the callback runs.
+    ///
+    /// The client skips the callback for the proxy's own TLS handshake and when you
+    /// set [`tls_verify(false)`](Self::tls_verify). Changes to your policy take effect
+    /// the next time the client verifies a certificate. An open connection or a
+    /// resumed TLS session can still use an earlier decision.
+    ///
+    /// Setting a new callback replaces the previous one. The callback runs
+    /// synchronously and can run on several connections at once.
+    /// Avoid blocking. A panic in the callback can abort the process.
+    ///
+    /// # Warning
+    ///
+    /// Returning [`TlsVerifyDecision::Accept`] after a failed check can let an attacker
+    /// impersonate the server.
+    ///
+    /// # Example
+    ///
+    /// For `api.example.com`, require a specific leaf certificate in addition to the
+    /// usual checks. Renewing the certificate can change its DER encoding even if
+    /// the server keeps the same key.
+    ///
+    /// ```
+    /// use wreq::{Client, tls::trust::TlsVerifyDecision};
+    ///
+    /// fn client_with_leaf_check(expected_der: Vec<u8>) -> wreq::Result<Client> {
+    ///     Client::builder()
+    ///         .tls_verify_callback(move |ctx| {
+    ///             if !ctx.host().eq_ignore_ascii_case("api.example.com")
+    ///                 || ctx.verify_result().is_err()
+    ///             {
+    ///                 return TlsVerifyDecision::UseDefault;
+    ///             }
+    ///
+    ///             match ctx.peer_certificate().to_der() {
+    ///                 Ok(der) if der == expected_der => TlsVerifyDecision::UseDefault,
+    ///                 _ => TlsVerifyDecision::Reject,
+    ///             }
+    ///         })
+    ///         .build()
+    /// }
+    /// ```
+    #[inline]
+    pub fn tls_verify_callback<F>(mut self, callback: F) -> ClientBuilder
+    where
+        F: Fn(TlsVerifyContext<'_>) -> TlsVerifyDecision + Send + Sync + 'static,
+    {
+        self.config.tls_verify_callback = Some(Arc::new(callback));
         self
     }
 
@@ -1471,11 +1531,10 @@ impl ClientBuilder {
         self
     }
 
-    /// Add TLS information as `TlsInfo` extension to responses.
-    ///
-    /// # Optional
-    ///
-    /// feature to be enabled.
+    /// Adds [`TlsInfo`](crate::tls::TlsInfo) to response extensions when the connection uses TLS.
+    /// For HTTP requests forwarded through an HTTPS proxy, this describes the proxy.
+    /// This is off by default and has no effect on the [verification
+    /// callback](Self::tls_verify_callback).
     #[inline]
     pub fn tls_info(mut self, tls_info: bool) -> ClientBuilder {
         self.config.tls_info = tls_info;
@@ -1484,8 +1543,9 @@ impl ClientBuilder {
 
     /// Sets the TLS session cache.
     ///
-    /// By default, an in-memory LRU cache is used. Use this method to provide
-    /// a custom [`TlsSessionCache`] implementation (e.g., file-based or distributed).
+    /// The client uses an in-memory LRU cache by default. If you supply your own
+    /// [`TlsSessionCache`], keep separate caches for clients with different certificate
+    /// policies. Resuming a session can skip certificate verification.
     #[inline]
     pub fn tls_session_cache<S: IntoTlsSessionCache>(mut self, store: S) -> ClientBuilder {
         self.config.tls_session_cache = Some(store.into_shared());

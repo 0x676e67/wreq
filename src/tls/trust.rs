@@ -1,18 +1,22 @@
-//! TLS Trust and Identity management.
+//! Server trust and client authentication.
 //!
-//! Handles server certificate verification, mTLS identity, and CA
-//! bundle management. Provides DER/PEM parsing for BoringSSL and
-//! supports both system and custom trust stores.
+//! Use a [`CertStore`] to choose which issuers to trust. To inspect the server's
+//! certificates during the handshake, set a [verification
+//! callback](crate::ClientBuilder::tls_verify_callback). For mutual TLS, provide an [`Identity`] to
+//! authenticate the client.
 
 mod identity;
 mod parse;
 mod store;
+mod verify;
 
 use btls::x509::X509;
+pub(crate) use verify::TlsVerifyCallback;
 
 pub use self::{
     identity::Identity,
     store::{CertStore, CertStoreBuilder},
+    verify::{TlsVerifyContext, TlsVerifyDecision, TlsVerifyError},
 };
 use crate::Error;
 
@@ -48,27 +52,37 @@ impl<'c, T: AsRef<[u8]> + ?Sized + 'c> From<&'c T> for CertificateInput<'c> {
     }
 }
 
-/// A certificate.
+/// An X.509 certificate. Cloning it shares the underlying certificate.
 #[derive(Clone)]
 pub struct Certificate(X509);
 
 impl Certificate {
-    /// Parse a certificate from DER data.
+    /// Parses a DER-encoded certificate.
     #[inline]
     pub fn from_der<C: AsRef<[u8]>>(cert: C) -> crate::Result<Self> {
         X509::from_der(cert.as_ref()).map(Self).map_err(Error::tls)
     }
 
-    /// Parse a certificate from PEM data.
+    /// Parses a PEM-encoded certificate.
     #[inline]
     pub fn from_pem<C: AsRef<[u8]>>(cert: C) -> crate::Result<Self> {
         X509::from_pem(cert.as_ref()).map(Self).map_err(Error::tls)
     }
 
-    /// Parse a stack of certificates from DER data.
+    /// Parses a bundle of PEM-encoded certificates.
     #[inline]
     pub fn stack_from_pem<C: AsRef<[u8]>>(cert: C) -> crate::Result<Vec<Self>> {
         let certs = X509::stack_from_pem(cert.as_ref()).map_err(Error::tls)?;
         Ok(certs.into_iter().map(Self).collect())
+    }
+
+    /// Encodes the entire certificate, including its signature, as DER.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the certificate can't be encoded.
+    #[inline]
+    pub fn to_der(&self) -> crate::Result<Vec<u8>> {
+        self.0.to_der().map_err(Error::tls)
     }
 }

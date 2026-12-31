@@ -1,5 +1,5 @@
 use std::{
-    fmt::Debug,
+    fmt::{self, Debug},
     future::Future,
     pin::Pin,
     task::{Context, Poll},
@@ -18,12 +18,34 @@ use crate::{
 
 type BoxFuture<T, E> = Pin<Box<dyn Future<Output = Result<T, E>> + Send>>;
 
+#[derive(Debug)]
+struct CertificateRejected(btls::ssl::Error);
+
+impl fmt::Display for CertificateRejected {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("the verification callback rejected the server certificate")
+    }
+}
+
+impl std::error::Error for CertificateRejected {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        Some(&self.0)
+    }
+}
+
 async fn perform_handshake<T>(ssl: btls::ssl::Ssl, conn: T) -> Result<MaybeHttpsStream<T>, BoxError>
 where
     T: AsyncRead + AsyncWrite + Unpin,
 {
     let mut stream = SslStream::new(ssl, conn)?;
-    Pin::new(&mut stream).connect().await?;
+    if let Err(err) = Pin::new(&mut stream).connect().await {
+        if stream.ssl().verify_result()
+            == Err(btls::x509::X509VerifyError::APPLICATION_VERIFICATION)
+        {
+            return Err(Box::new(CertificateRejected(err)));
+        }
+        return Err(err.into());
+    }
     Ok(MaybeHttpsStream::Https(stream))
 }
 
